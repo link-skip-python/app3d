@@ -239,6 +239,9 @@ def fetch_particles(zip_path=None):
         chosen = transparent or pngs
         for info in chosen:
             base = re.sub(r"[^A-Za-z0-9_.-]+", "_", os.path.basename(info.filename)).lower()
+            parent = os.path.basename(os.path.dirname(info.filename)).lower()
+            if parent == "rotated" and "rotated" not in base:   # keep Rotated/ copies from colliding
+                base = "rotated_" + base
             if base.startswith(("preview", "sample")):
                 continue
             with open(os.path.join(out, base), "wb") as f:
