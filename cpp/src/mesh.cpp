@@ -1,6 +1,6 @@
-#include "app3d/mesh.hpp"
+#include "easy3d/mesh.hpp"
 
-namespace app3d {
+namespace easy3d {
 
 std::vector<Vec3> Mesh::face_normals() const {
     std::vector<Vec3> out;
@@ -36,8 +36,8 @@ Mesh make_cube(double size) {
 }
 
 Mesh make_uv_sphere(int /*segments*/, int /*rings*/, double radius) {
-    // TODO(impl): port make_uv_sphere from src/app3d/core/primitives.py
+    // TODO(impl): port make_uv_sphere from src/easy3d/core/primitives.py
     return make_cube(radius * 2);
 }
 
-}  // namespace app3d
+}  // namespace easy3d

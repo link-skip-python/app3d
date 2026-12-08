@@ -1,4 +1,4 @@
-// pybind11 bindings -> Python module app3d._core
+// pybind11 bindings -> Python module easy3d._core
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -6,21 +6,21 @@
 #include <tuple>
 #include <vector>
 
-#include "app3d/math.hpp"
-#include "app3d/mesh.hpp"
-#include "app3d/render_engine.hpp"
-#include "app3d/solvers.hpp"
-#include "app3d/vk_viewport.hpp"
+#include "easy3d/math.hpp"
+#include "easy3d/mesh.hpp"
+#include "easy3d/render_engine.hpp"
+#include "easy3d/solvers.hpp"
+#include "easy3d/vk_viewport.hpp"
 
 namespace py = pybind11;
-using namespace app3d;
+using namespace easy3d;
 
-namespace app3d {
+namespace easy3d {
 std::vector<float> synth_generate(const std::string& preset, int sample_rate, double duration);
 }
 
 PYBIND11_MODULE(_core, m) {
-    m.doc() = "App3D native core: math, meshes, render engines, solvers, audio";
+    m.doc() = "Easy3D native core: math, meshes, render engines, solvers, audio";
     m.attr("__version__") = "0.0.1";
 
     py::class_<Vec3>(m, "Vec3")
@@ -137,11 +137,24 @@ PYBIND11_MODULE(_core, m) {
         .def_readwrite("show_overlays", &ViewportSettings::show_overlays)
         .def_readwrite("grid_fade", &ViewportSettings::grid_fade)
         .def_readwrite("supersample", &ViewportSettings::supersample)
+        .def_readwrite("shading", &ViewportSettings::shading, "0 Solid, 1 Material Preview, 2 Rendered")
         .def_readwrite("bg_top", &ViewportSettings::bg_top)
-        .def_readwrite("bg_bottom", &ViewportSettings::bg_bottom);
+        .def_readwrite("bg_bottom", &ViewportSettings::bg_bottom)
+        .def_readwrite("exposure", &ViewportSettings::exposure)
+        .def_readwrite("sun_dir", &ViewportSettings::sun_dir)
+        .def_readwrite("sun_strength", &ViewportSettings::sun_strength)
+        .def_readwrite("sky_zenith", &ViewportSettings::sky_zenith)
+        .def_readwrite("sky_horizon", &ViewportSettings::sky_horizon)
+        .def_readwrite("ground", &ViewportSettings::ground)
+        .def_readwrite("show_environment", &ViewportSettings::show_environment);
 
     m.attr("FLAG_SELECTED") = static_cast<uint32_t>(FLAG_SELECTED);
     m.attr("FLAG_ACTIVE") = static_cast<uint32_t>(FLAG_ACTIVE);
+    m.def("id_color", [](uint32_t id) {
+        uint8_t c[3];
+        id_color(id, c);
+        return std::make_tuple(c[0], c[1], c[2]);
+    }, py::arg("object_id"), "RGB (0-255) used for an object in the 'id' render pass.");
 
     using Tuple3 = std::tuple<double, double, double>;
     auto mat_from = [](const std::vector<double>& v) {
@@ -158,32 +171,42 @@ PYBIND11_MODULE(_core, m) {
         .def_property_readonly("ray_tracing_supported", &VulkanViewport::ray_tracing_supported)
         .def("upload_mesh",
              [](VulkanViewport& vp, uint32_t key, const std::vector<Tuple3>& verts,
-                const std::vector<std::vector<int>>& faces) {
+                const std::vector<std::vector<int>>& faces, double smooth_angle) {
                  std::vector<Vec3> vs;
                  vs.reserve(verts.size());
                  for (const auto& [x, y, z] : verts) vs.emplace_back(x, y, z);
                  py::gil_scoped_release release;
-                 vp.upload_mesh(key, vs, faces);
+                 vp.upload_mesh(key, vs, faces, smooth_angle);
              },
-             py::arg("key"), py::arg("verts"), py::arg("faces"))
+             py::arg("key"), py::arg("verts"), py::arg("faces"), py::arg("smooth_angle") = 0.0,
+             "smooth_angle <= 0: flat shading; otherwise auto smooth up to that angle in degrees (180 = smooth).")
         .def("remove_mesh", &VulkanViewport::remove_mesh)
         .def("has_mesh", &VulkanViewport::has_mesh)
         .def("clear_meshes", &VulkanViewport::clear_meshes)
         .def("render",
              [mat_from](VulkanViewport& vp, int w, int h, const std::vector<double>& view,
-                        const std::vector<double>& proj,
-                        const std::vector<std::tuple<uint32_t, std::vector<double>, Tuple3, uint32_t, uint32_t>>& items,
-                        const ViewportSettings& settings) {
-                 // items: (mesh_key, model[16] row-major, (r, g, b), object_id, flags)
+                        const std::vector<double>& proj, const py::list& items, const ViewportSettings& settings) {
+                 // items: (mesh_key, model[16] row-major, (r, g, b), object_id, flags
+                 //         [, (metallic, roughness, emit_r, emit_g, emit_b)])
                  std::vector<DrawItem> draw;
                  draw.reserve(items.size());
-                 for (const auto& [key, model, col, oid, flags] : items) {
+                 for (const auto& obj : items) {
+                     auto t = obj.cast<py::tuple>();
+                     if (t.size() < 5) throw py::value_error("draw item needs at least 5 fields");
                      DrawItem d;
-                     d.mesh_key = key;
-                     d.model = mat_from(model);
+                     d.mesh_key = t[0].cast<uint32_t>();
+                     d.model = mat_from(t[1].cast<std::vector<double>>());
+                     auto col = t[2].cast<Tuple3>();
                      d.color = Vec3(std::get<0>(col), std::get<1>(col), std::get<2>(col));
-                     d.object_id = oid;
-                     d.flags = flags;
+                     d.object_id = t[3].cast<uint32_t>();
+                     d.flags = t[4].cast<uint32_t>();
+                     if (t.size() > 5) {
+                         auto mat = t[5].cast<std::vector<double>>();
+                         if (mat.size() != 5) throw py::value_error("material needs 5 values");
+                         d.metallic = mat[0];
+                         d.roughness = mat[1];
+                         d.emission = Vec3(mat[2], mat[3], mat[4]);
+                     }
                      draw.push_back(d);
                  }
                  Mat4 v = mat_from(view), p = mat_from(proj);
@@ -197,5 +220,23 @@ PYBIND11_MODULE(_core, m) {
              py::arg("width"), py::arg("height"), py::arg("view"), py::arg("proj"), py::arg("items"),
              py::arg("settings"), "Returns width*height*4 RGBA8 bytes, top row first.")
         .def("pick", &VulkanViewport::pick, py::arg("x"), py::arg("y"),
-             "Raw ID value under the pixel in the last frame: object_id | flags << 24 (0 = nothing).");
+             "Raw ID value under the pixel in the last frame: object_id | flags << 24 (0 = nothing).")
+        .def("read_pass",
+             [](VulkanViewport& vp, const std::string& name) {
+                 PassImage img;
+                 {
+                     py::gil_scoped_release release;
+                     img = vp.read_pass(name);
+                 }
+                 py::dict d;
+                 d["width"] = img.width;
+                 d["height"] = img.height;
+                 d["rgba"] = py::bytes(reinterpret_cast<const char*>(img.rgba.data()), img.rgba.size());
+                 d["min"] = img.min_value;
+                 d["max"] = img.max_value;
+                 return d;
+             },
+             py::arg("name"),
+             "Visualised G-buffer pass of the last frame: depth, normal, albedo, id or material. "
+             "Returns {width, height, rgba, min, max}; min/max are the depth range in metres.");
 }

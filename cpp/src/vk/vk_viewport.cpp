@@ -1,5 +1,5 @@
 // Offscreen Vulkan deferred viewport. See vk_viewport.hpp for the design.
-#include "app3d/vk_viewport.hpp"
+#include "easy3d/vk_viewport.hpp"
 
 #include <volk.h>
 
@@ -11,8 +11,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <unordered_map>
@@ -23,7 +25,7 @@
 #include "shaders/gbuffer_frag.h"
 #include "shaders/gbuffer_vert.h"
 
-namespace app3d {
+namespace easy3d {
 
 namespace {
 
@@ -31,9 +33,10 @@ void check(VkResult r, const char* what) {
     if (r != VK_SUCCESS) throw std::runtime_error(std::string("Vulkan: ") + what + " failed (" + std::to_string(r) + ")");
 }
 
-constexpr VkFormat FMT_ALBEDO = VK_FORMAT_R8G8B8A8_UNORM;
-constexpr VkFormat FMT_NORMAL = VK_FORMAT_R16G16B16A16_SFLOAT;
+constexpr VkFormat FMT_ALBEDO = VK_FORMAT_R8G8B8A8_UNORM;         // rgb base colour, a metallic
+constexpr VkFormat FMT_NORMAL = VK_FORMAT_R16G16B16A16_SFLOAT;    // xyz world normal, a roughness
 constexpr VkFormat FMT_ID = VK_FORMAT_R32_UINT;
+constexpr VkFormat FMT_EMISSION = VK_FORMAT_R16G16B16A16_SFLOAT;  // rgb linear emission
 constexpr VkFormat FMT_DEPTH = VK_FORMAT_D32_SFLOAT;
 constexpr VkFormat FMT_OUT = VK_FORMAT_R8G8B8A8_UNORM;
 
@@ -43,6 +46,13 @@ void to_gl(const Mat4& a, float* out) {
         for (int c = 0; c < 4; ++c) out[c * 4 + r] = static_cast<float>(a.m[r * 4 + c]);
 }
 
+void put3(float* dst, const Vec3& v, float w = 0.0f) {
+    dst[0] = static_cast<float>(v.x);
+    dst[1] = static_cast<float>(v.y);
+    dst[2] = static_cast<float>(v.z);
+    dst[3] = w;
+}
+
 // OpenGL clip space (y up, z -1..1) -> Vulkan clip space (y down, z 0..1).
 Mat4 gl_to_vk() {
     Mat4 c;
@@ -50,21 +60,57 @@ Mat4 gl_to_vk() {
     return c;
 }
 
-struct GBufferPush {   // 128 bytes, matches gbuffer.vert/.frag
+float half_to_float(uint16_t h) {
+    const uint32_t sign = (h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t bits;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {   // subnormal
+            exp = 127 - 15 + 1;
+            while (!(mant & 0x400u)) {
+                mant <<= 1;
+                --exp;
+            }
+            bits = sign | (exp << 23) | ((mant & 0x3FFu) << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+    }
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+uint8_t to_byte(double v) { return static_cast<uint8_t>(std::clamp(v, 0.0, 1.0) * 255.0 + 0.5); }
+
+struct GBufferPush {   // matches gbuffer.vert/.frag
     float mvp[16];
-    float n0[4], n1[4], n2[4];
+    float n0[4], n1[4], n2[4];   // w: metallic, roughness, unused
     float color[3];
     uint32_t id_bits;
+    float emission[4];
 };
-static_assert(sizeof(GBufferPush) == 128);
+static_assert(sizeof(GBufferPush) == 144);
 
-struct CompositePush {   // matches composite.frag
+struct FrameUniforms {   // std140, matches composite.frag
     float inv_view_proj[16];
     float params[4];
+    float shading[4];
     float bg_top[4];
     float bg_bottom[4];
+    float key_dir[4];
+    float fill_dir[4];
+    float sun_dir[4];
+    float sky_zenith[4];
+    float sky_horizon[4];
+    float ground[4];
 };
-static_assert(sizeof(CompositePush) == 112);
+static_assert(sizeof(FrameUniforms) == 224);
 
 struct Vertex {
     float pos[3];
@@ -89,7 +135,33 @@ struct GpuMesh {
     uint32_t vertex_count = 0;
 };
 
+constexpr uint32_t COMPOSITE_SAMPLERS = 5;   // albedo, normal, id, depth, emission
+
 }  // namespace
+
+void id_color(uint32_t id, uint8_t rgb[3]) {
+    if (id == 0) {
+        rgb[0] = rgb[1] = rgb[2] = 0;
+        return;
+    }
+    // Golden-ratio hue walk: neighbouring IDs get clearly different colours.
+    const double h = std::fmod(id * 0.618033988749895, 1.0) * 6.0;
+    const double s = 0.65, v = 0.95;
+    const int i = static_cast<int>(h);
+    const double f = h - i, p = v * (1 - s), q = v * (1 - s * f), t = v * (1 - s * (1 - f));
+    double r, g, b;
+    switch (i % 6) {
+        case 0: r = v, g = t, b = p; break;
+        case 1: r = q, g = v, b = p; break;
+        case 2: r = p, g = v, b = t; break;
+        case 3: r = p, g = q, b = v; break;
+        case 4: r = t, g = p, b = v; break;
+        default: r = v, g = p, b = q; break;
+    }
+    rgb[0] = to_byte(r);
+    rgb[1] = to_byte(g);
+    rgb[2] = to_byte(b);
+}
 
 struct VulkanViewport::Impl {
     vkb::Instance vkb_instance;
@@ -117,13 +189,16 @@ struct VulkanViewport::Impl {
     VkPipelineLayout ds_layout = VK_NULL_HANDLE;
     VkPipeline ds_pipeline = VK_NULL_HANDLE;
     VkDescriptorSet ds_set = VK_NULL_HANDLE;
+    Buffer frame_ubo;
 
     int width = 0, height = 0;     // internal (supersampled) size
     int out_w = 0, out_h = 0;      // output size
     int scale = 1;
-    Image albedo, normal, id, depth, color_hi, output;
+    Image albedo, normal, id, emission, depth, color_hi, output;
     Buffer readback, pick_buf;
     bool have_frame = false;
+    Mat4 last_inv_view_proj;
+    Vec3 last_cam_pos;
 
     std::unordered_map<uint32_t, GpuMesh> meshes;
     mutable std::mutex mutex;
@@ -133,9 +208,19 @@ struct VulkanViewport::Impl {
         check(volkInitialize(), "volkInitialize (is a Vulkan driver installed?)");
 
         vkb::InstanceBuilder ib(vkGetInstanceProcAddr);
-        ib.set_app_name("App3D").set_engine_name("App3D").require_api_version(1, 3, 0).set_headless(true);
-        const char* val = std::getenv("APP3D_VK_VALIDATION");   // decision #92: validation in dev builds
-        if (val && val[0] == '1') ib.request_validation_layers(true).use_default_debug_messenger();
+        ib.set_app_name("Easy3D").set_engine_name("Easy3D").require_api_version(1, 3, 0).set_headless(true);
+        char* val = nullptr;   // decision #92: validation layers in dev builds via EASY3D_VK_VALIDATION=1
+        size_t len = 0;
+#ifdef _MSC_VER
+        if (_dupenv_s(&val, &len, "EASY3D_VK_VALIDATION") != 0) val = nullptr;
+        const bool validation = val && val[0] == '1';
+        std::free(val);
+#else
+        val = std::getenv("EASY3D_VK_VALIDATION");
+        const bool validation = val && val[0] == '1';
+        (void)len;
+#endif
+        if (validation) ib.request_validation_layers(true).use_default_debug_messenger();
         auto inst = ib.build();
         if (!inst) throw std::runtime_error("Vulkan instance: " + inst.error().message());
         vkb_instance = inst.value();
@@ -152,6 +237,8 @@ struct VulkanViewport::Impl {
                         .select();
         if (!phys) throw std::runtime_error("No Vulkan 1.3 GPU: " + phys.error().message());
         name = phys.value().name;
+        if (phys.value().properties.limits.maxPushConstantsSize < sizeof(GBufferPush))
+            throw std::runtime_error("GPU allows too few push constant bytes");
         rt = phys.value().is_extension_present(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME) &&
              phys.value().is_extension_present(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
 
@@ -193,9 +280,10 @@ struct VulkanViewport::Impl {
         sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         check(vkCreateSampler(device, &sci, nullptr, &sampler), "vkCreateSampler");
 
+        const auto host = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        frame_ubo = create_buffer(sizeof(FrameUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host);
+        pick_buf = create_buffer(4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host);
         create_pipelines();
-        pick_buf = create_buffer(4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                 VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT);
     }
 
     void shutdown() {
@@ -204,6 +292,7 @@ struct VulkanViewport::Impl {
         meshes.clear();
         destroy_targets();
         destroy_buffer(pick_buf);
+        destroy_buffer(frame_ubo);
         if (device) {
             vkDestroyPipeline(device, gb_pipeline, nullptr);
             vkDestroyPipeline(device, comp_pipeline, nullptr);
@@ -278,12 +367,7 @@ struct VulkanViewport::Impl {
 
     void destroy_targets() {
         if (!device) return;
-        destroy_image(albedo);
-        destroy_image(normal);
-        destroy_image(id);
-        destroy_image(depth);
-        destroy_image(color_hi);
-        destroy_image(output);
+        for (Image* img : {&albedo, &normal, &id, &emission, &depth, &color_hi, &output}) destroy_image(*img);
         destroy_buffer(readback);
         width = height = out_w = out_h = 0;
         have_frame = false;
@@ -300,41 +384,42 @@ struct VulkanViewport::Impl {
         height = h * s;
         const auto sampled = VK_IMAGE_USAGE_SAMPLED_BIT;
         const auto att = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        const auto src = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;   // G-buffer images are readable as agent passes
         const auto color = VK_IMAGE_ASPECT_COLOR_BIT;
-        albedo = create_image(FMT_ALBEDO, att | sampled, color, width, height);
-        normal = create_image(FMT_NORMAL, att | sampled, color, width, height);
-        id = create_image(FMT_ID, att | sampled | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, color, width, height);
-        depth = create_image(FMT_DEPTH, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | sampled, VK_IMAGE_ASPECT_DEPTH_BIT,
-                             width, height);
+        albedo = create_image(FMT_ALBEDO, att | sampled | src, color, width, height);
+        normal = create_image(FMT_NORMAL, att | sampled | src, color, width, height);
+        id = create_image(FMT_ID, att | sampled | src, color, width, height);
+        emission = create_image(FMT_EMISSION, att | sampled | src, color, width, height);
+        depth = create_image(FMT_DEPTH, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | sampled | src,
+                             VK_IMAGE_ASPECT_DEPTH_BIT, width, height);
         color_hi = create_image(FMT_OUT, att | sampled, color, width, height);
-        output = create_image(FMT_OUT, att | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, color, w, h);
+        output = create_image(FMT_OUT, att | src, color, w, h);
         readback = create_buffer(static_cast<VkDeviceSize>(w) * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                  VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT);
 
-        VkDescriptorImageInfo hi{sampler, color_hi.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet hw{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        hw.dstSet = ds_set;
-        hw.dstBinding = 0;
-        hw.descriptorCount = 1;
-        hw.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        hw.pImageInfo = &hi;
-        vkUpdateDescriptorSets(device, 1, &hw, 0, nullptr);
-
-        std::array<VkDescriptorImageInfo, 4> infos{};
+        std::array<VkDescriptorImageInfo, COMPOSITE_SAMPLERS> infos{};
         infos[0] = {sampler, albedo.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         infos[1] = {sampler, normal.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         infos[2] = {sampler, id.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         infos[3] = {sampler, depth.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
-        std::array<VkWriteDescriptorSet, 4> writes{};
-        for (uint32_t i = 0; i < 4; ++i) {
+        infos[4] = {sampler, emission.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorBufferInfo ubo{frame_ubo.buffer, 0, sizeof(FrameUniforms)};
+        VkDescriptorImageInfo hi{sampler, color_hi.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        std::array<VkWriteDescriptorSet, COMPOSITE_SAMPLERS + 2> writes{};
+        for (uint32_t i = 0; i < writes.size(); ++i) {
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[i].descriptorCount = 1;
             writes[i].dstSet = desc_set;
             writes[i].dstBinding = i;
-            writes[i].descriptorCount = 1;
             writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            writes[i].pImageInfo = &infos[i];
+            if (i < COMPOSITE_SAMPLERS) writes[i].pImageInfo = &infos[i];
         }
-        vkUpdateDescriptorSets(device, 4, writes.data(), 0, nullptr);
+        writes[COMPOSITE_SAMPLERS].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        writes[COMPOSITE_SAMPLERS].pBufferInfo = &ubo;
+        writes[COMPOSITE_SAMPLERS + 1].dstSet = ds_set;
+        writes[COMPOSITE_SAMPLERS + 1].dstBinding = 0;
+        writes[COMPOSITE_SAMPLERS + 1].pImageInfo = &hi;
+        vkUpdateDescriptorSets(device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
     }
 
     // -- pipelines ---------------------------------------------------------------------------------
@@ -409,14 +494,31 @@ struct VulkanViewport::Impl {
         return p;
     }
 
-    void create_pipelines() {
-        // G-buffer
-        VkPushConstantRange gpr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(GBufferPush)};
-        VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        lci.pushConstantRangeCount = 1;
-        lci.pPushConstantRanges = &gpr;
-        check(vkCreatePipelineLayout(device, &lci, nullptr, &gb_layout), "vkCreatePipelineLayout");
+    VkDescriptorSetLayout make_set_layout(const std::vector<VkDescriptorSetLayoutBinding>& binds) {
+        VkDescriptorSetLayoutCreateInfo dci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        dci.bindingCount = static_cast<uint32_t>(binds.size());
+        dci.pBindings = binds.data();
+        VkDescriptorSetLayout l = VK_NULL_HANDLE;
+        check(vkCreateDescriptorSetLayout(device, &dci, nullptr, &l), "vkCreateDescriptorSetLayout");
+        return l;
+    }
 
+    VkPipelineLayout make_layout(VkDescriptorSetLayout set, uint32_t push_bytes, VkShaderStageFlags push_stages) {
+        VkPushConstantRange pr{push_stages, 0, push_bytes};
+        VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        lci.setLayoutCount = set ? 1 : 0;
+        lci.pSetLayouts = set ? &set : nullptr;
+        lci.pushConstantRangeCount = push_bytes ? 1 : 0;
+        lci.pPushConstantRanges = push_bytes ? &pr : nullptr;
+        VkPipelineLayout l = VK_NULL_HANDLE;
+        check(vkCreatePipelineLayout(device, &lci, nullptr, &l), "vkCreatePipelineLayout");
+        return l;
+    }
+
+    void create_pipelines() {
+        const auto FRAG = VK_SHADER_STAGE_FRAGMENT_BIT;
+        // G-buffer
+        gb_layout = make_layout(VK_NULL_HANDLE, sizeof(GBufferPush), VK_SHADER_STAGE_VERTEX_BIT | FRAG);
         VkVertexInputBindingDescription bind{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
         VkVertexInputAttributeDescription attrs[2] = {
             {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, pos)},
@@ -427,60 +529,39 @@ struct VulkanViewport::Impl {
         vin.pVertexBindingDescriptions = &bind;
         vin.vertexAttributeDescriptionCount = 2;
         vin.pVertexAttributeDescriptions = attrs;
-
         VkShaderModule gvs = module(gbuffer_vert, sizeof(gbuffer_vert));
         VkShaderModule gfs = module(gbuffer_frag, sizeof(gbuffer_frag));
-        gb_pipeline = build_pipeline(gvs, gfs, gb_layout, vin, {FMT_ALBEDO, FMT_NORMAL, FMT_ID}, true);
+        gb_pipeline = build_pipeline(gvs, gfs, gb_layout, vin, {FMT_ALBEDO, FMT_NORMAL, FMT_ID, FMT_EMISSION}, true);
         vkDestroyShaderModule(device, gvs, nullptr);
         vkDestroyShaderModule(device, gfs, nullptr);
 
-        // Composite
-        std::array<VkDescriptorSetLayoutBinding, 4> binds{};
-        for (uint32_t i = 0; i < 4; ++i)
-            binds[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo dci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        dci.bindingCount = 4;
-        dci.pBindings = binds.data();
-        check(vkCreateDescriptorSetLayout(device, &dci, nullptr, &comp_set_layout), "vkCreateDescriptorSetLayout");
-
-        VkPushConstantRange cpr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(CompositePush)};
-        VkPipelineLayoutCreateInfo cli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        cli.setLayoutCount = 1;
-        cli.pSetLayouts = &comp_set_layout;
-        cli.pushConstantRangeCount = 1;
-        cli.pPushConstantRanges = &cpr;
-        check(vkCreatePipelineLayout(device, &cli, nullptr, &comp_layout), "vkCreatePipelineLayout");
-
+        // Composite: G-buffer samplers + frame uniforms
+        std::vector<VkDescriptorSetLayoutBinding> binds;
+        for (uint32_t i = 0; i < COMPOSITE_SAMPLERS; ++i)
+            binds.push_back({i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, FRAG, nullptr});
+        binds.push_back({COMPOSITE_SAMPLERS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, FRAG, nullptr});
+        comp_set_layout = make_set_layout(binds);
+        comp_layout = make_layout(comp_set_layout, 0, 0);
         VkPipelineVertexInputStateCreateInfo empty{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
         VkShaderModule cvs = module(composite_vert, sizeof(composite_vert));
         VkShaderModule cfs = module(composite_frag, sizeof(composite_frag));
         comp_pipeline = build_pipeline(cvs, cfs, comp_layout, empty, {FMT_OUT}, false);
 
         // Supersample resolve (reuses the fullscreen-triangle vertex shader)
-        VkDescriptorSetLayoutBinding hb{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
-                                        nullptr};
-        VkDescriptorSetLayoutCreateInfo hdci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        hdci.bindingCount = 1;
-        hdci.pBindings = &hb;
-        check(vkCreateDescriptorSetLayout(device, &hdci, nullptr, &ds_set_layout), "vkCreateDescriptorSetLayout");
-        VkPushConstantRange dpr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(int32_t)};
-        VkPipelineLayoutCreateInfo dli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        dli.setLayoutCount = 1;
-        dli.pSetLayouts = &ds_set_layout;
-        dli.pushConstantRangeCount = 1;
-        dli.pPushConstantRanges = &dpr;
-        check(vkCreatePipelineLayout(device, &dli, nullptr, &ds_layout), "vkCreatePipelineLayout");
+        ds_set_layout = make_set_layout({{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, FRAG, nullptr}});
+        ds_layout = make_layout(ds_set_layout, sizeof(int32_t), FRAG);
         VkShaderModule dfs = module(downsample_frag, sizeof(downsample_frag));
         ds_pipeline = build_pipeline(cvs, dfs, ds_layout, empty, {FMT_OUT}, false);
         vkDestroyShaderModule(device, dfs, nullptr);
         vkDestroyShaderModule(device, cvs, nullptr);
         vkDestroyShaderModule(device, cfs, nullptr);
 
-        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5};
+        VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, COMPOSITE_SAMPLERS + 1},
+                                      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}};
         VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         pci.maxSets = 2;
-        pci.poolSizeCount = 1;
-        pci.pPoolSizes = &ps;
+        pci.poolSizeCount = 2;
+        pci.pPoolSizes = ps;
         check(vkCreateDescriptorPool(device, &pci, nullptr, &desc_pool), "vkCreateDescriptorPool");
         VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         dai.descriptorPool = desc_pool;
@@ -538,6 +619,18 @@ struct VulkanViewport::Impl {
         vkCmdPipelineBarrier2(cmd, &di);
     }
 
+    void host_read_barrier(VkBuffer buffer) {
+        VkBufferMemoryBarrier2 host{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+        host.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        host.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        host.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+        host.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+        host.srcQueueFamilyIndex = host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        host.buffer = buffer;
+        host.size = VK_WHOLE_SIZE;
+        barriers({}, &host);
+    }
+
     static VkRenderingAttachmentInfo color_att(VkImageView view, VkClearValue clear) {
         VkRenderingAttachmentInfo a{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         a.imageView = view;
@@ -555,6 +648,30 @@ struct VulkanViewport::Impl {
         vkCmdSetScissor(cmd, 0, 1, &s);
     }
 
+    void write_frame_uniforms(const Mat4& view, const Mat4& view_proj, const ViewportSettings& st) {
+        FrameUniforms fu{};
+        to_gl(view_proj.inverted(), fu.inv_view_proj);
+        fu.params[0] = st.show_grid ? 1.0f : 0.0f;
+        fu.params[1] = static_cast<float>(st.grid_fade);
+        fu.params[2] = st.show_overlays ? 1.0f : 0.0f;
+        fu.params[3] = static_cast<float>(scale);
+        fu.shading[0] = static_cast<float>(std::clamp(st.shading, 0, 2));
+        fu.shading[1] = static_cast<float>(st.exposure);
+        fu.shading[2] = st.show_environment ? 1.0f : 0.0f;
+        put3(fu.bg_top, st.bg_top);
+        put3(fu.bg_bottom, st.bg_bottom);
+        // Solid's studio lights are fixed relative to the camera: rotate them into world space.
+        const Mat4 inv_view = view.inverted();
+        put3(fu.key_dir, inv_view.transform_dir(Vec3(0.35, 0.55, 0.75)).normalized());
+        put3(fu.fill_dir, inv_view.transform_dir(Vec3(-0.6, 0.25, 0.4)).normalized());
+        put3(fu.sun_dir, st.sun_dir.normalized(), static_cast<float>(st.sun_strength));
+        put3(fu.sky_zenith, st.sky_zenith);
+        put3(fu.sky_horizon, st.sky_horizon);
+        put3(fu.ground, st.ground);
+        std::memcpy(frame_ubo.mapped, &fu, sizeof(fu));
+        vmaFlushAllocation(allocator, frame_ubo.alloc, 0, VK_WHOLE_SIZE);
+    }
+
     // ---------------------------------------------------------------------------------------------
     void render(int w, int h, const Mat4& view, const Mat4& proj, const std::vector<DrawItem>& items,
                 const ViewportSettings& st, std::vector<uint8_t>& out) {
@@ -564,6 +681,9 @@ struct VulkanViewport::Impl {
         ensure_targets(w, h, s);
         const int iw = width, ih = height;   // internal (supersampled) size
         const Mat4 view_proj = gl_to_vk() * proj * view;
+        last_inv_view_proj = view_proj.inverted();
+        last_cam_pos = view.inverted().transform_point(Vec3(0, 0, 0));
+        write_frame_uniforms(view, view_proj, st);
 
         begin();
         constexpr auto TOP = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
@@ -585,12 +705,13 @@ struct VulkanViewport::Impl {
             barrier(albedo.image, COLOR, UNDEF, ATT, TOP, 0, COLOR_OUT, COLOR_W),
             barrier(normal.image, COLOR, UNDEF, ATT, TOP, 0, COLOR_OUT, COLOR_W),
             barrier(id.image, COLOR, UNDEF, ATT, TOP, 0, COLOR_OUT, COLOR_W),
+            barrier(emission.image, COLOR, UNDEF, ATT, TOP, 0, COLOR_OUT, COLOR_W),
             barrier(depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, UNDEF, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, TOP, 0,
                     DEPTH_TESTS, DEPTH_RW),
         });
         VkClearValue zero{};
-        std::array<VkRenderingAttachmentInfo, 3> gatts = {color_att(albedo.view, zero), color_att(normal.view, zero),
-                                                          color_att(id.view, zero)};
+        std::array<VkRenderingAttachmentInfo, 4> gatts = {color_att(albedo.view, zero), color_att(normal.view, zero),
+                                                          color_att(id.view, zero), color_att(emission.view, zero)};
         VkRenderingAttachmentInfo datt{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         datt.imageView = depth.view;
         datt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
@@ -600,7 +721,7 @@ struct VulkanViewport::Impl {
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
         ri.renderArea = {{0, 0}, {static_cast<uint32_t>(iw), static_cast<uint32_t>(ih)}};
         ri.layerCount = 1;
-        ri.colorAttachmentCount = 3;
+        ri.colorAttachmentCount = static_cast<uint32_t>(gatts.size());
         ri.pColorAttachments = gatts.data();
         ri.pDepthAttachment = &datt;
         vkCmdBeginRendering(cmd, &ri);
@@ -609,17 +730,19 @@ struct VulkanViewport::Impl {
         for (const DrawItem& it : items) {
             auto found = meshes.find(it.mesh_key);
             if (found == meshes.end() || found->second.vertex_count == 0) continue;
-            const Mat4 model_view = view * it.model;
-            const Mat4 nrm = model_view.inverted().transposed();
+            const Mat4 nrm = it.model.inverted().transposed();   // world-space normal matrix
             GBufferPush p{};
             to_gl(view_proj * it.model, p.mvp);
             float* cols[3] = {p.n0, p.n1, p.n2};
             for (int c = 0; c < 3; ++c)
                 for (int r = 0; r < 3; ++r) cols[c][r] = static_cast<float>(nrm.m[r * 4 + c]);
+            p.n0[3] = static_cast<float>(std::clamp(it.metallic, 0.0, 1.0));
+            p.n1[3] = static_cast<float>(std::clamp(it.roughness, 0.0, 1.0));
             p.color[0] = static_cast<float>(it.color.x);
             p.color[1] = static_cast<float>(it.color.y);
             p.color[2] = static_cast<float>(it.color.z);
             p.id_bits = (it.object_id & 0xFFFFFFu) | (it.flags << 24);
+            put3(p.emission, it.emission);
             vkCmdPushConstants(cmd, gb_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                                sizeof(p), &p);
             VkDeviceSize off = 0;
@@ -628,11 +751,12 @@ struct VulkanViewport::Impl {
         }
         vkCmdEndRendering(cmd);
 
-        // 2. Composite
+        // 2. Composite (internal resolution)
         barriers({
             barrier(albedo.image, COLOR, ATT, SRO, COLOR_OUT, COLOR_W, FRAG, READ),
             barrier(normal.image, COLOR, ATT, SRO, COLOR_OUT, COLOR_W, FRAG, READ),
             barrier(id.image, COLOR, ATT, SRO, COLOR_OUT, COLOR_W, FRAG, READ),
+            barrier(emission.image, COLOR, ATT, SRO, COLOR_OUT, COLOR_W, FRAG, READ),
             barrier(depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
                     VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, DEPTH_TESTS, DEPTH_W, FRAG, READ),
             barrier(color_hi.image, COLOR, UNDEF, ATT, TOP, 0, COLOR_OUT, COLOR_W),
@@ -646,19 +770,6 @@ struct VulkanViewport::Impl {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, comp_pipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, comp_layout, 0, 1, &desc_set, 0, nullptr);
         set_viewport(iw, ih);
-        CompositePush cp{};
-        to_gl(view_proj.inverted(), cp.inv_view_proj);
-        cp.params[0] = st.show_grid ? 1.0f : 0.0f;
-        cp.params[1] = static_cast<float>(st.grid_fade);
-        cp.params[2] = st.show_overlays ? 1.0f : 0.0f;
-        cp.params[3] = static_cast<float>(s);
-        cp.bg_top[0] = static_cast<float>(st.bg_top.x);
-        cp.bg_top[1] = static_cast<float>(st.bg_top.y);
-        cp.bg_top[2] = static_cast<float>(st.bg_top.z);
-        cp.bg_bottom[0] = static_cast<float>(st.bg_bottom.x);
-        cp.bg_bottom[1] = static_cast<float>(st.bg_bottom.y);
-        cp.bg_bottom[2] = static_cast<float>(st.bg_bottom.z);
-        vkCmdPushConstants(cmd, comp_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(cp), &cp);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
 
@@ -687,15 +798,7 @@ struct VulkanViewport::Impl {
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         region.imageExtent = {static_cast<uint32_t>(w), static_cast<uint32_t>(h), 1};
         vkCmdCopyImageToBuffer(cmd, output.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer, 1, &region);
-        VkBufferMemoryBarrier2 host{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
-        host.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-        host.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        host.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
-        host.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
-        host.srcQueueFamilyIndex = host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        host.buffer = readback.buffer;
-        host.size = VK_WHOLE_SIZE;
-        barriers({}, &host);
+        host_read_barrier(readback.buffer);
         submit_and_wait();
 
         vmaInvalidateAllocation(allocator, readback.alloc, 0, VK_WHOLE_SIZE);
@@ -704,39 +807,146 @@ struct VulkanViewport::Impl {
         have_frame = true;
     }
 
+    // Copy a region of a G-buffer image (left in `layout` after rendering) into host memory.
+    std::vector<uint8_t> fetch(const Image& img, VkImageAspectFlags aspect, VkImageLayout layout, uint32_t bpp,
+                               int x = 0, int y = 0, int w = -1, int h = -1) {
+        if (w < 0) w = width;
+        if (h < 0) h = height;
+        const VkDeviceSize bytes = static_cast<VkDeviceSize>(w) * h * bpp;
+        Buffer staging = (bytes <= pick_buf.size) ? pick_buf
+                                                  : create_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                                                  VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
+                                                                      VMA_ALLOCATION_CREATE_MAPPED_BIT);
+        constexpr auto SRC = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        constexpr auto FRAG = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        constexpr auto COPY = VK_PIPELINE_STAGE_2_COPY_BIT;
+        begin();
+        barriers({barrier(img.image, aspect, layout, SRC, FRAG, 0, COPY, VK_ACCESS_2_TRANSFER_READ_BIT)});
+        VkBufferImageCopy region{};
+        region.imageSubresource = {aspect, 0, 0, 1};
+        region.imageOffset = {x, y, 0};
+        region.imageExtent = {static_cast<uint32_t>(w), static_cast<uint32_t>(h), 1};
+        vkCmdCopyImageToBuffer(cmd, img.image, SRC, staging.buffer, 1, &region);
+        barriers({barrier(img.image, aspect, SRC, layout, COPY, 0, FRAG, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT)});
+        host_read_barrier(staging.buffer);
+        submit_and_wait();
+        vmaInvalidateAllocation(allocator, staging.alloc, 0, VK_WHOLE_SIZE);
+        std::vector<uint8_t> out(bytes);
+        std::memcpy(out.data(), staging.mapped, bytes);
+        if (staging.buffer != pick_buf.buffer) destroy_buffer(staging);
+        return out;
+    }
+
     uint32_t pick(int x, int y) {
         if (!have_frame || x < 0 || y < 0 || x >= out_w || y >= out_h) return 0;
         // Sample the centre of the s x s block that makes up this output pixel.
-        x = x * scale + scale / 2;
-        y = y * scale + scale / 2;
-        begin();
-        constexpr auto SRO = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        constexpr auto SRC = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        barriers({barrier(id.image, VK_IMAGE_ASPECT_COLOR_BIT, SRO, SRC, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
-                          VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT)});
-        VkBufferImageCopy region{};
-        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        region.imageOffset = {x, y, 0};
-        region.imageExtent = {1, 1, 1};
-        vkCmdCopyImageToBuffer(cmd, id.image, SRC, pick_buf.buffer, 1, &region);
-        barriers({barrier(id.image, VK_IMAGE_ASPECT_COLOR_BIT, SRC, SRO, VK_PIPELINE_STAGE_2_COPY_BIT, 0,
-                          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT)});
-        submit_and_wait();
-        vmaInvalidateAllocation(allocator, pick_buf.alloc, 0, VK_WHOLE_SIZE);
+        auto px = fetch(id, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 4,
+                        x * scale + scale / 2, y * scale + scale / 2, 1, 1);
         uint32_t v = 0;
-        std::memcpy(&v, pick_buf.mapped, 4);
+        std::memcpy(&v, px.data(), 4);
         return v;
     }
 
-    void upload(uint32_t key, const std::vector<Vec3>& verts, const std::vector<std::vector<int>>& faces) {
-        std::vector<Vertex> tris;
+    PassImage read_pass(const std::string& pass) {
+        if (!have_frame) throw std::runtime_error("render a frame before reading passes");
+        constexpr auto COLOR = VK_IMAGE_ASPECT_COLOR_BIT;
+        constexpr auto SRO = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        PassImage img;
+        img.width = width;
+        img.height = height;
+        const size_t n = static_cast<size_t>(width) * height;
+        img.rgba.assign(n * 4, 255);
+        auto set_rgb = [&](size_t i, uint8_t r, uint8_t g, uint8_t b) {
+            img.rgba[i * 4] = r;
+            img.rgba[i * 4 + 1] = g;
+            img.rgba[i * 4 + 2] = b;
+        };
+        auto halfs = [](const std::vector<uint8_t>& raw, size_t i, int c) {
+            uint16_t h;
+            std::memcpy(&h, raw.data() + i * 8 + c * 2, 2);
+            return half_to_float(h);
+        };
+
+        if (pass == "albedo") {
+            auto raw = fetch(albedo, COLOR, SRO, 4);
+            for (size_t i = 0; i < n; ++i) set_rgb(i, raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2]);
+        } else if (pass == "normal" || pass == "material") {
+            auto raw = fetch(normal, COLOR, SRO, 8);
+            auto ids = fetch(id, COLOR, SRO, 4);
+            std::vector<uint8_t> alb, emi;
+            if (pass == "material") {
+                alb = fetch(albedo, COLOR, SRO, 4);
+                emi = fetch(emission, COLOR, SRO, 8);
+            }
+            for (size_t i = 0; i < n; ++i) {
+                uint32_t idv;
+                std::memcpy(&idv, ids.data() + i * 4, 4);
+                if ((idv & 0xFFFFFFu) == 0) {
+                    set_rgb(i, 0, 0, 0);
+                } else if (pass == "normal") {
+                    set_rgb(i, to_byte(0.5 + 0.5 * halfs(raw, i, 0)), to_byte(0.5 + 0.5 * halfs(raw, i, 1)),
+                            to_byte(0.5 + 0.5 * halfs(raw, i, 2)));
+                } else {
+                    const double e = (halfs(emi, i, 0) + halfs(emi, i, 1) + halfs(emi, i, 2)) / 3.0;
+                    set_rgb(i, alb[i * 4 + 3], to_byte(halfs(raw, i, 3)), to_byte(e));
+                }
+            }
+        } else if (pass == "id") {
+            auto ids = fetch(id, COLOR, SRO, 4);
+            for (size_t i = 0; i < n; ++i) {
+                uint32_t idv;
+                std::memcpy(&idv, ids.data() + i * 4, 4);
+                uint8_t c[3];
+                id_color(idv & 0xFFFFFFu, c);
+                set_rgb(i, c[0], c[1], c[2]);
+            }
+        } else if (pass == "depth") {
+            auto raw = fetch(depth, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, 4);
+            std::vector<double> dist(n, -1.0);
+            double lo = std::numeric_limits<double>::max(), hi = 0.0;
+            for (int y = 0; y < height; ++y) {
+                for (int x = 0; x < width; ++x) {
+                    const size_t i = static_cast<size_t>(y) * width + x;
+                    float d;
+                    std::memcpy(&d, raw.data() + i * 4, 4);
+                    if (d >= 1.0f) continue;
+                    const double nx = (x + 0.5) / width * 2.0 - 1.0, ny = (y + 0.5) / height * 2.0 - 1.0;
+                    const auto& m = last_inv_view_proj.m;
+                    const double wx = m[0] * nx + m[1] * ny + m[2] * d + m[3];
+                    const double wy = m[4] * nx + m[5] * ny + m[6] * d + m[7];
+                    const double wz = m[8] * nx + m[9] * ny + m[10] * d + m[11];
+                    const double ww = m[12] * nx + m[13] * ny + m[14] * d + m[15];
+                    const Vec3 p(wx / ww, wy / ww, wz / ww);
+                    dist[i] = (p - last_cam_pos).length();
+                    lo = std::min(lo, dist[i]);
+                    hi = std::max(hi, dist[i]);
+                }
+            }
+            if (hi <= 0.0) lo = hi = 0.0;
+            const double span = std::max(hi - lo, 1e-6);
+            for (size_t i = 0; i < n; ++i) {
+                const uint8_t g = dist[i] < 0 ? 0 : to_byte(1.0 - 0.85 * (dist[i] - lo) / span);
+                set_rgb(i, g, g, g);
+            }
+            img.min_value = lo;
+            img.max_value = hi;
+        } else {
+            throw std::invalid_argument("unknown pass '" + pass + "' (depth, normal, albedo, id, material)");
+        }
+        return img;
+    }
+
+    // -- meshes ------------------------------------------------------------------------------------
+    void upload(uint32_t key, const std::vector<Vec3>& verts, const std::vector<std::vector<int>>& faces,
+                double smooth_angle_deg) {
         const int nv = static_cast<int>(verts.size());
-        for (const auto& f : faces) {
-            if (f.size() < 3) continue;
-            bool valid = true;
-            for (int i : f) valid = valid && i >= 0 && i < nv;
-            if (!valid) throw std::out_of_range("face references a missing vertex");
-            Vec3 n;   // Newell normal: robust for non-planar polygons
+        std::vector<Vec3> face_area_n(faces.size());   // Newell vector: direction = normal, length = 2 * area
+        std::vector<Vec3> face_n(faces.size());
+        for (size_t fi = 0; fi < faces.size(); ++fi) {
+            const auto& f = faces[fi];
+            for (int i : f)
+                if (i < 0 || i >= nv) throw std::out_of_range("face references a missing vertex");
+            Vec3 n;
             for (size_t i = 0; i < f.size(); ++i) {
                 const Vec3& a = verts[f[i]];
                 const Vec3& b = verts[f[(i + 1) % f.size()]];
@@ -744,16 +954,45 @@ struct VulkanViewport::Impl {
                 n.y += (a.z - b.z) * (a.x + b.x);
                 n.z += (a.x - b.x) * (a.y + b.y);
             }
-            n = n.normalized();
-            auto vtx = [&](int i) {
-                const Vec3& p = verts[i];
-                return Vertex{{static_cast<float>(p.x), static_cast<float>(p.y), static_cast<float>(p.z)},
-                              {static_cast<float>(n.x), static_cast<float>(n.y), static_cast<float>(n.z)}};
-            };
-            for (size_t i = 1; i + 1 < f.size(); ++i) {
-                tris.push_back(vtx(f[0]));
-                tris.push_back(vtx(f[i]));
-                tris.push_back(vtx(f[i + 1]));
+            face_area_n[fi] = n;
+            face_n[fi] = n.normalized();
+        }
+
+        // Auto smooth: a corner's normal averages the faces around its vertex whose normals are
+        // within the angle of this face's normal (area weighted). Hard edges stay hard.
+        const bool smooth = smooth_angle_deg > 0.0;
+        std::vector<std::vector<uint32_t>> vert_faces;
+        const double cos_limit = std::cos(std::min(smooth_angle_deg, 180.0) * 3.14159265358979 / 180.0) - 1e-6;
+        if (smooth) {
+            vert_faces.resize(nv);
+            for (size_t fi = 0; fi < faces.size(); ++fi)
+                for (int i : faces[fi]) vert_faces[i].push_back(static_cast<uint32_t>(fi));
+        }
+        auto corner_normal = [&](size_t fi, int v) {
+            if (!smooth) return face_n[fi];
+            Vec3 sum;
+            for (uint32_t other : vert_faces[v])
+                if (face_n[other].dot(face_n[fi]) >= cos_limit) sum = sum + face_area_n[other];
+            const Vec3 n = sum.normalized();
+            return n.length() > 0.5 ? n : face_n[fi];
+        };
+
+        std::vector<Vertex> tris;
+        for (size_t fi = 0; fi < faces.size(); ++fi) {
+            const auto& f = faces[fi];
+            if (f.size() < 3) continue;
+            std::vector<Vertex> corners;
+            corners.reserve(f.size());
+            for (int v : f) {
+                const Vec3& p = verts[v];
+                const Vec3 n = corner_normal(fi, v);
+                corners.push_back({{static_cast<float>(p.x), static_cast<float>(p.y), static_cast<float>(p.z)},
+                                   {static_cast<float>(n.x), static_cast<float>(n.y), static_cast<float>(n.z)}});
+            }
+            for (size_t i = 1; i + 1 < corners.size(); ++i) {
+                tris.push_back(corners[0]);
+                tris.push_back(corners[i]);
+                tris.push_back(corners[i + 1]);
             }
         }
         remove(key);
@@ -794,9 +1033,9 @@ std::string VulkanViewport::device_name() const { return impl_->name; }
 bool VulkanViewport::ray_tracing_supported() const { return impl_->rt; }
 
 void VulkanViewport::upload_mesh(uint32_t key, const std::vector<Vec3>& verts,
-                                 const std::vector<std::vector<int>>& faces) {
+                                 const std::vector<std::vector<int>>& faces, double smooth_angle_deg) {
     std::lock_guard lock(impl_->mutex);
-    impl_->upload(key, verts, faces);
+    impl_->upload(key, verts, faces, smooth_angle_deg);
 }
 
 void VulkanViewport::remove_mesh(uint32_t key) {
@@ -827,4 +1066,9 @@ uint32_t VulkanViewport::pick(int x, int y) {
     return impl_->pick(x, y);
 }
 
-}  // namespace app3d
+PassImage VulkanViewport::read_pass(const std::string& name) {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->read_pass(name);
+}
+
+}  // namespace easy3d

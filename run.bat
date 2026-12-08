@@ -1,8 +1,8 @@
 @echo off
-rem Run App3D straight from source (Python fallbacks, no C++ build needed).
+rem Run Easy3D straight from source (Python fallbacks, no C++ build needed).
 rem Uses .venv if it exists.
 setlocal
 cd /d "%~dp0"
 if exist ".venv\Scripts\python.exe" (set PY=.venv\Scripts\python.exe) else (set PY=python)
 set PYTHONPATH=%~dp0src;%PYTHONPATH%
-%PY% -m app3d %*
+%PY% -m easy3d %*

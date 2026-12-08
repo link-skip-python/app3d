@@ -2,7 +2,7 @@
 #include <string>
 #include <vector>
 
-namespace app3d {
+namespace easy3d {
 
 std::vector<float> synth_generate(const std::string& /*preset*/, int sample_rate, double duration) {
     // TODO(impl): real DSP. Returns silence of the requested length for now.
@@ -10,4 +10,4 @@ std::vector<float> synth_generate(const std::string& /*preset*/, int sample_rate
     return std::vector<float>(n, 0.0f);
 }
 
-}  // namespace app3d
+}  // namespace easy3d

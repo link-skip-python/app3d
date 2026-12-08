@@ -1,6 +1,6 @@
-#include "app3d/render_engine.hpp"
+#include "easy3d/render_engine.hpp"
 
-namespace app3d {
+namespace easy3d {
 
 namespace {
 Image gradient(int w, int h, std::uint8_t r, std::uint8_t g, std::uint8_t b) {
@@ -39,4 +39,4 @@ Image PathTracerEngine::render(const RenderSettings& s, const Mat4& /*view*/, co
     return gradient(s.width, s.height, 20, 20, 20);
 }
 
-}  // namespace app3d
+}  // namespace easy3d

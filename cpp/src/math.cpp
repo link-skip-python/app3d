@@ -1,8 +1,8 @@
-#include "app3d/math.hpp"
+#include "easy3d/math.hpp"
 
 #include <utility>
 
-namespace app3d {
+namespace easy3d {
 
 namespace {
 constexpr double kPi = 3.14159265358979323846;
@@ -127,4 +127,4 @@ Mat4 Mat4::inverted() const {
     return out;
 }
 
-}  // namespace app3d
+}  // namespace easy3d

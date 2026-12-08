@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(app3d_core LANGUAGES C CXX)
+project(easy3d_core LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -28,22 +28,22 @@ foreach(SRC gbuffer.vert gbuffer.frag composite.vert composite.frag downsample.f
         COMMENT "glslang ${SRC}")
     list(APPEND SHADER_HEADERS ${OUT})
 endforeach()
-add_custom_target(app3d_shaders DEPENDS ${SHADER_HEADERS})
+add_custom_target(easy3d_shaders DEPENDS ${SHADER_HEADERS})
 
 # --- Vendored third-party code (decision #4), built without our warning flags --------------------
-add_library(app3d_vk STATIC
+add_library(easy3d_vk STATIC
     ${TP}/volk/volk.c
     ${TP}/vk-bootstrap/VkBootstrap.cpp
     cpp/src/vk/vma_impl.cpp)
-target_include_directories(app3d_vk SYSTEM PUBLIC
+target_include_directories(easy3d_vk SYSTEM PUBLIC
     ${TP}/Vulkan-Headers/include ${TP}/volk ${TP}/vma ${TP}/vk-bootstrap ${TP}/glm)
-target_compile_definitions(app3d_vk PUBLIC VK_NO_PROTOTYPES NOMINMAX WIN32_LEAN_AND_MEAN)
-set_target_properties(app3d_vk PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_definitions(easy3d_vk PUBLIC VK_NO_PROTOTYPES NOMINMAX WIN32_LEAN_AND_MEAN)
+set_target_properties(easy3d_vk PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(MSVC)
-    target_compile_options(app3d_vk PRIVATE /W0)
+    target_compile_options(easy3d_vk PRIVATE /W0)
 else()
-    target_compile_options(app3d_vk PRIVATE -w)
-    target_link_libraries(app3d_vk PUBLIC ${CMAKE_DL_LIBS})
+    target_compile_options(easy3d_vk PRIVATE -w)
+    target_link_libraries(easy3d_vk PUBLIC ${CMAKE_DL_LIBS})
 endif()
 
 # --- The Python module ---------------------------------------------------------------------------
@@ -55,9 +55,9 @@ pybind11_add_module(_core
     cpp/src/synth.cpp
     cpp/src/vk/vk_viewport.cpp
 )
-add_dependencies(_core app3d_shaders)
+add_dependencies(_core easy3d_shaders)
 target_include_directories(_core PRIVATE cpp/include ${CMAKE_CURRENT_BINARY_DIR}/generated)
-target_link_libraries(_core PRIVATE app3d_vk)
+target_link_libraries(_core PRIVATE easy3d_vk)
 
 if(MSVC)
     target_compile_options(_core PRIVATE /W4 /permissive- /external:W0)
@@ -65,5 +65,5 @@ else()
     target_compile_options(_core PRIVATE -Wall -Wextra)
 endif()
 
-# scikit-build-core installs into the wheel root; the module lands next to app3d/
-install(TARGETS _core LIBRARY DESTINATION app3d)
+# scikit-build-core installs into the wheel root; the module lands next to easy3d/
+install(TARGETS _core LIBRARY DESTINATION easy3d)

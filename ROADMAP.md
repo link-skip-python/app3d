@@ -1,6 +1,6 @@
-# App3D Roadmap
+# Easy3D Roadmap
 
-**What App3D is:** a Blender-like 3D suite that AI agents can drive to produce better VFX, models
+**What Easy3D is:** a Blender-like 3D suite that AI agents can drive to produce better VFX, models
 and movies. It also aims to be easier than Blender for people using it by hand. Agents connect over
 MCP (in Claude Code, via `/mcp`). This document records the 100 design decisions and the order we
 build in.
@@ -10,7 +10,7 @@ build in.
 ## 1. Architecture at a glance
 
 ```
- Claude Code / agents ──stdio MCP──► app3d-mcp bridge ──local socket──► App3D (running)
+ Claude Code / agents ──stdio MCP──► easy3d-mcp bridge ──local socket──► Easy3D (running)
  other tools ─────────REST / WebSocket (localhost)─────────────────────►   │
                                                                             ▼
  PySide6 UI (Simple / Pro) ── operators (one registry) ── command-pattern undo
@@ -20,7 +20,7 @@ build in.
  C++20 core:  task system (enkiTS-style) · half-edge mesh · geometry nodes · modifier stack
               Vulkan 1.3 renderer on its own thread · Jolt physics · GPU XPBD / FLIP / smoke
               DSP sound graph (miniaudio) · OpenVDB caches
- Files: USD (.usda/.usdc via pip usd-core) with app3d:* custom attributes
+ Files: USD (.usda/.usdc via pip usd-core) with easy3d:* custom attributes
 ```
 
 Every feature is an **operator**, and every operator is automatically an **MCP tool**. The UI, the
@@ -62,13 +62,13 @@ F3 search, presets and agents all go through the same path.
 | 30 | One **task system** for sims, mesh operators and BVH builds |
 | 31 | **Separate render thread**. F12 renders in the background |
 | 32 | Heavy calls **release the GIL**, with progress and cancel callbacks |
-| 33, 37, 38 | Native file = **USD** via pip `usd-core` (Python side), App3D data as **custom `app3d:` attributes** |
+| 33, 37, 38 | Native file = **USD** via pip `usd-core` (Python side), Easy3D data as **custom `easy3d:` attributes** |
 | 34, 40 | **Command-pattern undo**. Selection changes are undoable, view changes are not |
 | 35 | Import/export: **OBJ, glTF 2.0, USD** first |
 | 36 | **Autosave** plus crash recovery |
 | 39 | Sim caches: **OpenVDB** volumes plus per-frame binaries |
 | 89 | Tests: **pytest**, **Catch2/doctest**, **golden-image render tests** |
-| 90, 98 | Private GitHub repo **app3d** |
+| 90, 98 | Private GitHub repo **easy3d** |
 | 91 | **GitHub Actions** Windows build and tests (lavapipe for Vulkan in CI) |
 | 92 | Validation layers (debug), **RenderDoc** capture, **Tracy**, crash minidump and log |
 | 93, 97 | Crash logs uploaded to the repo using **your `gh` login, dev builds only** (no embedded token) |
@@ -81,7 +81,7 @@ F3 search, presets and agents all go through the same path.
 | 43, 44 | No built-in chat panel. Agents connect from Claude Code via `/mcp` |
 | 45 | **Every operator is its own MCP tool** (auto-generated from the registry) |
 | 46 | The server runs **inside the running app**, so you watch the agent work live |
-| 47 | Transport: **stdio bridge (`app3d-mcp`) → local socket**, added as a User server. Streamable HTTP is also planned |
+| 47 | Transport: **stdio bridge (`easy3d-mcp`) → local socket**, added as a User server. Streamable HTTP is also planned |
 | 48 | **Destructive operators ask the user** before running |
 | 55, 56 | Presets are **JSON recipes of operator calls**. Guides are **Markdown how-tos** exposed via MCP |
 
@@ -144,7 +144,7 @@ F3 search, presets and agents all go through the same path.
 ### Phase 1: Agent access (MCP)  ← *in progress*
 - [x] Operator parameter schemas, plus `destructive` flags
 - [x] In-app local socket server (JSON-RPC, localhost only, per-session token)
-- [x] `app3d-mcp` stdio bridge (dependency-free MCP: initialize, tools/list, tools/call)
+- [x] `easy3d-mcp` stdio bridge (dependency-free MCP: initialize, tools/list, tools/call)
 - [x] Every operator becomes a tool. Plus `get_scene`, `screenshot`, `render_views`, `list_guides`, `read_guide`
 - [x] Destructive operators ask for approval in the app
 - [ ] Streamable HTTP transport + REST / WebSocket API
@@ -156,17 +156,21 @@ F3 search, presets and agents all go through the same path.
 - [x] Upscaler SDKs vendored for Phase 4: Streamline (DLSS, DLSS-RR) and FidelityFX (FSR), DLLs in Git LFS. XeSS still to get
 - [x] Offscreen Vulkan 1.3 renderer (dynamic rendering, sync2), GLSL → SPIR-V at build time, embedded in the module
 - [x] Deferred G-buffer (albedo, view normal, object ID, depth) + composite pass: studio light, background, depth-aware grid and axes, selection outline from the ID buffer
-- [x] GPU ID-buffer picking; dirty-flag mesh sync (`Mesh.version`, `Mesh.touch()`); QPainter fallback (`APP3D_VIEWPORT=painter`)
+- [x] GPU ID-buffer picking; dirty-flag mesh sync (`Mesh.version`, `Mesh.touch()`); QPainter fallback (`EASY3D_VIEWPORT=painter`)
 - [ ] Render thread (rendering is synchronous on the UI thread for now, GIL released)
 - [ ] C++ half-edge mesh
-- [ ] Matcap for Solid, PBR + HDRI for Material Preview
+- [x] Material Preview: GGX/Lambert PBR (metallic, roughness, emission) with a procedural studio sky and ACES tone mapping
+- [ ] HDRI files for Material Preview (needs EXR/HDR loading), matcap option for Solid
 - [ ] Gizmo / edit wire drawn on the GPU (still QPainter)
-- [x] Anti-aliasing: supersampling (3x3, 2x2 on 4K viewports) with a box-filter resolve pass; `APP3D_SSAA` overrides
+- [x] Anti-aliasing: supersampling (3x3, 2x2 on 4K viewports) with a box-filter resolve pass; `EASY3D_SSAA` overrides
 - [ ] TAA (cheaper AA once there is motion-vector output)
-- [ ] Render passes tool for agents (the G-buffer now exists)
+- [x] `render_passes` agent tool: depth (with metres), world normal, object ID (with legend), albedo, material
+- [x] Auto smooth shading (`Mesh.smooth_angle`, default 30°) + Shade Smooth / Flat / Auto Smooth operators
+- [x] Built-in 3D models instead of flat line icons: pistol and rifle, human mannequin, film camera, point/sun/spot/area lights, empty, force field, speaker (`core/models.py`, `core/meshkit.py`)
+- [x] Cone, torus, icosphere and grid primitives
 
 ### Phase 3: Usable tool
-Command-pattern undo · USD save/load with `app3d:` attributes · autosave/recovery · OBJ/glTF/USD
+Command-pattern undo · USD save/load with `easy3d:` attributes · autosave/recovery · OBJ/glTF/USD
 I/O · pytest + Catch2 + CI · crash logs.
 
 ### Phase 4: Path tracer
