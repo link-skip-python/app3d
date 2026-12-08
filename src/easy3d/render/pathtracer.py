@@ -296,6 +296,70 @@ def camera_view(cam, width, height):
 
 
 # =============================================================================
+# Motion blur
+# =============================================================================
+MOTION_STEPS = 32   # shutter times per render (each gets an equal share of the samples)
+
+
+def _shutter_order(n):
+    """0..n-1 in radical-inverse order, so a render stopped early has still seen the whole shutter."""
+    order, seen, k = [], set(), 0
+    while len(order) < n:
+        x, f, i = 0.0, 0.5, k
+        while i:
+            x += f * (i & 1)
+            i >>= 1
+            f *= 0.5
+        j = min(n - 1, int(x * n))
+        if j not in seen:
+            seen.add(j)
+            order.append(j)
+        k += 1
+        if k > 4 * n:   # (never needed for n <= 2^k, kept as a guard)
+            order += [j for j in range(n) if j not in seen]
+            break
+    return order
+
+
+def _same_matrix(a, b):
+    return all(abs(x - y) < 1e-6 for x, y in zip(a, b))
+
+
+def motion_slices(scene, view, width, height, base_items, samples):
+    """[(time, items, lights, view or None)] over the shutter, or None without motion blur (off,
+    zero shutter or nothing animated). Objects and lights are evaluated at sub-frames; the camera
+    follows when `view` is the scene camera's. The scene is left as it was."""
+    from ..core import anim
+    r = scene.render
+    shutter = float(getattr(r, "motion_blur_shutter", 0.5))
+    if not getattr(r, "use_motion_blur", False) or shutter <= 0.0:
+        return None
+    if not any(anim.is_animated(o) for o in scene.objects):
+        return None
+    n = max(1, min(MOTION_STEPS, int(samples)))
+    cam = scene_camera(scene)
+    follow = (cam is not None and anim.is_animated(cam)
+              and _same_matrix(view, camera_view(cam, width, height)[0].m))
+    frame = scene.frame_current
+    snap = anim.snapshot(scene)
+    out = []
+    try:
+        for i in _shutter_order(n):
+            t = frame + shutter * ((i + 0.5) / n - 0.5)
+            anim.evaluate_scene(scene, t)
+            moved = scene_items(scene)
+            if len(moved) == len(base_items):   # same objects visible: keep materials, take matrices
+                items = [b[:1] + (m[1],) + b[2:] for b, m in zip(base_items, moved)]
+            else:
+                items = base_items
+            out.append((t, items, to_core_lights(light_params(scene)),
+                        list(camera_view(cam, width, height)[0].m) if follow else None))
+    finally:
+        anim.restore(snap)
+    return out
+
+
+# =============================================================================
 # Progressive render job
 # =============================================================================
 class RenderJob:
@@ -316,6 +380,13 @@ class RenderJob:
         self.params = settings_params(scene, preview=False)
         self.target = self.params[0]
         self.aperture, self.focus = aperture, focus
+        self.motion = motion_slices(scene, self.view, width, height, self.items, self.target)
+        if self.motion:
+            # every shutter time gets its share of samples: no pixel may stop early (adaptive off)
+            self.params = self.params[:6] + (0.0,) + self.params[7:]
+            n = len(self.motion)
+            self.quota = [self.target // n + (1 if i < self.target % n else 0) for i in range(n)]
+            self.slice = -1
         self.denoise = bool(getattr(scene.render, "use_denoising", True))
         self.denoised = False
         self.passes = None      # read back when the job finishes (render.output writes them)
@@ -336,9 +407,23 @@ class RenderJob:
         if self.done:
             return
         t0 = time.perf_counter()
-        r = device.get().path_trace(self.width, self.height, self.view, self.proj, self.items, self.lights,
-                                    to_core_settings(self.params, self.chunk, self.aperture, self.focus),
-                                    self._first or _owner is not self, self.materials)
+        settings = to_core_settings(self.params, self.chunk, self.aperture, self.focus)
+        items, lights, view = self.items, self.lights, self.view
+        reset = self._first or _owner is not self
+        if self.motion:
+            if reset:   # (re)start: the first shutter time, empty accumulation
+                self.slice = 0
+                self.quota_left = list(self.quota)
+            elif self.quota_left[self.slice] <= 0:   # this time is done: rebuild at the next one
+                self.slice += 1
+                reset = True
+                settings.keep_accumulation = True
+            _, items, lights, mview = self.motion[self.slice]
+            view = mview or view
+            settings.samples = min(self.chunk, self.quota_left[self.slice])
+            self.quota_left[self.slice] -= settings.samples
+        r = device.get().path_trace(self.width, self.height, view, self.proj, items, lights,
+                                    settings, reset, self.materials)
         _owner = self
         self._first = False
         ms = (time.perf_counter() - t0) * 1000.0

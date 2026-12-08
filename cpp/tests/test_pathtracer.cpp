@@ -290,6 +290,29 @@ TEST_CASE("path tracer: emission, accumulation, adaptive stop and reset", "[path
     CHECK(r.samples == 3);
 }
 
+TEST_CASE("path tracer: a rebuilt scene can keep the accumulation (motion blur)", "[pathtracer]") {
+    VulkanViewport* vp = rt_viewport();
+    if (!vp) SKIP("no Vulkan device with ray queries");
+    vp->clear_environment();
+    std::vector<DrawItem> items;
+    Mat4 view, proj;
+    floor_scene(*vp, items, view, proj, {0, 0, 0});
+    items[0].emission = {1.0, 0.0, 0.0};
+    PathTraceSettings s = standard(4);
+    auto r = vp->path_trace(32, 32, view, proj, items, {}, s, true);
+    // the "next shutter time": the floor glows green instead; half the samples see each
+    items[0].emission = {0.0, 1.0, 0.0};
+    s.keep_accumulation = true;
+    r = vp->path_trace(32, 32, view, proj, items, {}, s, true);
+    CHECK(r.samples == 8);
+    CHECK(centre_linear(r, 32, 32, 2, 0) == Approx(0.5).margin(0.02));
+    CHECK(centre_linear(r, 32, 32, 2, 1) == Approx(0.5).margin(0.02));
+    s.keep_accumulation = false;   // a plain reset still starts over
+    r = vp->path_trace(32, 32, view, proj, items, {}, s, true);
+    CHECK(r.samples == 4);
+    CHECK(centre_linear(r, 32, 32, 2, 0) == Approx(0.0).margin(0.02));
+}
+
 TEST_CASE("path tracer: HDRI environment", "[pathtracer]") {
     VulkanViewport* vp = rt_viewport();
     if (!vp) SKIP("no Vulkan device with ray queries");

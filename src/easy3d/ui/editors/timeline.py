@@ -51,14 +51,17 @@ class TimelineRuler(QWidget):
             p.setPen(QColor(theme.TEXT_DIM))
             p.drawText(QRectF(x - 25, 2, 50, 18), Qt.AlignmentFlag.AlignCenter, str(f))
 
-        # keyframes of the active object (TODO(impl): real animation data)
-        obj = s.active
-        if obj is not None:
-            for kf in obj.props.get("_keyframes", []):
-                x = self._x_for(kf)
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QColor("#e8e8e8"))
-                p.drawPolygon(QPolygonF([QPointF(x, 38), QPointF(x + 6, 44), QPointF(x, 50), QPointF(x - 6, 44)]))
+        # keyframes of the selected objects (the active object's brighter)
+        from ...core import anim
+        shown = {}
+        for obj in s.selected or ([s.active] if s.active else []):
+            for kf in anim.frames(obj):
+                shown[kf] = shown.get(kf, False) or obj is s.active
+        for kf, active in shown.items():
+            x = self._x_for(kf)
+            p.setPen(QPen(QColor("#202020"), 1))
+            p.setBrush(QColor("#f0b030" if active else "#c8c8c8"))
+            p.drawPolygon(QPolygonF([QPointF(x, 38), QPointF(x + 6, 44), QPointF(x, 50), QPointF(x - 6, 44)]))
 
         # playhead
         x = self._x_for(s.frame_current)
@@ -91,13 +94,13 @@ class TimelineEditor(QWidget):
         lay.setSpacing(0)
 
         h = EditorHeader()
-        h.add(self._btn("●", "Auto Keying (placeholder)", lambda: operators.call("anim.keyframe_insert"), True))
+        h.add(self._btn("◆", "Insert Keyframe  (I)", lambda: operators.call("anim.keyframe_insert")))
         h.add(QLabel("  "))
         h.add(self._btn("⏮", "Jump to Start", lambda: self._jump(ctx.scene.frame_start)))
-        h.add(self._btn("◀◀", "Previous Keyframe (placeholder)", lambda: self._step(-10)))
+        h.add(self._btn("◀◀", "Previous Keyframe", lambda: operators.call("screen.keyframe_jump", next=False)))
         self.play_btn = self._btn("▶", "Play / Pause  (Space)", self.toggle_play)
         h.add(self.play_btn)
-        h.add(self._btn("▶▶", "Next Keyframe (placeholder)", lambda: self._step(10)))
+        h.add(self._btn("▶▶", "Next Keyframe", lambda: operators.call("screen.keyframe_jump", next=True)))
         h.add(self._btn("⏭", "Jump to End", lambda: self._jump(ctx.scene.frame_end)))
         h.add_stretch()
         h.add(QLabel("Frame"))
@@ -121,6 +124,7 @@ class TimelineEditor(QWidget):
         lay.addWidget(self.ruler, 1)
         events.subscribe("frame", lambda *_: self._sync())
         events.subscribe("scene", lambda *_: self._sync())
+        events.subscribe("selection", lambda *_: self.ruler.update())
 
     def _btn(self, text, tip, fn, checkable=False):
         b = QToolButton()

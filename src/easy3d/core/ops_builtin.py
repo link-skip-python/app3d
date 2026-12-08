@@ -406,8 +406,6 @@ for _id, _label, _key in [
     ("object.move_to_collection", "Move to Collection", "M"),
     ("object.snap", "Snap", "Shift S"),
     ("object.constraint_add", "Add Constraint", ""),
-    ("anim.keyframe_insert", "Insert Keyframe", "I"),
-    ("anim.keyframe_delete", "Delete Keyframe", "Alt I"),
     # mesh (Edit Mode)
     ("mesh.extrude", "Extrude", "E"),
     ("mesh.inset", "Inset Faces", "I"),
@@ -434,7 +432,6 @@ for _id, _label, _key in [
     ("pose.rest", "Clear Pose", ""),
     ("pose.ik_add", "Add IK", "Shift I"),
     # render
-    ("render.render_animation", "Render Animation", "Ctrl F12"),
     ("render.view_render", "View Render", ""),
     # sound
     ("sound.mixdown", "Mixdown Audio", ""),
@@ -445,6 +442,7 @@ for _id, _label, _key in [
 ]:
     stub_operator(_id, _label, shortcut=_key, destructive=_id in _DESTRUCTIVE_STUBS)
 
+from . import anim_ops as _anim_ops  # noqa: E402,F401  (keyframes)
 from ..io import ops as _io_ops  # noqa: E402,F401  (file, import / export and undo operators)
 from ..materials import ops as _material_ops  # noqa: E402,F401  (nodes, images, library, UVs)
 from ..render import ops as _render_ops  # noqa: E402,F401  (render.write)

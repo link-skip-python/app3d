@@ -95,6 +95,9 @@ struct PathTraceSettings {
     double env_rotation = 0.0;        // degrees around Z
     bool outline = true;              // selection outline from the last render()'s ID buffer
     uint32_t seed = 0;
+    // With reset: rebuild the scene (e.g. objects moved to the next shutter time for motion
+    // blur) but keep adding to the accumulation instead of starting over.
+    bool keep_accumulation = false;
 };
 
 struct PathTraceResult {

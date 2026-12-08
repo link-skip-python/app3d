@@ -337,7 +337,8 @@ PYBIND11_MODULE(_core, m) {
         .def_readwrite("env_strength", &PathTraceSettings::env_strength)
         .def_readwrite("env_rotation", &PathTraceSettings::env_rotation)
         .def_readwrite("outline", &PathTraceSettings::outline)
-        .def_readwrite("seed", &PathTraceSettings::seed);
+        .def_readwrite("seed", &PathTraceSettings::seed)
+        .def_readwrite("keep_accumulation", &PathTraceSettings::keep_accumulation);
 
     py::class_<VulkanViewport>(m, "VulkanViewport",
                                "Offscreen Vulkan deferred viewport. Raises RuntimeError without a Vulkan 1.3 GPU.")

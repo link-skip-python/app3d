@@ -24,6 +24,15 @@ Easy3D is a Blender-like 3D suite. You drive it through MCP tools. Each operator
 | Ready-made setups | `list_presets`, then `preset_apply` |
 | Timing | `scene_frame_range_set`, `scene_frame_set` |
 | See the scene | `get_scene`, `screenshot`, `render_views` |
+| Animate | `anim_keyframe_insert` (channels + frame + value), `anim_keyframes_get`, `anim_interpolation_set` |
+| Render frames | `render_write` (one image), `render_render_animation` (numbered files; motion blur if on) |
+
+## Animation
+Key a value directly, without moving the object first:
+`anim_keyframe_insert(names=["Cube"], channels=["location"], frame=1, value=[0, 0, 0])`, then
+`frame=48, value=[4, 0, 0]`. Channels: `location`, `rotation` (degrees), `scale`, `visible`,
+`props.<name>` (e.g. `props.power` on lights, `props.lens` on cameras). Keys ease in and out (BEZIER)
+unless you pass `interpolation="LINEAR"` or `"CONSTANT"`. `scene_frame_set` shows any frame.
 
 ## Things to know
 - Tools whose description says **NOT IMPLEMENTED YET** are placeholders. They only log a message.

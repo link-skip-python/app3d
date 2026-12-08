@@ -92,6 +92,8 @@ class RenderSettings:
         self.clamp_indirect = 10.0       # 0 = off; tames fireflies
         self.film_transparent = False
         self.view_transform = "AgX"      # or "Standard"
+        self.use_motion_blur = False     # final render: animated objects / camera smear over the shutter
+        self.motion_blur_shutter = 0.5   # frames the shutter stays open, centred on the frame
         self.exposure = 0.0              # stops
         self.output_path = "//render/"
         self.file_format = "PNG"
@@ -196,9 +198,11 @@ class Scene:
 
     # -- time -----------------------------------------------------------------
     def set_frame(self, frame):
+        from . import anim
         frame = int(frame)
         if frame != self.frame_current:
             self.frame_current = frame
+            anim.evaluate_scene(self, frame)
             events.emit("frame", frame)
 
     # -- info -----------------------------------------------------------------

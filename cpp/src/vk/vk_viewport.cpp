@@ -1811,6 +1811,7 @@ struct VulkanViewport::Impl {
         if (!rt) throw std::runtime_error("hardware ray tracing is not available on " + name);
         if (w <= 0 || h <= 0 || w > 16384 || h > 16384) throw std::invalid_argument("bad path trace size");
         ensure_pt_targets(w, h);
+        const bool keep = st.keep_accumulation && pt_ready && pt_samples > 0;
         if (!pt_ready) reset = true;
 
         uint32_t instance_count = 0;
@@ -1818,7 +1819,7 @@ struct VulkanViewport::Impl {
         if (reset) {
             vkDeviceWaitIdle(device);
             new_blas = prepare_scene(items, lights, materials, instance_count);
-            pt_samples = 0;
+            if (!keep) pt_samples = 0;
         }
 
         const int max_samples = std::max(st.max_samples, 1);
@@ -1851,7 +1852,7 @@ struct VulkanViewport::Impl {
         pp.sampling[0] = env_mean;
         last_pp = pp;
         last_ids = ids;
-        PathTraceResult res = dispatch(w, h, pp, ids, reset, instance_count, new_blas);
+        PathTraceResult res = dispatch(w, h, pp, ids, reset, instance_count, new_blas, reset && !keep);
         pt_samples += add;
         res.samples = pt_samples;
         return res;
@@ -1860,7 +1861,7 @@ struct VulkanViewport::Impl {
     // Runs the path tracing shader once with `pp` (samples, or only the display when pp.frame[0]
     // is 0) and reads the RGBA8 image back.
     PathTraceResult dispatch(int w, int h, const PTParams& pp, bool ids, bool reset, uint32_t instance_count,
-                             const std::vector<GpuMesh*>& new_blas) {
+                             const std::vector<GpuMesh*>& new_blas, bool clear = true) {
         std::memcpy(pt_ubo.mapped, &pp, sizeof(pp));
         vmaFlushAllocation(allocator, pt_ubo.alloc, 0, VK_WHOLE_SIZE);
         write_pt_descriptors(ids);
@@ -1872,8 +1873,8 @@ struct VulkanViewport::Impl {
         constexpr auto CLEAR = VK_PIPELINE_STAGE_2_CLEAR_BIT;
         constexpr auto TW = VK_ACCESS_2_TRANSFER_WRITE_BIT;
         begin();
-        if (reset) {
-            record_acceleration(instance_count, new_blas);
+        if (reset) record_acceleration(instance_count, new_blas);
+        if (reset && clear) {
             VkClearColorValue zero{};
             VkImageSubresourceRange range{COLOR, 0, 1, 0, 1};
             for (Image* img : {&accum, &aux, &aov_alb, &aov_nrm})

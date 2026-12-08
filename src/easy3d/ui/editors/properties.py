@@ -168,6 +168,16 @@ class PropertiesEditor(QWidget):
         sampling.add_row("Denoise Viewport", dv)
         lay.addWidget(sampling)
 
+        blur = CollapsiblePanel("Motion Blur")
+        mbo = QCheckBox()
+        mbo.setChecked(bool(getattr(r, "use_motion_blur", False)))
+        mbo.toggled.connect(setter("use_motion_blur", False))
+        blur.add_row("Motion Blur", mbo)
+        sh = FloatField(getattr(r, "motion_blur_shutter", 0.5), 0.05, 2, 0.0, 10.0)
+        sh.valueChanged.connect(setter("motion_blur_shutter", False))
+        blur.add_row("Shutter (frames)", sh)
+        lay.addWidget(blur)
+
         paths = CollapsiblePanel("Light Paths")
         mb = IntField(getattr(r, "max_bounces", 8), 0, 1024)
         mb.valueChanged.connect(setter("max_bounces"))
