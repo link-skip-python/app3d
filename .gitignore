@@ -28,3 +28,4 @@ assets/particles/**
 !assets/mocap/manifest.jsonl
 !assets/volumes/manifest.jsonl
 !assets/particles/manifest.jsonl
+build-tests/

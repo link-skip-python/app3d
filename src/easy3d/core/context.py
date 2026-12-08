@@ -92,6 +92,7 @@ class Preferences:
         self.theme = "Dark Grey"
         self.render_device = "CPU"      # TODO(impl): GPU selection
         self.undo_steps = 32
+        self.autosave_minutes = 2       # 0 = off (core/autosave.py)
         self.addons_enabled: set[str] = set()
 
 

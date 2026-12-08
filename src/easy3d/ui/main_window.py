@@ -13,16 +13,19 @@
  +-------------------------------------------------------------+
 """
 
-from PySide6.QtCore import Qt
+import os
+
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QMessageBox, QSplitter, QTabWidget, QVBoxLayout, QWidget
 
 from .. import APP_NAME, __version__
-from ..core import events, log, operators
+from ..core import autosave, crash, events, files, log, operators
+from ..core.undo import stack as undo_stack
 from ..core.native import describe as native_describe
 from ..core.startup import load_startup_scene
 from ..render import get_engine
-from . import menus
+from . import file_ui, menus
 from .addon_api import AddonAPI
 from .dialogs import OperatorSearch, PreferencesDialog, RenderWindow
 from .editors.info_log import InfoLog
@@ -109,6 +112,50 @@ class MainWindow(QMainWindow):
         self._build_menubar()
         self.viewport.setFocus()
 
+        # -- files, undo, autosave ----------------------------------------------------------
+        files.ask_path = file_ui.ask_path(self, ctx)
+        undo_stack.limit = ctx.prefs.undo_steps
+        events.subscribe("file", lambda *_: self._update_title())
+        events.subscribe("undo", lambda *_: self._update_title())
+        self._autosave = QTimer(self)
+        self._autosave.timeout.connect(self._autosave_tick)
+        events.subscribe("prefs", lambda *_: self._restart_autosave())
+        self._restart_autosave()
+        self._update_title()
+
+    def _update_title(self):
+        name = os.path.basename(self.ctx.filepath) if self.ctx.filepath else "(unsaved)"
+        steps = undo_stack.steps
+        dirty = bool(steps) and undo_stack._saved is not steps[undo_stack.index]
+        self.setWindowTitle(f"{APP_NAME} {__version__}  —  {name}{' *' if dirty else ''}")
+
+    def _restart_autosave(self):
+        minutes = self.ctx.prefs.autosave_minutes
+        if minutes > 0:
+            self._autosave.start(int(minutes * 60_000))
+        else:
+            self._autosave.stop()
+
+    def _autosave_tick(self):
+        if self.viewport.modal is None:
+            autosave.tick(self.ctx)
+
+    def startup_checks(self):
+        file_ui.startup_checks(self, self.ctx)
+
+    def closeEvent(self, e):
+        if not file_ui.maybe_save(self, self.ctx):
+            e.ignore()
+            return
+        autosave.shutdown()
+        crash.shutdown()
+        super().closeEvent(e)
+
+    def _guarded(self, idname):
+        """Menu entries that replace the scene ask to save unsaved changes first."""
+        if file_ui.maybe_save(self, self.ctx):
+            operators.call(idname)
+
     def showEvent(self, e):
         super().showEvent(e)
         if not self._sized:   # apply proportions once the real window size is known
@@ -128,7 +175,8 @@ class MainWindow(QMainWindow):
                            shortcut="Ctrl ,")
         operators.register("wm.search", "Search Operators", lambda ctx: self._search(), shortcut="F3")
         operators.register("wm.new", "New File", lambda ctx: load_startup_scene(ctx), shortcut="Ctrl N",
-                           description="Discard the scene and start from the baseplate.", destructive=True)
+                           description="Discard the scene and start from the baseplate.", destructive=True,
+                           undo=False)
         operators.register("screen.play", "Play Animation", lambda ctx: self.timeline.toggle_play(), shortcut="Space")
         operators.register("wm.fullscreen", "Toggle Fullscreen", lambda ctx: self._fullscreen(), shortcut="F11")
         operators.register("wm.about", "About", lambda ctx: self._about())
@@ -189,9 +237,28 @@ class MainWindow(QMainWindow):
         if op.shortcut:
             act.setShortcut(QKeySequence(op.shortcut.replace(" ", "+")))
             act.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
-        act.triggered.connect(lambda _=False: operators.call(idname))
+        if idname in ("wm.new", "wm.open", "wm.revert", "wm.recover_autosave"):
+            act.triggered.connect(lambda _=False: self._guarded(idname))
+        else:
+            act.triggered.connect(lambda _=False: operators.call(idname))
         menu.addAction(act)
         return act
+
+    def _fill_recent(self, menu):
+        menu.clear()
+        paths = files.recent_files()
+        if not paths:
+            menu.addAction("(empty)").setEnabled(False)
+            return
+        for p in paths:
+            act = menu.addAction(os.path.basename(p))
+            act.setToolTip(p)
+            act.setEnabled(os.path.exists(p))
+            act.triggered.connect(lambda _=False, path=p: self._open_recent(path))
+
+    def _open_recent(self, path):
+        if file_ui.maybe_save(self, self.ctx):
+            operators.call("wm.open", filepath=path)
 
     def _build_menubar(self):
         mb = self.menuBar()
@@ -200,18 +267,20 @@ class MainWindow(QMainWindow):
         m = self.menus["File"] = mb.addMenu("File")
         sa(m, "wm.new")
         sa(m, "wm.open")
-        m.addMenu("Open Recent  •").addAction("(empty)").setEnabled(False)
+        recent = m.addMenu("Open Recent")
+        recent.aboutToShow.connect(lambda: self._fill_recent(recent))
         sa(m, "wm.revert")
+        sa(m, "wm.recover_autosave")
         m.addSeparator()
         sa(m, "wm.save")
         sa(m, "wm.save_as")
         m.addSeparator()
         sa(m, "wm.link")
         imp = m.addMenu("Import")
-        for op in ("wm.import_obj", "wm.import_fbx", "wm.import_gltf", "wm.import_stl"):
+        for op in ("wm.import_obj", "wm.import_gltf", "wm.import_usd", "wm.import_fbx", "wm.import_stl"):
             menus.op_action(imp, op)
         exp = m.addMenu("Export")
-        for op in ("wm.export_obj", "wm.export_fbx", "wm.export_gltf", "wm.export_stl"):
+        for op in ("wm.export_obj", "wm.export_gltf", "wm.export_usd", "wm.export_fbx", "wm.export_stl"):
             menus.op_action(exp, op)
         m.addSeparator()
         quit_ = m.addAction("Quit")
@@ -221,7 +290,7 @@ class MainWindow(QMainWindow):
         m = self.menus["Edit"] = mb.addMenu("Edit")
         sa(m, "ed.undo")
         sa(m, "ed.redo")
-        menus.op_action(m, "ed.undo_history")
+        m.addAction("Undo History...").triggered.connect(lambda: file_ui.UndoHistoryDialog(self).exec())
         m.addSeparator()
         sa(m, "wm.search", "Operator Search...")
         m.addSeparator()

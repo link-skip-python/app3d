@@ -9,7 +9,8 @@ from PySide6.QtWidgets import (
 )
 
 from .. import APP_NAME, __version__, addons
-from ..core import keymap, operators
+from ..core import events, keymap, operators
+from ..core.undo import stack as undo_stack
 from ..core.native import describe as native_describe
 from ..core.stub import not_implemented
 from .widgets import FloatField, IntField
@@ -135,9 +136,13 @@ class PreferencesDialog(QDialog):
         dev.addItems(["CPU", "GPU (CUDA)  •", "GPU (Vulkan)  •"])
         dev.currentIndexChanged.connect(lambda i: i and not_implemented("GPU render devices"))
         f.addRow("Render Device", dev)
-        undo = IntField(prefs.undo_steps, 0, 256)
-        undo.valueChanged.connect(lambda v: setattr(prefs, "undo_steps", v))
+        undo = IntField(prefs.undo_steps, 1, 256)
+        undo.valueChanged.connect(lambda v: (setattr(prefs, "undo_steps", v), setattr(undo_stack, "limit", v)))
         f.addRow("Undo Steps", undo)
+        autosave_min = IntField(prefs.autosave_minutes, 0, 60)
+        autosave_min.setToolTip("Minutes between autosaves of unsaved work (0 = off). Used for crash recovery.")
+        autosave_min.valueChanged.connect(lambda v: (setattr(prefs, "autosave_minutes", v), events.emit("prefs")))
+        f.addRow("Autosave (minutes)", autosave_min)
         f.addRow("Native Core", QLabel(native_describe()))
         f.addRow("Version", QLabel(f"{APP_NAME} {__version__}"))
         tabs.addTab(w, "System")

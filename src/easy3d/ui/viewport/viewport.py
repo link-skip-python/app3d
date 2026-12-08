@@ -21,7 +21,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
-from ...core import events, keymap, log, models, operators
+from ...core import events, keymap, log, models, operators, undo
 from ...core.context import SHADING, TOOLS
 from ...core.mathutils import Mat4, Vec3
 from ...core.scene import Mesh
@@ -31,7 +31,7 @@ from .. import menus, theme
 from .camera import OrbitCamera
 from .glyphs import GLYPHS
 from .gpu import GpuRenderer
-from .modal import AXES, ModalTransform
+from .modal import AXES, LABELS, ModalTransform
 
 LIGHT_DIR = Vec3(0.35, 0.55, 0.75).normalized()   # in view space
 AXIS_COLORS = {"X": theme.AXIS_X, "Y": theme.AXIS_Y, "Z": theme.AXIS_Z}
@@ -680,6 +680,7 @@ class Viewport(QWidget):
                 scene.deselect_all()
         else:
             scene.select(hit, extend=extend, toggle=extend)
+        undo.stack.checkpoint("Select")
 
     def _box_select(self, rect, extend):
         scene = self.ctx.scene
@@ -700,6 +701,7 @@ class Viewport(QWidget):
                 hits.append(o)
         if hits or not extend:
             scene.select_many(hits, extend=extend)
+            undo.stack.checkpoint("Box Select")
 
     # =====================================================================
     # Keyboard
@@ -767,6 +769,7 @@ class Viewport(QWidget):
             self.frame_objects(scene.selected)
         elif action == "deselect_all":
             scene.deselect_all()
+            undo.stack.checkpoint("Deselect All")
         elif action == "duplicate_move":
             if operators.call("object.duplicate"):
                 self._start_modal("MOVE", QPointF(self.mapFromGlobal(QCursor.pos())))
@@ -786,16 +789,21 @@ class Viewport(QWidget):
             log.info("Select an object first")
             return
         self.modal = modal
+        undo.stack.pause()      # the transform becomes one step when it is confirmed
         self.grabMouse()
         events.emit("status", modal.status_text())
         self.update()
 
     def _finish_modal(self, confirm):
+        kind = self.modal.kind
         if confirm:
             self.modal.confirm()
         else:
             self.modal.cancel()
         self.modal = None
+        undo.stack.resume()
+        if confirm:
+            undo.stack.checkpoint(LABELS.get(kind, "Transform"))
         self.releaseMouse()
         events.emit("status", "")
         self.update()

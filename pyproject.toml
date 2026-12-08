@@ -8,11 +8,12 @@ version = "0.0.1"
 description = "A Blender-like 3D creation suite (skeleton with stubs)"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["PySide6>=6.6"]
+dependencies = ["PySide6>=6.6", "usd-core>=24.0"]   # usd-core: the native .usd file format
 
 [project.optional-dependencies]
 package = ["pyinstaller>=6.0"]
 assets = ["pillow>=10"]   # tools/fetch_*.py (texture packing for the asset library)
+test = ["pytest>=8"]
 
 [project.scripts]
 easy3d = "easy3d.__main__:main"
@@ -21,3 +22,7 @@ easy3d-mcp = "easy3d.agent.bridge:main"
 [tool.scikit-build]
 wheel.packages = ["src/easy3d"]
 cmake.build-type = "Release"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

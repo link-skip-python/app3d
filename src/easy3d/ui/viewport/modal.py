@@ -113,8 +113,7 @@ class ModalTransform:
         self.value_text = f"Scale: {f:.3f}" + (f" along {self.axis}" if self.axis else "")
 
     def confirm(self):
-        events.emit("transform")
-        # TODO(impl): push an undo step
+        events.emit("transform")   # the viewport records the undo step (Viewport._finish_modal)
 
     def cancel(self):
         self._restore()

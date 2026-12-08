@@ -181,8 +181,17 @@ F3 search, presets and agents all go through the same path.
 - [ ] Asset browser panel (thumbnails, search over the manifests, drag into the scene, CREDITS for CC-BY)
 
 ### Phase 3: Usable tool
-Command-pattern undo · USD save/load with `easy3d:` attributes · autosave/recovery · OBJ/glTF/USD
-I/O · pytest + Catch2 + CI · crash logs.
+- [x] Undo / redo (`core/undo.py`): snapshot commands, mesh geometry shared between steps until it changes, objects keep their identity. Every operator is one step (nested ones fold in), G/R/S on confirm, viewport selection, panel edits merged per field. Undo History dialog + `ed.undo_history(step)` for agents
+- [x] Native file = USD (`io/usd_io.py`): real UsdGeom meshes, cameras, UsdLux lights, UsdPreviewSurface materials, Z up / metres, plus `easy3d:` attributes for everything else (lossless round trip). Atomic saves. Foreign USD opens as an untitled scene
+- [x] Open / Save / Save As / Revert / Open Recent, unsaved-changes prompt, `*` in the title
+- [x] Import / export: OBJ (+MTL), glTF 2.0 (.glb/.gltf; reads the gltfpack-compressed library), USD. Y-up ↔ Z-up, transforms kept, seams welded
+- [x] Autosave (Preferences, default 2 min) + crash recovery prompt at the next start
+- [x] Crash logs: Python errors and native crashes (faulthandler) → redacted reports; dev builds offer to file them as GitHub issues with your `gh` login
+- [x] Tests: pytest (43: undo, files, formats, autosave, crash, offscreen UI flows), Catch2 (math, mesh, headless Vulkan render / pick / depth)
+- [x] GitHub Actions: Windows, Python tests + C++ build + Catch2 on lavapipe + module build
+- [ ] FBX and STL import / export (still stubs)
+- [ ] Textures on import (glTF / USD image maps) once materials have image textures
+- [ ] Golden-image render tests (decision #89, with the path tracer in Phase 4)
 
 ### Phase 4: Path tracer
 Hardware RT pipeline · Principled BSDF · node→GLSL compiler · lights + HDRI + ReSTIR · progressive

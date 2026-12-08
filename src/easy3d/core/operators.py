@@ -25,6 +25,7 @@ class Operator:
     shortcut: str = ""
     params: Optional[dict] = None   # JSON schema of keyword arguments (also the MCP tool schema)
     destructive: bool = False       # agents must get user approval first (decision #48)
+    undo: bool = True               # record an undo step when the scene changed (core/undo.py)
 
     @property
     def is_stub(self):
@@ -34,17 +35,20 @@ class Operator:
 _registry: dict[str, Operator] = {}
 
 
-def register(idname, label, fn=None, description="", shortcut="", params=None, destructive=False):
-    op = Operator(idname, label, fn, description, shortcut, params, destructive)
+def register(idname, label, fn=None, description="", shortcut="", params=None, destructive=False, undo=True):
+    op = Operator(idname, label, fn, description, shortcut, params, destructive, undo)
     _registry[idname] = op
     return op
 
 
-def operator(idname, label, description="", shortcut="", params=None, destructive=False):
-    """Decorator for implemented operators. ``fn(ctx, **kwargs)``."""
+def operator(idname, label, description="", shortcut="", params=None, destructive=False, undo=True):
+    """Decorator for implemented operators. ``fn(ctx, **kwargs)``.
+
+    ``undo=False`` for operators that manage the undo history themselves (undo, redo, open, new).
+    """
 
     def decorator(fn):
-        register(idname, label, fn, description, shortcut, params, destructive)
+        register(idname, label, fn, description, shortcut, params, destructive, undo)
         return fn
 
     return decorator
@@ -101,9 +105,13 @@ def call(idname, raise_errors=False, **kwargs):
         not_implemented(op.label)
         return None
     from .context import ctx
+    from .undo import stack
 
     try:
-        return op.fn(ctx, **kwargs)
+        if not op.undo:
+            return op.fn(ctx, **kwargs)
+        with stack.group(op.label):   # one undo step; nested operator calls fold into it
+            return op.fn(ctx, **kwargs)
     except ValueError as exc:
         if raise_errors:
             raise

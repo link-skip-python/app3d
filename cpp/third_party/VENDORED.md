@@ -10,6 +10,7 @@ Update a dependency by replacing its folder and its commit below.
 | `vma` | github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator | `0f1a757da579831283413295cc7f3b47eb521c77` | 2026-10-26 | MIT | `vk_mem_alloc.h` |
 | `vk-bootstrap` | github.com/charles-lunarg/vk-bootstrap | `12b136996dbe51010fceea76e2d81bb7a070c693` | 2026-11-25 | MIT | `src/*` |
 | `glm` | github.com/g-truc/glm | `6f14f4792a0cde5d0cf2c910506724d61cb95834` | 2026-04-07 | MIT (Happy Bunny) | `glm/` |
+| `catch2` | github.com/catchorg/Catch2 | tag `v3.16.1` | 2026-10-08 | BSL-1.0 | `extras/catch_amalgamated.hpp` / `.cpp` (sha256 `f354576b…` / `51cbc6fe…`), `LICENSE.txt`. Only built with `-DEASY3D_BUILD_TESTS=ON` |
 
 The only tool used from the Vulkan SDK is `glslangValidator`, which compiles shaders at build time
 (decision #6). Vulkan itself is loaded at runtime by volk from the driver's `vulkan-1.dll`, so nothing
@@ -17,7 +18,7 @@ links against the SDK.
 
 ## GPU upscaler SDKs (decision #13, used from Phase 4)
 
-Downloaded by hand from the vendors and trimmed to what App3D links or ships. The DLLs are stored with
+Downloaded by hand from the vendors and trimmed to what Easy3D links or ships. The DLLs are stored with
 Git LFS (see `.gitattributes`). They are loaded at runtime, only when the user picks that upscaler.
 
 | Folder | Source | Version | License | What we keep |

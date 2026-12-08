@@ -7,7 +7,6 @@ Only the data model + node catalogue exist. Evaluating a tree is a stub:
 """
 
 from dataclasses import dataclass, field
-import itertools
 
 from ..core.stub import not_implemented
 
@@ -97,7 +96,19 @@ _nt("COMPOSITOR", "glare", "Glare", "Color", [("Image", "image")], [("Image", "i
 _nt("COMPOSITOR", "composite", "Composite", "Output", [("Image", "image")], [])
 
 
-_ids = itertools.count(1)
+_last_id = [0]
+
+
+def _new_id():
+    _last_id[0] += 1
+    return _last_id[0]
+
+
+def _claim_id(i):
+    """Use an id from a file / undo snapshot and keep new ids above it."""
+    i = int(i)
+    _last_id[0] = max(_last_id[0], i)
+    return i
 
 
 @dataclass
@@ -105,7 +116,7 @@ class Node:
     type: NodeType
     x: float = 0.0
     y: float = 0.0
-    id: int = field(default_factory=lambda: next(_ids))
+    id: int = field(default_factory=_new_id)
     values: dict = field(default_factory=dict)  # unlinked input values
 
 
@@ -146,6 +157,47 @@ class NodeTree:
 
     def evaluate(self):
         not_implemented(f"{dict(TREE_TYPES)[self.tree_type]} evaluation")  # TODO(impl)
+
+    # -- serialization (undo snapshots and .usd files) -------------------------------
+    def to_dict(self):
+        return {
+            "type": self.tree_type, "name": self.name,
+            "nodes": [{"id": n.id, "node": n.type.idname, "x": n.x, "y": n.y, "values": _plain(n.values)}
+                      for n in self.nodes],
+            "links": [[l.from_node.id, l.from_socket, l.to_node.id, l.to_socket] for l in self.links],
+        }
+
+    def load_dict(self, d):
+        """Replace this tree's contents in place (editors keep their reference to the tree)."""
+        self.tree_type = d.get("type", self.tree_type)
+        self.name = d.get("name", self.name)
+        catalogue = NODE_TYPES.get(self.tree_type, {})
+        by_id = {}
+        self.nodes = []
+        for nd in d.get("nodes", []):
+            ntype = catalogue.get(nd.get("node"))
+            if ntype is None:
+                continue   # node type from a newer version: skip rather than fail the whole file
+            node = Node(ntype, float(nd.get("x", 0)), float(nd.get("y", 0)),
+                        id=_claim_id(nd["id"]) if "id" in nd else _new_id(), values=dict(nd.get("values", {})))
+            by_id[nd.get("id")] = node
+            self.nodes.append(node)
+        self.links = [Link(by_id[a], int(sa), by_id[b], int(sb))
+                      for a, sa, b, sb in d.get("links", []) if a in by_id and b in by_id]
+        return self
+
+    @staticmethod
+    def from_dict(d):
+        return NodeTree(d.get("type", "SHADER"), d.get("name", "NodeTree")).load_dict(d)
+
+
+def _plain(value):
+    """Copy of a node value dict with tuples as lists (JSON friendly, and detached from the node)."""
+    if isinstance(value, dict):
+        return {k: _plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    return value
 
 
 def default_tree(tree_type):

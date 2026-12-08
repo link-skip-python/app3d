@@ -32,6 +32,31 @@ The viewport uses Vulkan 1.3 when it can (offscreen deferred renderer, GPU picki
 it picked. Set `EASY3D_VIEWPORT=painter` to force the pure-Python fallback, or
 `EASY3D_VK_VALIDATION=1` to turn on the Vulkan validation layers while debugging.
 
+### Files
+
+Scenes are saved as **USD** (`.usdc` binary, `.usda` text), which Blender, Houdini and usdview open
+too. File ▸ Import / Export reads and writes OBJ, glTF 2.0 and USD. Unsaved work is autosaved every
+2 minutes (Edit ▸ Preferences ▸ System); after a crash Easy3D offers to recover it at the next start.
+Crash reports go to `%LOCALAPPDATA%\Easy3D\crashes`. In a git checkout with `gh` installed, the next
+start asks whether to file them as GitHub issues with your own `gh` login.
+
+### Tests
+
+```bat
+.venv\Scripts\pip install pytest
+.venv\Scripts\python -m pytest
+```
+
+C++ (Catch2, includes headless Vulkan render tests; run from a VS developer prompt):
+
+```bat
+cmake -S . -B build-tests -G Ninja -DEASY3D_BUILD_MODULE=OFF -DEASY3D_BUILD_TESTS=ON
+cmake --build build-tests && ctest --test-dir build-tests --output-on-failure
+```
+
+GitHub Actions runs both on Windows for every push (`.github/workflows/ci.yml`), with Mesa's lavapipe
+standing in for a GPU.
+
 ### One .exe
 
 ```bat

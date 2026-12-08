@@ -1,0 +1,70 @@
+# Windows build and tests (decision #91). Vulkan runs on Mesa's lavapipe (a CPU Vulkan driver), so
+# the renderer tests execute for real without a GPU.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: Python tests (core, files, undo, UI offscreen)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          lfs: false        # the LFS DLLs are big; only gltfpack is needed (next step)
+      - name: Fetch gltfpack from Git LFS
+        run: git lfs pull --include="tools/bin/gltfpack.exe"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt pytest pillow
+      - name: pytest
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest -q -rs
+
+  cpp:
+    name: C++ build + Catch2 tests (lavapipe) + Python module
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          lfs: false
+      - name: Vulkan SDK, runtime and lavapipe
+        uses: jakoch/install-vulkan-sdk-action@v1
+        with:
+          install_runtime: true
+          install_lavapipe: true
+          cache: true
+          stripdown: true
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Configure
+        run: cmake -S . -B build-tests -G Ninja -DCMAKE_BUILD_TYPE=Release -DEASY3D_BUILD_MODULE=OFF -DEASY3D_BUILD_TESTS=ON
+      - name: Build
+        run: cmake --build build-tests
+      - name: Catch2 tests
+        run: ctest --test-dir build-tests --output-on-failure
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Build and install the Python module
+        run: python -m pip install . pytest pillow
+      - name: Module renders a frame on lavapipe
+        run: |
+          python -c "from easy3d import _core; v = _core.VulkanViewport(); print('device:', v.device_name); s = _core.ViewportSettings(); v.upload_mesh(1, [(0,0,0),(1,0,0),(0,1,0)], [[0,1,2]]); import math; I=[1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]; out = v.render(64, 48, I, I, [(1, I, (1,0,0), 7, 0)], s); assert len(out) == 64*48*4; print('frame ok')"

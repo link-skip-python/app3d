@@ -378,27 +378,15 @@ def frame_range_set(ctx, start=None, end=None, fps=None):
 # Stubs - everything below is waiting to be implemented.  TODO(impl)
 # =========================================================================
 
-_DESTRUCTIVE_STUBS = {"wm.open", "wm.revert", "wm.save_as", "mesh.delete", "object.join", "object.transform_apply"}
+_DESTRUCTIVE_STUBS = {"mesh.delete", "object.join", "object.transform_apply"}
 
 for _id, _label, _key in [
     # file
-    ("wm.open", "Open File", "Ctrl O"),
-    ("wm.save", "Save", "Ctrl S"),
-    ("wm.save_as", "Save As", "Ctrl Shift S"),
-    ("wm.revert", "Revert", ""),
-    ("wm.import_obj", "Import Wavefront (.obj)", ""),
     ("wm.import_fbx", "Import FBX (.fbx)", ""),
-    ("wm.import_gltf", "Import glTF 2.0 (.glb/.gltf)", ""),
     ("wm.import_stl", "Import STL (.stl)", ""),
-    ("wm.export_obj", "Export Wavefront (.obj)", ""),
     ("wm.export_fbx", "Export FBX (.fbx)", ""),
-    ("wm.export_gltf", "Export glTF 2.0 (.glb/.gltf)", ""),
     ("wm.export_stl", "Export STL (.stl)", ""),
     ("wm.link", "Link / Append", ""),
-    # edit
-    ("ed.undo", "Undo", "Ctrl Z"),
-    ("ed.redo", "Redo", "Ctrl Shift Z"),
-    ("ed.undo_history", "Undo History", ""),
     # object
     ("object.parent_set", "Set Parent", "Ctrl P"),
     ("object.join", "Join", "Ctrl J"),
@@ -446,3 +434,5 @@ for _id, _label, _key in [
     ("wm.report_bug", "Report a Bug", ""),
 ]:
     stub_operator(_id, _label, shortcut=_key, destructive=_id in _DESTRUCTIVE_STUBS)
+
+from ..io import ops as _io_ops  # noqa: E402,F401  (file, import / export and undo operators)

@@ -8,7 +8,12 @@ from ..materials.nodes import default_tree
 
 
 def load_startup_scene(ctx):
+    from ..materials.material import reset_materials
+    from .undo import stack
+
+    reset_materials()
     ctx.new_scene()
+    ctx.filepath = None
     scene = ctx.scene
     scene.sequencer = Sequencer()
     scene.node_trees = {t: default_tree(t) for t in ("GEOMETRY", "SOUND", "COMPOSITOR")}
@@ -24,5 +29,7 @@ def load_startup_scene(ctx):
 
     scene.active = None
     scene.selected = []
+    stack.reset(scene, saved=True)   # a fresh scene has nothing to lose
     events.emit("scene")
     events.emit("selection")
+    events.emit("file", None)
