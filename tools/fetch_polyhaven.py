@@ -4,8 +4,10 @@
     .venv\\Scripts\\python tools\\fetch_polyhaven.py --res 1k --limit 100
 
 * No API key needed. Poly Haven asks API users to send a descriptive User-Agent, which we do.
-* glTF + .bin + PBR textures per model in assets/models/polyhaven/<id>/, plus a thumbnail.
-  Every file is checked against the MD5 Poly Haven publishes.
+* Each model's glTF + .bin + PBR textures are downloaded to a temp folder (every file checked
+  against the MD5 Poly Haven publishes), packed with gltfpack into one compressed
+  assets/models/polyhaven/<id>.glb (~6x smaller, tools/assetpack.py), then the originals are deleted.
+  A thumbnail is kept next to it as <id>.webp.
 * Useful categories first (weapons, tools, electronics, industrial, props, containers, ...).
 * Manifest: assets/models/polyhaven_manifest.jsonl (separate from the Sketchfab manifest so both
   fetchers can run at the same time). Resumable.
@@ -18,7 +20,12 @@ import json
 import os
 import time
 import urllib.error
+import shutil
+import sys
 import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import assetpack  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "assets", "models", "polyhaven")
@@ -70,6 +77,8 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="stop after this many (0 = all)")
     args = ap.parse_args()
     os.makedirs(OUT, exist_ok=True)
+    if not assetpack.available():
+        sys.exit("tools/bin/gltfpack.exe is missing (see tools/assetpack.py)")
 
     have = set()
     if os.path.exists(MANIFEST):
@@ -91,7 +100,7 @@ def main():
             if not entry:
                 log(f"skip {asset_id}: no glTF")
                 continue
-            folder = os.path.join(OUT, asset_id)
+            folder = os.path.join(OUT, "_download", asset_id)
             os.makedirs(folder, exist_ok=True)
             items = [(os.path.basename(entry["url"]), entry)] + list(entry.get("include", {}).items())
             total = 0
@@ -109,26 +118,30 @@ def main():
                     fh.write(data)
                 os.replace(path + ".part", path)
                 total += len(data)
+            packed = assetpack.compress(os.path.join(folder, os.path.basename(entry["url"])),
+                                        os.path.join(OUT, f"{asset_id}.glb"))
+            shutil.rmtree(folder)
             thumb = None
             if info.get("thumbnail_url"):
                 try:
-                    with open(os.path.join(folder, "thumbnail.webp"), "wb") as fh:
+                    with open(os.path.join(OUT, f"{asset_id}.webp"), "wb") as fh:
                         fh.write(get(info["thumbnail_url"], raw=True))
-                    thumb = f"polyhaven/{asset_id}/thumbnail.webp"
+                    thumb = f"polyhaven/{asset_id}.webp"
                 except Exception:   # noqa: BLE001 - optional
                     pass
             rec = {"id": asset_id, "name": info.get("name", asset_id),
-                   "file": f"polyhaven/{asset_id}/{os.path.basename(entry['url'])}", "thumbnail": thumb,
+                   "file": f"polyhaven/{asset_id}.glb", "thumbnail": thumb,
                    "source": "polyhaven", "license": "CC0", "author": ", ".join(info.get("authors", {}).keys()),
                    "url": f"https://polyhaven.com/a/{asset_id}", "categories": info.get("categories", []),
                    "tags": info.get("tags", []), "polycount": info.get("polycount"),
-                   "dimensions_mm": info.get("dimensions"), "resolution": args.res, "bytes": total,
+                   "dimensions_mm": info.get("dimensions"), "resolution": args.res, "bytes": packed,
+                   "original_bytes": total, "compressed": assetpack.TAG,
                    "downloaded": dt.date.today().isoformat()}
             with open(MANIFEST, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
             have.add(asset_id)
             done += 1
-            log(f"{len(have)}/{len(assets)} {rec['name']} [{', '.join(rec['categories'][:2])}] {total / 1e6:.1f} MB")
+            log(f"{len(have)}/{len(assets)} {rec['name']} [{', '.join(rec['categories'][:2])}] {total / 1e6:.1f} -> {packed / 1e6:.1f} MB")
         except Exception as e:   # noqa: BLE001 - log and move on
             log(f"failed {asset_id}: {e}")
         time.sleep(0.5)

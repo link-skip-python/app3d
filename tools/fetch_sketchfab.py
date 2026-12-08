@@ -7,7 +7,8 @@
   license and source URL of every model go into assets/models/manifest.jsonl, and
   assets/models/CREDITS.md is regenerated from it (CC-BY requires attribution).
 * Priority: weapons and military, then gadgets, tech, tools and vehicles, then general props.
-* Saves GLB (one self-contained file) plus a small thumbnail for the asset browser:
+* Saves GLB (one self-contained file), compressed with gltfpack (tools/assetpack.py, ~6x smaller),
+  plus a small thumbnail for the asset browser:
   assets/models/<bucket>/<name>_<uid8>.glb / .jpg
 * Resumable: models already in the manifest or in skipped.jsonl are never fetched twice.
 * Polite: one request at a time, backs off on HTTP 429 / 5xx, stops when free disk space gets low.
@@ -24,6 +25,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import assetpack  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "assets", "models")
@@ -141,7 +145,7 @@ def pick_thumb(model):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", type=int, default=3000)
-    ap.add_argument("--max-mb", type=float, default=50.0, help="skip GLBs bigger than this")
+    ap.add_argument("--max-mb", type=float, default=150.0, help="skip downloads bigger than this (before compression)")
     ap.add_argument("--min-free-gb", type=float, default=40.0, help="stop when the disk gets this full")
     ap.add_argument("--pause", type=float, default=1.0, help="seconds between models")
     args = ap.parse_args()
@@ -155,6 +159,8 @@ def main():
 
     have = read_ids(MANIFEST, "uid")
     skipped = read_ids(SKIPPED, "uid")
+    if not assetpack.available():
+        sys.exit("tools/bin/gltfpack.exe is missing (see tools/assetpack.py)")
     log(f"start: {len(have)} models already, target {args.target}")
 
     for bucket, params in SOURCES:
@@ -213,9 +219,17 @@ def main():
                         append(SKIPPED, {"uid": uid, "reason": "not a glb"})
                         skipped.add(uid)
                         continue
-                    with open(path + ".part", "wb") as f:
+                    raw_path = path + ".raw.glb"
+                    with open(raw_path, "wb") as f:
                         f.write(data)
-                    os.replace(path + ".part", path)
+                    try:
+                        packed = assetpack.compress(raw_path, path)
+                    except Exception as e:   # noqa: BLE001
+                        os.remove(raw_path)
+                        append(SKIPPED, {"uid": uid, "reason": f"compress failed: {e}"[:200]})
+                        skipped.add(uid)
+                        continue
+                    os.remove(raw_path)
                     thumb = pick_thumb(m)
                     thumb_file = None
                     if thumb:
@@ -232,7 +246,8 @@ def main():
                         "license_slug": lic, "author": user.get("displayName") or user.get("username"),
                         "author_url": user.get("profileUrl"), "url": m.get("viewerUrl"),
                         "faces": m.get("faceCount"), "vertices": m.get("vertexCount"),
-                        "animations": m.get("animationCount"), "bytes": len(data),
+                        "animations": m.get("animationCount"), "bytes": packed, "original_bytes": len(data),
+                        "compressed": assetpack.TAG,
                         "tags": [t.get("name") for t in m.get("tags", [])][:20],
                         "categories": [c.get("name") for c in m.get("categories", [])],
                         "downloaded": dt.date.today().isoformat(),
@@ -242,7 +257,7 @@ def main():
                     got_here += 1
                     if len(have) % 25 == 0:
                         write_credits()
-                    log(f"{len(have)}/{args.target} [{bucket}] {m['name'][:60]} ({len(data) / 1e6:.1f} MB, {record['license']})")
+                    log(f"{len(have)}/{args.target} [{bucket}] {m['name'][:60]} ({len(data) / 1e6:.1f} -> {packed / 1e6:.1f} MB, {record['license']})")
                     time.sleep(args.pause)
                     if len(have) >= args.target:
                         break
