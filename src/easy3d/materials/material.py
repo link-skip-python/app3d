@@ -3,7 +3,10 @@
 from .nodes import NodeTree, default_tree
 
 # Plain attributes saved in files and undo snapshots (the node tree is handled separately).
-FIELDS = ("name", "base_color", "metallic", "roughness", "emission", "emission_strength", "alpha", "use_nodes")
+FIELDS = ("name", "base_color", "metallic", "roughness", "emission", "emission_strength", "alpha", "use_nodes",
+          "ior", "transmission", "subsurface_weight", "subsurface_radius", "subsurface_scale", "coat_weight",
+          "coat_roughness")
+TUPLES = ("base_color", "emission", "subsurface_radius")
 
 
 class Material:
@@ -15,17 +18,25 @@ class Material:
         self.emission = (0.0, 0.0, 0.0)
         self.emission_strength = 0.0
         self.alpha = 1.0
+        self.ior = 1.5
+        self.transmission = 0.0
+        self.subsurface_weight = 0.0
+        self.subsurface_radius = (1.0, 0.2, 0.1)
+        self.subsurface_scale = 0.05
+        self.coat_weight = 0.0
+        self.coat_roughness = 0.03
         self.use_nodes = True
         self.node_tree = default_tree("SHADER")
-        # TODO(impl): keep base_color/metallic/roughness in sync with the Principled BSDF node
+        # The flat fields above drive the solid/material preview and are the defaults of the
+        # tree's Principled BSDF inputs (materials/compiler.py reads unlinked inputs from the node).
 
     def __repr__(self):
         return f"Material({self.name!r})"
 
     def to_dict(self):
         d = {k: getattr(self, k) for k in FIELDS}
-        d["base_color"] = list(self.base_color)
-        d["emission"] = list(self.emission)
+        for k in TUPLES:
+            d[k] = list(d[k])
         d["node_tree"] = self.node_tree.to_dict() if self.node_tree else None
         return d
 
@@ -33,7 +44,7 @@ class Material:
         for k in FIELDS:
             if k in d:
                 v = d[k]
-                setattr(self, k, tuple(v) if k in ("base_color", "emission") else v)
+                setattr(self, k, tuple(v) if k in TUPLES else v)
         tree = d.get("node_tree")
         if tree:
             if self.node_tree is None:

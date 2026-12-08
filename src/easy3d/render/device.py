@@ -8,7 +8,7 @@ nothing extra in F12.
 
 import os
 
-from ..core import log
+from ..core import log, uvs
 from ..core.native import HAS_NATIVE, core
 
 _vp = None
@@ -43,13 +43,15 @@ def lost():
     global _vp
     _vp = None
     _meshes.clear()
+    from . import textures
+    textures.forget()
 
 
 def mesh_key(mesh):
     """Upload `mesh` if needed and return its key on the device."""
     global _next_key
     angle = float(getattr(mesh, "smooth_angle", 0.0))
-    sig = (mesh.version, len(mesh.verts), len(mesh.faces), angle)
+    sig = (mesh.version, len(mesh.verts), len(mesh.faces), angle, uvs.valid(mesh))
     entry = _meshes.get(id(mesh))
     if entry is not None and entry[1] == sig:
         return entry[0]
@@ -59,7 +61,7 @@ def mesh_key(mesh):
     key = entry[0] if entry else _next_key
     if entry is None:
         _next_key += 1
-    vp.upload_mesh(key, [tuple(v) for v in mesh.verts], [list(f) for f in mesh.faces], angle)
+    vp.upload_mesh(key, [tuple(v) for v in mesh.verts], [list(f) for f in mesh.faces], angle, uvs.flat(mesh))
     _meshes[id(mesh)] = (key, sig, mesh)
     return key
 

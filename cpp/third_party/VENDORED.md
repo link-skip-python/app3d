@@ -10,6 +10,7 @@ Update a dependency by replacing its folder and its commit below.
 | `vma` | github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator | `0f1a757da579831283413295cc7f3b47eb521c77` | 2026-10-26 | MIT | `vk_mem_alloc.h` |
 | `vk-bootstrap` | github.com/charles-lunarg/vk-bootstrap | `12b136996dbe51010fceea76e2d81bb7a070c693` | 2026-11-25 | MIT | `src/*` |
 | `glm` | github.com/g-truc/glm | `6f14f4792a0cde5d0cf2c910506724d61cb95834` | 2026-04-07 | MIT (Happy Bunny) | `glm/` |
+| `basisu` | github.com/BinomialLLC/basis_universal | `c9891ef68870d5e9e46b4ba73a9d7be960e2a019` | 2026-12-07 | Apache-2.0 (`LICENSE`); bundled Zstd decoder BSD-3-Clause (`zstd/LICENSE`) | `transcoder/*`, `zstd/zstddeclib.c`, `zstd.h`, `zstd_errors.h`: decodes the KTX2 textures in the asset library |
 | `catch2` | github.com/catchorg/Catch2 | tag `v3.16.1` | 2026-10-08 | BSL-1.0 | `extras/catch_amalgamated.hpp` / `.cpp` (sha256 `f354576b…` / `51cbc6fe…`), `LICENSE.txt`. Only built with `-DEASY3D_BUILD_TESTS=ON` |
 
 The only tool used from the Vulkan SDK is `glslangValidator`, which compiles shaders at build time

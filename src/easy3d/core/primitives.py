@@ -138,3 +138,23 @@ def make_placeholder(kind):
     mesh = make_cube()
     mesh.name = kind
     return mesh
+
+
+# -- default UV maps ----------------------------------------------------------------------------
+def _with_uvs(fn, mode):
+    def make(*args, **kwargs):
+        from . import uvs
+        return uvs.project(fn(*args, **kwargs), mode)
+    make.__name__, make.__doc__ = fn.__name__, fn.__doc__
+    return make
+
+
+make_plane = _with_uvs(make_plane, "PLANAR")
+make_grid = _with_uvs(make_grid, "PLANAR")
+make_box = _with_uvs(make_box, "BOX")
+make_cube = _with_uvs(make_cube, "BOX")
+make_uv_sphere = _with_uvs(make_uv_sphere, "SPHERE")
+make_ico_sphere = _with_uvs(make_ico_sphere, "SPHERE")
+make_cylinder = _with_uvs(make_cylinder, "CYLINDER")
+make_cone = _with_uvs(make_cone, "CYLINDER")
+make_torus = _with_uvs(make_torus, "TORUS")

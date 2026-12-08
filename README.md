@@ -40,6 +40,12 @@ Press **Z** to Rendered shading to watch it refine in the viewport, or **F12** t
 scene camera (with its depth of field). World ▸ HDRI Environment loads any `.hdr` from
 `assets/hdris`. `EASY3D_NO_RT=1` turns the path tracer off for testing the fallback.
 
+Materials are node trees like Blender's (Principled BSDF with glass, subsurface scattering and clear
+coat; image, noise, checker, voronoi and gradient textures; colour ramp, math, mix, mapping, normal
+map and bump). Properties ▸ Material ▸ **Library…** applies one of the 2,600+ CC0 texture sets in
+`assets/materials`; **Image…** puts your own picture on the base colour. Primitives come with UVs,
+and imported glTF models keep their textures.
+
 ### Files
 
 Scenes are saved as **USD** (`.usdc` binary, `.usda` text), which Blender, Houdini and usdview open

@@ -1,4 +1,5 @@
 // pybind11 bindings -> Python module easy3d._core
+#include <cstring>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -6,6 +7,7 @@
 #include <tuple>
 #include <vector>
 
+#include "easy3d/ktx2.hpp"
 #include "easy3d/math.hpp"
 #include "easy3d/mesh.hpp"
 #include "easy3d/render_engine.hpp"
@@ -165,7 +167,7 @@ PYBIND11_MODULE(_core, m) {
     };
 
     // items: (mesh_key, model[16] row-major, (r, g, b), object_id, flags
-    //         [, (metallic, roughness, emit_r, emit_g, emit_b[, alpha])])
+    //         [, (metallic, roughness, emit_r, emit_g, emit_b[, alpha])[, material index]])
     auto parse_items = [mat_from](const py::list& items) {
         std::vector<DrawItem> draw;
         draw.reserve(items.size());
@@ -187,10 +189,29 @@ PYBIND11_MODULE(_core, m) {
                 d.emission = Vec3(mat[2], mat[3], mat[4]);
                 if (mat.size() == 6) d.alpha = mat[5];
             }
+            if (t.size() > 6 && !t[6].is_none()) d.material = t[6].cast<uint32_t>();
             draw.push_back(d);
         }
         return draw;
     };
+
+    m.def(
+        "decode_ktx2",
+        [](const py::bytes& data) {
+            std::string s = data;
+            Ktx2Image img;
+            {
+                py::gil_scoped_release release;
+                img = decode_ktx2(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+            }
+            py::dict d;
+            d["width"] = img.width;
+            d["height"] = img.height;
+            d["srgb"] = img.srgb;
+            d["rgba"] = py::bytes(reinterpret_cast<const char*>(img.rgba.data()), img.rgba.size());
+            return d;
+        },
+        py::arg("data"), "Decode a KTX2 (Basis Universal) texture to RGBA8: {width, height, srgb, rgba}.");
 
     py::class_<Light>(m, "Light", "A light for the path tracer, in Blender's units.")
         .def(py::init<>())
@@ -234,15 +255,19 @@ PYBIND11_MODULE(_core, m) {
         .def_property_readonly("ray_tracing_supported", &VulkanViewport::ray_tracing_supported)
         .def("upload_mesh",
              [](VulkanViewport& vp, uint32_t key, const std::vector<Tuple3>& verts,
-                const std::vector<std::vector<int>>& faces, double smooth_angle) {
+                const std::vector<std::vector<int>>& faces, double smooth_angle, const py::object& uvs) {
                  std::vector<Vec3> vs;
                  vs.reserve(verts.size());
                  for (const auto& [x, y, z] : verts) vs.emplace_back(x, y, z);
+                 std::vector<float> uv;
+                 if (!uvs.is_none()) uv = uvs.cast<std::vector<float>>();
                  py::gil_scoped_release release;
-                 vp.upload_mesh(key, vs, faces, smooth_angle);
+                 vp.upload_mesh(key, vs, faces, smooth_angle, uv);
              },
              py::arg("key"), py::arg("verts"), py::arg("faces"), py::arg("smooth_angle") = 0.0,
-             "smooth_angle <= 0: flat shading; otherwise auto smooth up to that angle in degrees (180 = smooth).")
+             py::arg("uvs") = py::none(),
+             "smooth_angle <= 0: flat shading; otherwise auto smooth up to that angle in degrees (180 = smooth). "
+             "uvs: flat list, 2 floats per face corner in face order.")
         .def("remove_mesh", &VulkanViewport::remove_mesh)
         .def("has_mesh", &VulkanViewport::has_mesh)
         .def("clear_meshes", &VulkanViewport::clear_meshes)
@@ -285,13 +310,29 @@ PYBIND11_MODULE(_core, m) {
              [mat_from, parse_items](VulkanViewport& vp, int w, int h, const std::vector<double>& view,
                                      const std::vector<double>& proj, const py::list& items,
                                      const std::vector<Light>& lights, const PathTraceSettings& settings,
-                                     bool reset) {
+                                     bool reset, const py::list& materials) {
                  std::vector<DrawItem> draw = parse_items(items);
                  Mat4 v = mat_from(view), p = mat_from(proj);
+                 std::vector<PTMaterial> mats;
+                 mats.reserve(materials.size());
+                 for (const auto& obj : materials) {
+                     auto t = obj.cast<py::tuple>();
+                     if (t.size() != 3) throw py::value_error("material needs (closure[24], program bytes, alpha_program)");
+                     PTMaterial m;
+                     auto cl = t[0].cast<std::vector<float>>();
+                     if (cl.size() != 24) throw py::value_error("closure needs 24 floats");
+                     std::copy(cl.begin(), cl.end(), m.closure.begin());
+                     std::string prog = t[1].cast<std::string>();
+                     if (prog.size() % 32 != 0) throw py::value_error("program needs 32 bytes per instruction");
+                     m.program.resize(prog.size() / 4);
+                     std::memcpy(m.program.data(), prog.data(), prog.size());
+                     m.alpha_program = t[2].cast<bool>();
+                     mats.push_back(std::move(m));
+                 }
                  PathTraceResult r;
                  {
                      py::gil_scoped_release release;
-                     r = vp.path_trace(w, h, v, p, draw, lights, settings, reset);
+                     r = vp.path_trace(w, h, v, p, draw, lights, settings, reset, mats);
                  }
                  py::dict d;
                  d["rgba"] = py::bytes(reinterpret_cast<const char*>(r.rgba.data()), r.rgba.size());
@@ -300,7 +341,7 @@ PYBIND11_MODULE(_core, m) {
                  return d;
              },
              py::arg("width"), py::arg("height"), py::arg("view"), py::arg("proj"), py::arg("items"),
-             py::arg("lights"), py::arg("settings"), py::arg("reset"),
+             py::arg("lights"), py::arg("settings"), py::arg("reset"), py::arg("materials") = py::list(),
              "Add settings.samples samples per pixel (reset = start over). Returns {rgba, samples, "
              "active_pixels}; active_pixels == 0 means adaptive sampling has converged everywhere.")
         .def("load_environment",
@@ -315,6 +356,17 @@ PYBIND11_MODULE(_core, m) {
                  vp.set_environment(w, h, rgb);
              },
              py::arg("width"), py::arg("height"), py::arg("rgb"))
+        .def("set_texture",
+             [](VulkanViewport& vp, uint32_t slot, int w, int h, const py::bytes& rgba, bool srgb) {
+                 std::string s = rgba;
+                 std::vector<uint8_t> data(s.begin(), s.end());
+                 py::gil_scoped_release release;
+                 vp.set_texture(slot, w, h, data, srgb);
+             },
+             py::arg("slot"), py::arg("width"), py::arg("height"), py::arg("rgba"), py::arg("srgb") = true,
+             "Image texture for material programs: RGBA8 bytes, top row first. srgb = colour data.")
+        .def("remove_texture", &VulkanViewport::remove_texture, py::arg("slot"))
+        .def_property_readonly_static("max_textures", [](py::object) { return VulkanViewport::MAX_TEXTURES; })
         .def("clear_environment", &VulkanViewport::clear_environment)
         .def_property_readonly("has_environment", &VulkanViewport::has_environment);
 }

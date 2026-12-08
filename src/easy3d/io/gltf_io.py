@@ -5,9 +5,12 @@ Import
   dropped), Y-up converted to Z-up (geometry and transforms, so imported objects are not rotated 90 deg).
 * Triangles, strips and fans; all primitives of a mesh are merged into one Easy3D mesh and welded at
   UV / normal seams (auto smooth needs connected faces). Sparse accessors are applied.
-* Materials: base colour, metallic, roughness, emissive (+ KHR_materials_emissive_strength), alpha.
-  glTF factors are linear, Easy3D colours are sRGB-ish (gamma 2.2, like the shaders). Textures are not
-  imported yet (TODO(impl): image textures in the material system).
+* UVs (TEXCOORD_0, with KHR_texture_transform applied and V flipped to Blender's convention).
+* Materials: base colour, metallic, roughness, emissive (+ KHR_materials_emissive_strength), alpha,
+  transmission, IOR, clear coat. glTF factors are linear, Easy3D colours are sRGB-ish. Textures become
+  Image Texture nodes (base colour, metallic-roughness, normal, emissive, alpha) in the material's node
+  tree; they point into the file (``path#image=N``) and are decoded on use, KTX2 / Basis Universal
+  included (render/textures.py).
 * Compressed files (EXT_meshopt_compression, KHR_mesh_quantization - the whole asset library, packed by
   gltfpack) are first unpacked with gltfpack itself (tools/bin/gltfpack.exe, or EASY3D_GLTFPACK).
   Draco is not supported.
@@ -18,6 +21,7 @@ flat or smooth normals split per corner like the viewport shows them, one materi
 
 import base64
 import json
+import math
 import os
 import shutil
 import struct
@@ -99,6 +103,23 @@ def _unpack_compressed(path):
         shutil.rmtree(tmp, ignore_errors=True)
         raise ValueError(f"Could not unpack {os.path.basename(path)}: {(proc.stderr or proc.stdout).strip()[-300:]}")
     return out, tmp
+
+
+def read_image(path, index):
+    """Bytes and MIME type of image `index` inside a glTF file (embedded or data: URI)."""
+    doc, binary = _read_container(path)
+    img = doc.get("images", [])[index]
+    mime = img.get("mimeType", "")
+    uri = img.get("uri")
+    if uri is not None:
+        if not uri.startswith("data:"):
+            raise ValueError("image is an external file, not embedded")
+        head, data = uri.split(",", 1)
+        return base64.b64decode(data), head[5:].split(";")[0] or mime
+    reader = _Reader(path, doc, binary)
+    view = doc["bufferViews"][img["bufferView"]]
+    start = view.get("byteOffset", 0)
+    return reader.buffer(view["buffer"])[start:start + view["byteLength"]], mime
 
 
 class _Reader:
@@ -184,7 +205,139 @@ def _node_matrix(node):
                  0, 0, 0, 1])
 
 
-def _material(doc, i, cache):
+def _texture_source(doc, info):
+    """Image index behind a textureInfo, or None."""
+    try:
+        tex = doc["textures"][info["index"]]
+    except (KeyError, IndexError, TypeError):
+        return None
+    ext = tex.get("extensions", {})
+    for name in ("KHR_texture_basisu", "EXT_texture_webp", "EXT_texture_avif", "MSFT_texture_dds"):
+        if name in ext and "source" in ext[name]:
+            return ext[name]["source"]
+    return tex.get("source")
+
+
+def _uv_transform(info):
+    """KHR_texture_transform of a textureInfo as a function on (u, v), or None."""
+    tt = (info or {}).get("extensions", {}).get("KHR_texture_transform")
+    if not tt:
+        return None
+    ox, oy = tt.get("offset", [0.0, 0.0])
+    sx, sy = tt.get("scale", [1.0, 1.0])
+    r = float(tt.get("rotation", 0.0))
+    c, s = math.cos(r), math.sin(r)
+
+    def fn(u, v):
+        u, v = u * sx, v * sy
+        return c * u + s * v + ox, -s * u + c * v + oy
+    return fn
+
+
+def _material_uv_transform(doc, i):
+    if i is None:
+        return None
+    try:
+        m = doc["materials"][i]
+    except (KeyError, IndexError):
+        return None
+    pbr = m.get("pbrMetallicRoughness", {})
+    for info in (pbr.get("baseColorTexture"), pbr.get("metallicRoughnessTexture"), m.get("normalTexture"),
+                 m.get("emissiveTexture")):
+        if info:
+            return _uv_transform(info)
+    return None
+
+
+def _image_ref(source_path, doc, image_index):
+    """What an Image Texture node stores: the image's own file (uri) or ``file#image=N``."""
+    img = doc.get("images", [])[image_index]
+    uri = img.get("uri")
+    if uri and not uri.startswith("data:"):
+        from urllib.parse import unquote
+        folder = os.path.dirname(os.path.abspath(source_path))
+        p = os.path.normpath(os.path.join(folder, unquote(uri)))
+        return p
+    return f"{os.path.abspath(source_path)}#image={image_index}"
+
+
+def _texture_nodes(mat, doc, m, source_path):
+    """Build the material's node tree from the glTF textures (only when it has any)."""
+    pbr = m.get("pbrMetallicRoughness", {})
+    infos = {"base": pbr.get("baseColorTexture"), "mr": pbr.get("metallicRoughnessTexture"),
+             "normal": m.get("normalTexture"), "emissive": m.get("emissiveTexture")}
+    if not any(infos.values()) or source_path is None:
+        return
+    tree = mat.node_tree
+    bsdf = next(n for n in tree.nodes if n.type.idname == "principled_bsdf")
+    x = -700
+
+    def image(info, colorspace, y):
+        src = _texture_source(doc, info)
+        if src is None:
+            return None
+        node = tree.add_node("image_texture", x, y)
+        node.values["image"] = _image_ref(source_path, doc, src)
+        node.values["colorspace"] = colorspace
+        sampler = doc.get("samplers", [{}])[doc["textures"][info["index"]].get("sampler", 0)] \
+            if doc.get("samplers") and "sampler" in doc["textures"][info["index"]] else {}
+        if sampler.get("magFilter") == 9728:
+            node.values["interpolation"] = "Closest"
+        return node
+
+    def times(out_node, out_socket, factor, y):
+        if abs(factor - 1.0) < 1e-6:
+            return out_node, out_socket
+        mn = tree.add_node("math", x + 300, y)
+        mn.values.update(operation="MULTIPLY", **{"Value.1": float(factor)})
+        tree.link(out_node, out_socket, mn, 0)
+        return mn, 0
+
+    base_factor = pbr.get("baseColorFactor", [1, 1, 1, 1])
+    alpha_mode = m.get("alphaMode", "OPAQUE")
+    if infos["base"]:
+        img = image(infos["base"], "sRGB", 300)
+        if img is not None:
+            if any(abs(c - 1.0) > 1e-6 for c in base_factor[:3]):
+                mix = tree.add_node("mix_color", x + 300, 300)
+                mix.values.update(blend_type="MULTIPLY", Fac=1.0, B=[_to_srgb(c) for c in base_factor[:3]])
+                tree.link(img, 0, mix, 1)
+                tree.link(mix, 0, bsdf, 0)
+            else:
+                tree.link(img, 0, bsdf, 0)
+            if alpha_mode != "OPAQUE":
+                node, sock = times(img, 1, float(base_factor[3]), 150)
+                if alpha_mode == "MASK":
+                    cut = tree.add_node("math", x + 450, 150)
+                    cut.values.update(operation="GREATER_THAN", **{"Value.1": float(m.get("alphaCutoff", 0.5))})
+                    tree.link(node, sock, cut, 0)
+                    node, sock = cut, 0
+                tree.link(node, sock, bsdf, 4)
+    if infos["mr"]:
+        img = image(infos["mr"], "Non-Color", 0)
+        if img is not None:
+            sep = tree.add_node("separate_color", x + 300, 0)
+            tree.link(img, 0, sep, 0)
+            node, sock = times(sep, 1, float(pbr.get("roughnessFactor", 1.0)), -60)
+            tree.link(node, sock, bsdf, 2)
+            node, sock = times(sep, 2, float(pbr.get("metallicFactor", 1.0)), 60)
+            tree.link(node, sock, bsdf, 1)
+    if infos["normal"]:
+        img = image(infos["normal"], "Non-Color", -300)
+        if img is not None:
+            nm = tree.add_node("normal_map", x + 300, -300)
+            nm.values["Strength"] = float(infos["normal"].get("scale", 1.0))
+            tree.link(img, 0, nm, 1)
+            tree.link(nm, 0, bsdf, 5)
+    if infos["emissive"]:
+        img = image(infos["emissive"], "sRGB", -500)
+        if img is not None:
+            tree.link(img, 0, bsdf, 6)
+            if mat.emission_strength <= 0:
+                mat.emission_strength = 1.0
+
+
+def _material(doc, i, cache, source_path=None):
     if i in cache:
         return cache[i]
     m = doc["materials"][i]
@@ -207,6 +360,20 @@ def _material(doc, i, cache):
         peak = max(em)
         mat.emission = tuple(_to_srgb(c / peak) for c in em)
         mat.emission_strength = float(peak * strength)
+    ext = m.get("extensions", {})
+    if "KHR_materials_transmission" in ext:
+        mat.transmission = float(ext["KHR_materials_transmission"].get("transmissionFactor", 0.0))
+    if "KHR_materials_ior" in ext:
+        mat.ior = float(ext["KHR_materials_ior"].get("ior", 1.5))
+    if "KHR_materials_clearcoat" in ext:
+        cc = ext["KHR_materials_clearcoat"]
+        mat.coat_weight = float(cc.get("clearcoatFactor", 0.0))
+        mat.coat_roughness = float(cc.get("clearcoatRoughnessFactor", 0.0))
+    try:
+        _texture_nodes(mat, doc, m, source_path)
+    except (KeyError, IndexError, TypeError, StopIteration) as exc:   # malformed texture info: keep flat values
+        from ..core import log
+        log.warn(f"glTF material {mat.name}: textures skipped ({exc})")
     cache[i] = mat
     return mat
 
@@ -222,13 +389,14 @@ def load(path):
         unpacked, tmp = _unpack_compressed(path)
         try:
             doc, binary = _read_container(unpacked)
-            return _build(_Reader(unpacked, doc, binary), os.path.basename(path))
+            # images keep their order through gltfpack, so nodes can point into the original file
+            return _build(_Reader(unpacked, doc, binary), os.path.basename(path), path)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
-    return _build(_Reader(path, doc, binary), os.path.basename(path))
+    return _build(_Reader(path, doc, binary), os.path.basename(path), path)
 
 
-def _build(reader, filename):
+def _build(reader, filename, source_path=None):
     doc = reader.doc
     nodes = doc.get("nodes", [])
     scene_index = doc.get("scene", 0)
@@ -245,7 +413,7 @@ def _build(reader, filename):
         node = nodes[i]
         world = parent @ _node_matrix(node)
         if "mesh" in node:
-            obj = _mesh_object(reader, node, world, mat_cache, mesh_cache)
+            obj = _mesh_object(reader, node, world, mat_cache, mesh_cache, source_path)
             if obj is not None:
                 objects.append(obj)
                 for m in obj.materials:
@@ -266,15 +434,16 @@ def _build(reader, filename):
     return objects, mats
 
 
-def _mesh_object(reader, node, world, mat_cache, mesh_cache):
+def _mesh_object(reader, node, world, mat_cache, mesh_cache, source_path=None):
     doc = reader.doc
     mi = node["mesh"]
     gmesh = doc["meshes"][mi]
     name = node.get("name") or gmesh.get("name") or f"Mesh {mi}"
     if mi in mesh_cache:
-        verts, faces, mat_ids = mesh_cache[mi]
+        verts, faces, mat_ids, face_uvs = mesh_cache[mi]
     else:
-        positions, tris, mat_ids = [], [], []
+        positions, tris, mat_ids, tri_uvs = [], [], [], []
+        any_uv = False
         for prim in gmesh.get("primitives", []):
             mode = prim.get("mode", 4)
             if mode not in (4, 5, 6) or "POSITION" not in prim.get("attributes", {}):
@@ -292,15 +461,29 @@ def _mesh_object(reader, node, world, mat_cache, mesh_cache):
             else:
                 tri = [(idx[0], idx[k], idx[k + 1]) for k in range(1, len(idx) - 1)]
             tris.extend((a + base, b + base, c + base) for a, b, c in tri)
+            uv = None
+            if "TEXCOORD_0" in prim["attributes"]:
+                raw, _ = reader.accessor(prim["attributes"]["TEXCOORD_0"])
+                xf = _material_uv_transform(doc, prim.get("material"))
+                uv = []
+                for k in range(0, len(raw) - 1, 2):
+                    u, v = (xf(raw[k], raw[k + 1]) if xf else (raw[k], raw[k + 1]))
+                    uv.append((u, 1.0 - v))   # glTF V runs down the image, Blender's up
+                any_uv = True
+            for t in tri:
+                tri_uvs.append(tuple(uv[i] if uv is not None and i < len(uv) else (0.0, 0.0) for i in t))
             if "material" in prim and prim["material"] not in mat_ids:
                 mat_ids.append(prim["material"])
         if not tris:
             return None
-        verts, faces = weld(positions, tris)
-        mesh_cache[mi] = (verts, faces, mat_ids)
+        kept = []
+        verts, faces = weld(positions, tris, kept=kept)
+        face_uvs = [tri_uvs[k] for k in kept] if any_uv else None
+        mesh_cache[mi] = (verts, faces, mat_ids, face_uvs)
     mesh = Mesh(verts, faces, gmesh.get("name") or name)
+    mesh.uvs = list(face_uvs) if face_uvs is not None else None
     obj = Object(name, "MESH", mesh)
-    obj.materials = [_material(doc, i, mat_cache) for i in mat_ids]
+    obj.materials = [_material(doc, i, mat_cache, source_path) for i in mat_ids]
     obj._gltf_world = world
     return obj
 

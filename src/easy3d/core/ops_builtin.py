@@ -446,3 +446,4 @@ for _id, _label, _key in [
     stub_operator(_id, _label, shortcut=_key, destructive=_id in _DESTRUCTIVE_STUBS)
 
 from ..io import ops as _io_ops  # noqa: E402,F401  (file, import / export and undo operators)
+from ..materials import ops as _material_ops  # noqa: E402,F401  (nodes, images, library, UVs)

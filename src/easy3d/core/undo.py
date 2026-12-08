@@ -40,12 +40,14 @@ MERGE_SECONDS = 1.5
 
 class Geometry:
     """Frozen mesh geometry. Equal when it is the same mesh at the same version."""
-    __slots__ = ("key", "verts", "faces")
+    __slots__ = ("key", "verts", "faces", "uvs")
 
     def __init__(self, mesh):
         self.key = (id(mesh), mesh.version, len(mesh.verts), len(mesh.faces))
         self.verts = tuple((v.x, v.y, v.z) for v in mesh.verts)
         self.faces = tuple(tuple(f) for f in mesh.faces)
+        uvs = getattr(mesh, "uvs", None)
+        self.uvs = None if uvs is None else tuple(tuple((float(u), float(v)) for u, v in c) for c in uvs)
 
     def __eq__(self, other):
         return isinstance(other, Geometry) and self.key == other.key
@@ -144,6 +146,7 @@ def restore(scene, state):
             if geometry(mesh) != g:
                 mesh.verts = [Vec3(*v) for v in g.verts]
                 mesh.faces = [tuple(f) for f in g.faces]
+                mesh.uvs = None if g.uvs is None else list(g.uvs)
                 mesh.touch()
                 # the restored geometry is the snapshot's: reuse it under the new version
                 mesh._undo_geometry = _rekey(g, mesh)
@@ -188,7 +191,7 @@ def restore(scene, state):
 def _rekey(g, mesh):
     new = Geometry.__new__(Geometry)
     new.key = (id(mesh), mesh.version, len(g.verts), len(g.faces))
-    new.verts, new.faces = g.verts, g.faces
+    new.verts, new.faces, new.uvs = g.verts, g.faces, g.uvs
     return new
 
 

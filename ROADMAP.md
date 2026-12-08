@@ -177,7 +177,8 @@ F3 search, presets and agents all go through the same path.
 - [x] Mocap: CMU database, ASF/AMC, one LZMA zip per subject, searchable descriptions (`assets/mocap`)
 - [x] Volumes: OpenVDB explosion / fire / smoke / cloud samples, CC-BY-4.0 (`assets/volumes`)
 - [ ] Particles: Kenney Particle Pack (CC0); the zip must be downloaded by hand, then `fetch_vfx.py particles`
-- [ ] Importers the library needs: glTF with EXT_meshopt_compression + KHR_mesh_quantization + KHR_texture_basisu + EXT_texture_webp, Radiance `.hdr`, ASF/AMC → rig, OpenVDB → volume rendering (Phase 4)
+- [x] glTF with EXT_meshopt_compression + KHR_mesh_quantization (via gltfpack) + KHR_texture_basisu (vendored Basis Universal transcoder, `cpp/src/ktx2.cpp`) + EXT_texture_webp; Radiance `.hdr`
+- [ ] Importers still to do: ASF/AMC → rig, OpenVDB → volume rendering (Phase 4)
 - [ ] Asset browser panel (thumbnails, search over the manifests, drag into the scene, CREDITS for CC-BY)
 
 ### Phase 3: Usable tool
@@ -190,7 +191,8 @@ F3 search, presets and agents all go through the same path.
 - [x] Tests: pytest (43 at the time: undo, files, formats, autosave, crash, offscreen UI flows), Catch2 (math, mesh, headless Vulkan render / pick / depth)
 - [x] GitHub Actions: Windows, Python tests + C++ build + Catch2 on lavapipe + module build
 - [ ] FBX and STL import / export (still stubs)
-- [ ] Textures on import (glTF / USD image maps) once materials have image textures
+- [x] Textures on glTF import: UVs (KHR_texture_transform, V flip), base colour / metallic-roughness / normal / emissive / alpha maps become Image Texture nodes pointing into the file (`file.glb#image=N`)
+- [ ] Textures on USD / OBJ import
 - [ ] Golden-image render tests (decision #89, with the path tracer in Phase 4)
 
 ### Phase 4: Path tracer
@@ -203,8 +205,11 @@ F3 search, presets and agents all go through the same path.
 - [x] AgX (default) / Standard view transforms, exposure, transparent film
 - [x] Tests: radiometry against closed forms (uniform sky, Lambert albedo, inverse square, sun, area form factor, HDRI), HDR decode, sampling tables; skipped without ray queries. Python: lights / settings / camera / engine / HDRI
 - [ ] Denoising: OIDN (CPU/GPU) and NRD; DLSS-RR / FSR / XeSS upscaling options
-- [ ] Shader node → GLSL compiler (image textures, node graphs); currently the flat Principled values
-- [ ] Transmission / glass, SSS, volumes (the OpenVDB library), motion blur
+- [x] Materials: shader node trees compile (`materials/compiler.py`) to a register bytecode the path tracer interprets per hit (32 registers, linear-scan allocation, closures = 6 registers). Image textures in a bindless array (4096 slots, KTX2 / PNG / JPEG / WebP), noise / checker / voronoi / gradient, colour ramp, math, vector math, mix, HSV, mapping, normal map, bump (height re-evaluated along the tangent frame), Fresnel / layer weight, mix / add shader, diffuse / glossy / glass / transparent / emission / SSS shaders. A tree that cannot compile falls back to the flat values
+- [x] Mesh UVs per face corner (`Mesh.uvs`, `core/uvs.py`): primitives come unwrapped (box / sphere / cylinder / torus / planar), undo keeps them, `uv.project` / `uv.clear`
+- [x] Layered Principled BSDF: clear coat, metal, rough glass (pbrt-v4 microfacet dielectric, TIR), dielectric specular with F0 from the IOR, Lambert or random-walk subsurface scattering (Chiang albedo inversion, chromatic σt with throughput-weighted channel sampling, as in Cycles). Furnace tests: clear glass and white SSS return the sky within 5%
+- [x] Material operators for agents: `material.set_surface`, `material.nodes` / `node_add` / `node_set` / `node_link` / `node_remove`, `material.image`, `material.library_search` / `library_apply` (2,600+ CC0 texture sets). Properties panel: transmission / subsurface / coat / emission panels, Image… and Library… buttons
+- [ ] Volumes (the OpenVDB library), motion blur
 - [ ] ReSTIR / many-light sampling (lights are picked uniformly); solid-angle sampling for big area lights
 - [ ] Golden-image tests (decision #89)
 - [ ] Render passes / EXR output from the path tracer; render on a worker thread

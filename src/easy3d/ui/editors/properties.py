@@ -6,7 +6,7 @@ import os
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-    QMenu, QPushButton, QScrollArea, QTabWidget, QToolButton, QVBoxLayout, QWidget,
+    QMenu, QMessageBox, QPushButton, QScrollArea, QTabWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
 from ...core import events, operators
@@ -501,18 +501,72 @@ class PropertiesEditor(QWidget):
         col = ColorButton(mat.base_color)
         col.colorChanged.connect(lambda v: (setattr(mat, "base_color", v), events.emit("redraw")))
         p.add_row("Base Colour", col)
-        for attr, lo, hi in (("metallic", 0, 1), ("roughness", 0, 1), ("emission_strength", 0, 1000), ("alpha", 0, 1)):
-            f = FloatField(getattr(mat, attr), 0.05, 3, lo, hi)
-            f.valueChanged.connect(lambda v, a=attr: setattr(mat, a, v))
-            p.add_row(attr.replace("_", " ").title(), f)
+        def field(panel, attr, lo, hi, step=0.05, label=None):
+            f = FloatField(getattr(mat, attr), step, 3, lo, hi)
+            f.valueChanged.connect(lambda v, a=attr: (setattr(mat, a, v), events.emit("redraw")))
+            panel.add_row(label or attr.replace("_", " ").title(), f)
+
+        for attr, lo, hi in (("metallic", 0, 1), ("roughness", 0, 1), ("ior", 1, 4), ("alpha", 0, 1)):
+            field(p, attr, lo, hi, label="IOR" if attr == "ior" else None)
+        img = QPushButton("Image…")
+        img.setToolTip("Use an image file for the base colour")
+        img.clicked.connect(lambda: self._pick_image(obj))
+        lib = QPushButton("Library…")
+        lib.setToolTip("Pick a texture set from the bundled Poly Haven / ambientCG library")
+        lib.clicked.connect(lambda: self._pick_library(obj))
+        row2 = QHBoxLayout()
+        row2.addWidget(img)
+        row2.addWidget(lib)
+        p.add_row("Textures", row2)
         nodes = QPushButton("Edit in Node Editor")
         nodes.clicked.connect(lambda: events.emit("show_editor", "NODES"))
         p.add_row("", nodes)
         lay.addWidget(p)
+        tr = CollapsiblePanel("Transmission", expanded=mat.transmission > 0)
+        field(tr, "transmission", 0, 1, label="Weight")
+        lay.addWidget(tr)
+        sss = CollapsiblePanel("Subsurface", expanded=mat.subsurface_weight > 0)
+        field(sss, "subsurface_weight", 0, 1, label="Weight")
+        field(sss, "subsurface_scale", 0, 10, 0.01, label="Scale (m)")
+        rad = ColorButton(tuple(min(1.0, c) for c in mat.subsurface_radius))
+        rad.colorChanged.connect(lambda v: (setattr(mat, "subsurface_radius", tuple(v)), events.emit("redraw")))
+        sss.add_row("Radius", rad)
+        lay.addWidget(sss)
+        coat = CollapsiblePanel("Coat", expanded=mat.coat_weight > 0)
+        field(coat, "coat_weight", 0, 1, label="Weight")
+        field(coat, "coat_roughness", 0, 1, label="Roughness")
+        lay.addWidget(coat)
+        em = CollapsiblePanel("Emission", expanded=mat.emission_strength > 0)
+        ecol = ColorButton(mat.emission)
+        ecol.colorChanged.connect(lambda v: (setattr(mat, "emission", v), events.emit("redraw")))
+        em.add_row("Colour", ecol)
+        field(em, "emission_strength", 0, 1000, 0.1, label="Strength")
+        lay.addWidget(em)
         settings = CollapsiblePanel("Settings", expanded=False)
         settings.add_row("Blend Mode", self._combo(["Opaque", "Alpha Clip", "Alpha Blend"]))
         settings.add_row("Backface Culling", QCheckBox())
         lay.addWidget(settings)
+
+    def _pick_image(self, obj):
+        path, _ = QFileDialog.getOpenFileName(self, "Base Colour Image", "",
+                                              "Images (*.png *.jpg *.jpeg *.tga *.bmp *.webp *.tif *.tiff)")
+        if path:
+            operators.call("material.image", filepath=path, object=obj.name, input="Base Color")
+            events.emit("material")
+
+    def _pick_library(self, obj):
+        from PySide6.QtWidgets import QInputDialog
+        from ...materials import library
+        found = library.search("", 5000)
+        if not found:
+            QMessageBox.information(self, "Material Library", "No library materials are installed.")
+            return
+        names = [f"{e.get('name')}  ({e['id']})" for e in found]
+        choice, ok = QInputDialog.getItem(self, "Material Library", "Material:", names, 0, False)
+        if ok and choice:
+            asset = found[names.index(choice)]["id"]
+            operators.call("material.library_apply", asset=asset, object=obj.name)
+            events.emit("material")
 
     def _remove_slot(self, obj):
         if obj.materials:

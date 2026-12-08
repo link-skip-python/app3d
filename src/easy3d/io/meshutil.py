@@ -91,9 +91,10 @@ def corner_normals(verts, faces, smooth_angle_deg):
     return out
 
 
-def weld(positions, triangles, tolerance=1e-6):
+def weld(positions, triangles, tolerance=1e-6, kept=None):
     """Merge vertices at the same position (glTF/OBJ split them at UV and normal seams, which would
-    make auto smooth see hard edges everywhere). Returns (verts, faces)."""
+    make auto smooth see hard edges everywhere). Returns (verts, faces). Pass a list as `kept` to
+    get the index of the input triangle behind each face (collapsed triangles are dropped)."""
     inv = 1.0 / tolerance
     index, verts, remap = {}, [], []
     for p in positions:
@@ -104,10 +105,12 @@ def weld(positions, triangles, tolerance=1e-6):
             verts.append(tuple(p))
         remap.append(i)
     faces = []
-    for tri in triangles:
+    for k, tri in enumerate(triangles):
         f = tuple(remap[i] for i in tri)
         if len(set(f)) == len(f):   # drop triangles that collapsed
             faces.append(f)
+            if kept is not None:
+                kept.append(k)
     return verts, faces
 
 

@@ -291,7 +291,9 @@ class Viewport(QWidget):
 
     def _object_color(self, obj):
         if self.ctx.shading in ("MATERIAL", "RENDERED") and obj.material() is not None:
-            return obj.material().base_color
+            from ...materials.compiler import preview_color
+            from ...render.textures import average_color
+            return preview_color(obj.material(), average_color)
         if obj.props.get("ground"):
             return (0.5, 0.5, 0.52)
         return (0.78, 0.78, 0.78)

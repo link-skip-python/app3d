@@ -91,9 +91,13 @@ def listing(kind):
 
 
 def zip_link(asset):
-    for folder in (asset.get("downloadFolders") or {}).values():
-        for d in folder.get("downloadFiletypeCategories", {}).get("zip", {}).get("downloads", []):
-            if d.get("attribute") == RES:
+    # Some assets carry lists (or nothing) where most carry dicts: skip anything unexpected.
+    folders = asset.get("downloadFolders") or {}
+    for folder in folders.values() if isinstance(folders, dict) else []:
+        cats = folder.get("downloadFiletypeCategories") if isinstance(folder, dict) else None
+        zips = cats.get("zip") if isinstance(cats, dict) else None
+        for d in zips.get("downloads", []) if isinstance(zips, dict) else []:
+            if isinstance(d, dict) and d.get("attribute") == RES:
                 return d
     return None
 

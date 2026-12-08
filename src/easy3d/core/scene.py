@@ -14,7 +14,7 @@ class Mesh:
         self.name = name
         self.verts = [Vec3(*v) for v in (verts or [])]
         self.faces = [tuple(f) for f in (faces or [])]
-        self.uvs = None                 # TODO(impl): per-loop UV coordinates
+        self.uvs = None                 # per face: ((u, v) per corner), parallel to faces (core/uvs.py)
         self.selected_verts: set[int] = set()   # Edit Mode selection
         self.vertex_colors = None       # TODO(impl): Vertex Paint layer
         self.vertex_groups = {}         # TODO(impl): Weight Paint groups
@@ -38,6 +38,7 @@ class Mesh:
     def copy(self):
         m = Mesh(self.verts, self.faces, self.name)
         m.smooth_angle = self.smooth_angle
+        m.uvs = list(self.uvs) if self.uvs is not None else None
         return m
 
 

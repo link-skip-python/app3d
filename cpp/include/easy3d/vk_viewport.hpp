@@ -14,6 +14,7 @@
 // progressively in a compute shader (cpp/shaders/pathtrace.comp).
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -37,6 +38,20 @@ struct DrawItem {
     uint32_t object_id = 0;      // 1..0xFFFFFF, 0 = background
     uint32_t flags = 0;          // DrawFlags
     double alpha = 1.0;          // path tracer: opacity (stochastic transparency)
+    uint32_t material = 0xFFFFFFFFu;   // path tracer: index into path_trace()'s materials; none = the
+                                       // flat values above
+};
+
+// A path tracer material: the flat Principled values plus an optional node program (compiled by
+// materials/compiler.py, interpreted by pathtrace.comp). Closure layout, 6 x vec4:
+//   0 base colour (linear) rgb, metallic   1 emission rgb, roughness
+//   2 ior, transmission, alpha, subsurface weight   3 subsurface radius rgb, subsurface scale
+//   4 coat weight, coat roughness, -, -    5 -
+struct PTMaterial {
+    std::array<float, 24> closure{0.8f, 0.8f, 0.8f, 0.0f, 0, 0, 0, 0.5f, 1.5f, 0, 1.0f, 0,
+                                  1.0f, 0.2f, 0.1f, 0.05f, 0, 0.03f, 0, 0, 0, 0, 0, 0};
+    std::vector<uint32_t> program;   // 8 words per instruction; empty = flat closure
+    bool alpha_program = false;      // the program computes alpha (textured cut-outs)
 };
 
 enum class LightType : int { Point = 0, Sun = 1, Spot = 2, Area = 3 };
@@ -118,8 +133,9 @@ public:
 
     // smooth_angle_deg <= 0: flat; otherwise faces meeting at less than this angle share smooth
     // normals (auto smooth; 180 = fully smooth). Polygons are fan-triangulated.
+    // uvs: 2 floats per face corner, in face order (empty = no UVs).
     void upload_mesh(uint32_t key, const std::vector<Vec3>& verts, const std::vector<std::vector<int>>& faces,
-                     double smooth_angle_deg = 0.0);
+                     double smooth_angle_deg = 0.0, const std::vector<float>& uvs = {});
     void remove_mesh(uint32_t key);
     bool has_mesh(uint32_t key) const;
     void clear_meshes();
@@ -138,7 +154,12 @@ public:
     // world changed. view/proj as for render().
     PathTraceResult path_trace(int width, int height, const Mat4& view, const Mat4& proj,
                                const std::vector<DrawItem>& items, const std::vector<Light>& lights,
-                               const PathTraceSettings& settings, bool reset);
+                               const PathTraceSettings& settings, bool reset,
+                               const std::vector<PTMaterial>& materials = {});
+    // Image textures for node programs, by slot (0..4095). RGBA8, top row first; srgb = colour data.
+    void set_texture(uint32_t slot, int width, int height, const std::vector<uint8_t>& rgba, bool srgb);
+    void remove_texture(uint32_t slot);
+    static constexpr uint32_t MAX_TEXTURES = 4096;
     // Equirectangular HDRI (linear RGB, width*height*3 floats, top row first), importance sampled.
     void set_environment(int width, int height, const std::vector<float>& rgb);
     void load_environment(const std::string& hdr_path);   // Radiance .hdr

@@ -1,7 +1,6 @@
 """Node tree data model shared by the Shader, Geometry, Sound and Compositor editors.
 
-Only the data model + node catalogue exist. Evaluating a tree is a stub:
-    TODO(impl): shader compiler (-> GLSL for the raster engine, -> closures for RT)
+Shader trees are compiled for the path tracer by materials/compiler.py. Still stubs:
     TODO(impl): geometry nodes evaluator
     TODO(impl): sound node graph -> audio.synth
 """
@@ -58,18 +57,69 @@ def _nt(tree, idname, label, category, inputs, outputs):
 
 
 # -- Shader nodes ---------------------------------------------------------
+# Inputs are only ever appended (links and files refer to sockets by index). Node settings that
+# are not sockets (image path, blend mode, ramp stops...) live in Node.values under lower-case
+# keys; unlinked socket values live there under the socket name. materials/compiler.py has the
+# defaults and turns a tree into the path tracer's node program.
 _nt("SHADER", "principled_bsdf", "Principled BSDF", "Shader",
     [("Base Color", "color"), ("Metallic", "float"), ("Roughness", "float"),
      ("IOR", "float"), ("Alpha", "float"), ("Normal", "vector"),
-     ("Emission", "color"), ("Emission Strength", "float")],
+     ("Emission", "color"), ("Emission Strength", "float"),
+     ("Transmission", "float"), ("Subsurface Weight", "float"), ("Subsurface Radius", "vector"),
+     ("Subsurface Scale", "float"), ("Coat Weight", "float"), ("Coat Roughness", "float")],
     [("BSDF", "shader")])
 _nt("SHADER", "emission", "Emission", "Shader", [("Color", "color"), ("Strength", "float")], [("Emission", "shader")])
 _nt("SHADER", "mix_shader", "Mix Shader", "Shader", [("Fac", "float"), ("Shader", "shader"), ("Shader", "shader")], [("Shader", "shader")])
+_nt("SHADER", "add_shader", "Add Shader", "Shader", [("Shader", "shader"), ("Shader", "shader")], [("Shader", "shader")])
+_nt("SHADER", "diffuse_bsdf", "Diffuse BSDF", "Shader", [("Color", "color"), ("Roughness", "float"), ("Normal", "vector")], [("BSDF", "shader")])
+_nt("SHADER", "glossy_bsdf", "Glossy BSDF", "Shader", [("Color", "color"), ("Roughness", "float"), ("Normal", "vector")], [("BSDF", "shader")])
+_nt("SHADER", "glass_bsdf", "Glass BSDF", "Shader", [("Color", "color"), ("Roughness", "float"), ("IOR", "float"), ("Normal", "vector")], [("BSDF", "shader")])
+_nt("SHADER", "transparent_bsdf", "Transparent BSDF", "Shader", [("Color", "color")], [("BSDF", "shader")])
+_nt("SHADER", "subsurface_scattering", "Subsurface Scattering", "Shader",
+    [("Color", "color"), ("Scale", "float"), ("Radius", "vector"), ("Normal", "vector")], [("BSSRDF", "shader")])
 _nt("SHADER", "image_texture", "Image Texture", "Texture", [("Vector", "vector")], [("Color", "color"), ("Alpha", "float")])
-_nt("SHADER", "noise_texture", "Noise Texture", "Texture", [("Vector", "vector"), ("Scale", "float"), ("Detail", "float")], [("Fac", "float"), ("Color", "color")])
+_nt("SHADER", "noise_texture", "Noise Texture", "Texture",
+    [("Vector", "vector"), ("Scale", "float"), ("Detail", "float"), ("Roughness", "float"), ("Distortion", "float")],
+    [("Fac", "float"), ("Color", "color")])
+_nt("SHADER", "checker_texture", "Checker Texture", "Texture",
+    [("Vector", "vector"), ("Color1", "color"), ("Color2", "color"), ("Scale", "float")], [("Color", "color"), ("Fac", "float")])
+_nt("SHADER", "voronoi_texture", "Voronoi Texture", "Texture",
+    [("Vector", "vector"), ("Scale", "float"), ("Randomness", "float")], [("Distance", "float"), ("Color", "color")])
+_nt("SHADER", "gradient_texture", "Gradient Texture", "Texture", [("Vector", "vector")], [("Color", "color"), ("Fac", "float")])
 _nt("SHADER", "color_ramp", "Color Ramp", "Converter", [("Fac", "float")], [("Color", "color"), ("Alpha", "float")])
 _nt("SHADER", "mix_color", "Mix Color", "Color", [("Fac", "float"), ("A", "color"), ("B", "color")], [("Result", "color")])
-_nt("SHADER", "tex_coord", "Texture Coordinate", "Input", [], [("Generated", "vector"), ("UV", "vector"), ("Object", "vector")])
+_nt("SHADER", "invert", "Invert Color", "Color", [("Fac", "float"), ("Color", "color")], [("Color", "color")])
+_nt("SHADER", "hue_saturation", "Hue/Saturation/Value", "Color",
+    [("Hue", "float"), ("Saturation", "float"), ("Value", "float"), ("Fac", "float"), ("Color", "color")], [("Color", "color")])
+_nt("SHADER", "bright_contrast", "Brightness/Contrast", "Color",
+    [("Color", "color"), ("Bright", "float"), ("Contrast", "float")], [("Color", "color")])
+_nt("SHADER", "gamma", "Gamma", "Color", [("Color", "color"), ("Gamma", "float")], [("Color", "color")])
+_nt("SHADER", "tex_coord", "Texture Coordinate", "Input", [],
+    [("Generated", "vector"), ("UV", "vector"), ("Object", "vector"), ("Normal", "vector"), ("Reflection", "vector")])
+_nt("SHADER", "geometry", "Geometry", "Input", [], [("Position", "vector"), ("Normal", "vector"), ("Incoming", "vector")])
+_nt("SHADER", "value", "Value", "Input", [], [("Value", "float")])
+_nt("SHADER", "rgb", "RGB", "Input", [], [("Color", "color")])
+_nt("SHADER", "fresnel", "Fresnel", "Input", [("IOR", "float"), ("Normal", "vector")], [("Fac", "float")])
+_nt("SHADER", "layer_weight", "Layer Weight", "Input", [("Blend", "float"), ("Normal", "vector")],
+    [("Fresnel", "float"), ("Facing", "float")])
+_nt("SHADER", "mapping", "Mapping", "Vector",
+    [("Vector", "vector"), ("Location", "vector"), ("Rotation", "vector"), ("Scale", "vector")], [("Vector", "vector")])
+_nt("SHADER", "normal_map", "Normal Map", "Vector", [("Strength", "float"), ("Color", "color")], [("Normal", "vector")])
+_nt("SHADER", "bump", "Bump", "Vector",
+    [("Strength", "float"), ("Distance", "float"), ("Height", "float"), ("Normal", "vector")], [("Normal", "vector")])
+_nt("SHADER", "math", "Math", "Converter", [("Value", "float"), ("Value", "float"), ("Value", "float")], [("Value", "float")])
+_nt("SHADER", "vector_math", "Vector Math", "Converter",
+    [("Vector", "vector"), ("Vector", "vector"), ("Scale", "float")], [("Vector", "vector"), ("Value", "float")])
+_nt("SHADER", "map_range", "Map Range", "Converter",
+    [("Value", "float"), ("From Min", "float"), ("From Max", "float"), ("To Min", "float"), ("To Max", "float")],
+    [("Result", "float")])
+_nt("SHADER", "clamp", "Clamp", "Converter", [("Value", "float"), ("Min", "float"), ("Max", "float")], [("Result", "float")])
+_nt("SHADER", "separate_xyz", "Separate XYZ", "Converter", [("Vector", "vector")], [("X", "float"), ("Y", "float"), ("Z", "float")])
+_nt("SHADER", "combine_xyz", "Combine XYZ", "Converter", [("X", "float"), ("Y", "float"), ("Z", "float")], [("Vector", "vector")])
+_nt("SHADER", "separate_color", "Separate Color", "Converter", [("Color", "color")],
+    [("Red", "float"), ("Green", "float"), ("Blue", "float")])
+_nt("SHADER", "combine_color", "Combine Color", "Converter", [("Red", "float"), ("Green", "float"), ("Blue", "float")],
+    [("Color", "color")])
 _nt("SHADER", "material_output", "Material Output", "Output", [("Surface", "shader"), ("Volume", "shader"), ("Displacement", "vector")], [])
 
 # -- Geometry nodes -------------------------------------------------------

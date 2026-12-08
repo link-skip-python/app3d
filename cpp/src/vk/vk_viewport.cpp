@@ -118,7 +118,9 @@ static_assert(sizeof(FrameUniforms) == 224);
 struct Vertex {
     float pos[3];
     float normal[3];
+    float uv[2];
 };
+static_assert(sizeof(Vertex) == 32);   // pathtrace.comp reads 8 floats per vertex
 
 struct Image {
     VkImage image = VK_NULL_HANDLE;
@@ -161,11 +163,15 @@ static_assert(sizeof(PTParams) == 224);
 struct PTInst {   // std430
     uint32_t vaddr[2];
     uint32_t id_bits;
-    float alpha;
-    float color_metal[4];
-    float emis_rough[4];
+    uint32_t material;
 };
-static_assert(sizeof(PTInst) == 48);
+static_assert(sizeof(PTInst) == 16);
+
+struct PTMat {   // std430
+    float closure[24];
+    uint32_t prog[4];   // x: first instruction, y: count, z: 1 = program computes alpha
+};
+static_assert(sizeof(PTMat) == 112);
 
 struct PTLight {   // std430
     float pos_type[4];
@@ -322,6 +328,10 @@ struct VulkanViewport::Impl {
         if (has_rt_exts) {
             VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
             f12.bufferDeviceAddress = VK_TRUE;
+            f12.descriptorIndexing = VK_TRUE;   // bindless image textures for node programs
+            f12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+            f12.runtimeDescriptorArray = VK_TRUE;
+            f12.descriptorBindingPartiallyBound = VK_TRUE;
             VkPhysicalDeviceAccelerationStructureFeaturesKHR asf{
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
             asf.accelerationStructure = VK_TRUE;
@@ -614,10 +624,18 @@ struct VulkanViewport::Impl {
         return p;
     }
 
-    VkDescriptorSetLayout make_set_layout(const std::vector<VkDescriptorSetLayoutBinding>& binds) {
+    // partially_bound: every binding may leave descriptors unwritten (bindless texture arrays).
+    VkDescriptorSetLayout make_set_layout(const std::vector<VkDescriptorSetLayoutBinding>& binds,
+                                          bool partially_bound = false) {
         VkDescriptorSetLayoutCreateInfo dci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         dci.bindingCount = static_cast<uint32_t>(binds.size());
         dci.pBindings = binds.data();
+        std::vector<VkDescriptorBindingFlags> flags(binds.size(), VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT);
+        VkDescriptorSetLayoutBindingFlagsCreateInfo fci{
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
+        fci.bindingCount = static_cast<uint32_t>(flags.size());
+        fci.pBindingFlags = flags.data();
+        if (partially_bound) dci.pNext = &fci;
         VkDescriptorSetLayout l = VK_NULL_HANDLE;
         check(vkCreateDescriptorSetLayout(device, &dci, nullptr, &l), "vkCreateDescriptorSetLayout");
         return l;
@@ -1066,7 +1084,9 @@ struct VulkanViewport::Impl {
     VkDescriptorSet pt_set = VK_NULL_HANDLE;
     VkSampler env_sampler = VK_NULL_HANDLE;
     VkDeviceSize scratch_align = 256;
-    Buffer pt_ubo, pt_stats, inst_buf, light_buf, env_data, tlas_instances, scratch, pt_readback;
+    Buffer pt_ubo, pt_stats, inst_buf, light_buf, env_data, tlas_instances, scratch, pt_readback, mat_buf, prog_buf;
+    VkSampler tex_sampler = VK_NULL_HANDLE;
+    std::unordered_map<uint32_t, Image> textures;
     Accel tlas;
     uint32_t tlas_capacity = 0;
     Image accum, aux, pt_out, env_img, dummy_id;
@@ -1160,7 +1180,10 @@ struct VulkanViewport::Impl {
             {8, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, C, nullptr},
             {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, C, nullptr},
             {10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, C, nullptr},
-        });
+            {11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, C, nullptr},
+            {12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, C, nullptr},
+            {13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VulkanViewport::MAX_TEXTURES, C, nullptr},
+        }, true);
         pt_layout = make_layout(pt_set_layout, 0, 0);
         VkShaderModule cs = module(pathtrace_comp, sizeof(pathtrace_comp));
         VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
@@ -1175,8 +1198,8 @@ struct VulkanViewport::Impl {
 
         VkDescriptorPoolSize ps[] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1},
                                      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3},
-                                     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4},
-                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2},
+                                     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6},
+                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 + VulkanViewport::MAX_TEXTURES},
                                      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}};
         VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         pci.maxSets = 1;
@@ -1194,6 +1217,8 @@ struct VulkanViewport::Impl {
         sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;   // longitude wraps around
         sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         check(vkCreateSampler(device, &sci, nullptr, &env_sampler), "vkCreateSampler (environment)");
+        sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;   // image textures tile
+        check(vkCreateSampler(device, &sci, nullptr, &tex_sampler), "vkCreateSampler (textures)");
 
         const auto host = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
         pt_ubo = create_buffer(sizeof(PTParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host);
@@ -1219,8 +1244,13 @@ struct VulkanViewport::Impl {
     void shutdown_pathtracer() {
         if (!device) return;
         destroy_accel(tlas);
-        for (Buffer* b : {&pt_ubo, &pt_stats, &inst_buf, &light_buf, &env_data, &tlas_instances, &scratch, &pt_readback})
+        for (Buffer* b : {&pt_ubo, &pt_stats, &inst_buf, &light_buf, &env_data, &tlas_instances, &scratch, &pt_readback,
+                          &mat_buf, &prog_buf})
             destroy_buffer(*b);
+        for (auto& [slot, img] : textures) destroy_image(img);
+        textures.clear();
+        vkDestroySampler(device, tex_sampler, nullptr);
+        tex_sampler = VK_NULL_HANDLE;
         for (Image* img : {&accum, &aux, &pt_out, &env_img, &dummy_id}) destroy_image(*img);
         vkDestroyPipeline(device, pt_pipeline, nullptr);
         vkDestroyPipelineLayout(device, pt_layout, nullptr);
@@ -1233,6 +1263,62 @@ struct VulkanViewport::Impl {
         pt_set_layout = VK_NULL_HANDLE;
         env_sampler = VK_NULL_HANDLE;
         tlas_capacity = 0;
+    }
+
+    // -- image textures --------------------------------------------------------------------------
+    void set_texture(uint32_t slot, int w, int h, const std::vector<uint8_t>& rgba, bool srgb) {
+        if (!rt) throw std::runtime_error("the path tracer needs hardware ray tracing");
+        if (slot >= VulkanViewport::MAX_TEXTURES) throw std::invalid_argument("texture slot out of range");
+        if (w <= 0 || h <= 0 || w > 16384 || h > 16384) throw std::invalid_argument("bad texture size");
+        const VkDeviceSize bytes = static_cast<VkDeviceSize>(w) * h * 4;
+        if (rgba.size() != bytes) throw std::invalid_argument("texture needs width*height*4 bytes");
+        Buffer staging = create_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                       VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                                           VMA_ALLOCATION_CREATE_MAPPED_BIT);
+        std::memcpy(staging.mapped, rgba.data(), bytes);
+        vmaFlushAllocation(allocator, staging.alloc, 0, VK_WHOLE_SIZE);
+        vkDeviceWaitIdle(device);
+        auto found = textures.find(slot);
+        if (found != textures.end()) destroy_image(found->second);
+        Image img = create_image(srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM,
+                                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                 VK_IMAGE_ASPECT_COLOR_BIT, w, h);
+        constexpr auto COLOR = VK_IMAGE_ASPECT_COLOR_BIT;
+        begin();
+        barriers({barrier(img.image, COLOR, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                          VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_2_COPY_BIT,
+                          VK_ACCESS_2_TRANSFER_WRITE_BIT)});
+        VkBufferImageCopy region{};
+        region.imageSubresource = {COLOR, 0, 0, 1};
+        region.imageExtent = {static_cast<uint32_t>(w), static_cast<uint32_t>(h), 1};
+        vkCmdCopyBufferToImage(cmd, staging.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        barriers({barrier(img.image, COLOR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                          VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                          VK_ACCESS_2_SHADER_SAMPLED_READ_BIT)});
+        submit_and_wait();
+        destroy_buffer(staging);
+        textures[slot] = img;
+        VkDescriptorImageInfo ii{tex_sampler, img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet wd{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        wd.dstSet = pt_set;
+        wd.dstBinding = 13;
+        wd.dstArrayElement = slot;
+        wd.descriptorCount = 1;
+        wd.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        wd.pImageInfo = &ii;
+        vkUpdateDescriptorSets(device, 1, &wd, 0, nullptr);
+        pt_ready = false;
+    }
+
+    void remove_texture(uint32_t slot) {
+        auto found = textures.find(slot);
+        if (found == textures.end()) return;
+        vkDeviceWaitIdle(device);
+        // The descriptor stays stale: partially bound, and no material refers to the slot any more.
+        destroy_image(found->second);
+        textures.erase(found);
+        pt_ready = false;
     }
 
     // -- environment -----------------------------------------------------------------------------
@@ -1432,10 +1518,24 @@ struct VulkanViewport::Impl {
     // Host side of a reset: instance + light buffers, BLAS / TLAS objects. Returns the meshes
     // whose BLAS still has to be built; `count` = TLAS instances.
     std::vector<GpuMesh*> prepare_scene(const std::vector<DrawItem>& items, const std::vector<Light>& lights,
-                                        uint32_t& count) {
+                                        const std::vector<PTMaterial>& materials, uint32_t& count) {
         std::vector<GpuMesh*> new_blas;
         VkDeviceSize scratch_size = 0;
         std::vector<PTInst> insts;
+        // Materials: the given ones first, then one flat material per item that has none.
+        std::vector<PTMat> mats;
+        std::vector<uint32_t> prog;
+        mats.reserve(materials.size() + items.size());
+        for (const PTMaterial& m : materials) {
+            if (m.program.size() % 8 != 0) throw std::invalid_argument("material programs are 8 words per instruction");
+            PTMat g{};
+            std::copy(m.closure.begin(), m.closure.end(), g.closure);
+            g.prog[0] = static_cast<uint32_t>(prog.size() / 8);
+            g.prog[1] = static_cast<uint32_t>(m.program.size() / 8);
+            g.prog[2] = m.alpha_program ? 1u : 0u;
+            prog.insert(prog.end(), m.program.begin(), m.program.end());
+            mats.push_back(g);
+        }
         std::vector<VkAccelerationStructureInstanceKHR> instances;
         for (const DrawItem& it : items) {
             auto found = meshes.find(it.mesh_key);
@@ -1455,11 +1555,22 @@ struct VulkanViewport::Impl {
             g.vaddr[0] = static_cast<uint32_t>(va & 0xFFFFFFFFu);
             g.vaddr[1] = static_cast<uint32_t>(va >> 32);
             g.id_bits = (it.object_id & 0xFFFFFFu) | (it.flags << 24);
-            g.alpha = static_cast<float>(std::clamp(it.alpha, 0.0, 1.0));
-            put3(g.color_metal,
-                 Vec3(srgb_to_linear(it.color.x), srgb_to_linear(it.color.y), srgb_to_linear(it.color.z)),
-                 static_cast<float>(std::clamp(it.metallic, 0.0, 1.0)));
-            put3(g.emis_rough, it.emission, static_cast<float>(std::clamp(it.roughness, 0.0, 1.0)));
+            if (it.material < materials.size()) {
+                g.material = it.material;
+            } else {
+                PTMat fm{};
+                PTMaterial defaults;
+                std::copy(defaults.closure.begin(), defaults.closure.end(), fm.closure);
+                put3(fm.closure,
+                     Vec3(srgb_to_linear(it.color.x), srgb_to_linear(it.color.y), srgb_to_linear(it.color.z)),
+                     static_cast<float>(std::clamp(it.metallic, 0.0, 1.0)));
+                put3(fm.closure + 4, it.emission, static_cast<float>(std::clamp(it.roughness, 0.0, 1.0)));
+                fm.closure[10] = static_cast<float>(std::clamp(it.alpha, 0.0, 1.0));
+                g.material = static_cast<uint32_t>(mats.size());
+                mats.push_back(fm);
+            }
+            const PTMat& mat = mats[g.material];
+            const bool cutout = mat.closure[10] < 1.0f || mat.prog[2] != 0;
             insts.push_back(g);
 
             VkAccelerationStructureInstanceKHR in{};
@@ -1469,8 +1580,8 @@ struct VulkanViewport::Impl {
             in.mask = 0xFF;
             in.instanceShaderBindingTableRecordOffset = 0;
             in.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR |
-                       (g.alpha < 1.0f ? VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR
-                                       : VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR);
+                       (cutout ? VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR
+                               : VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR);
             in.accelerationStructureReference = m.blas.addr;
             instances.push_back(in);
         }
@@ -1479,6 +1590,13 @@ struct VulkanViewport::Impl {
         ensure_host_buffer(inst_buf, insts.size() * sizeof(PTInst), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         if (!insts.empty()) std::memcpy(inst_buf.mapped, insts.data(), insts.size() * sizeof(PTInst));
         vmaFlushAllocation(allocator, inst_buf.alloc, 0, VK_WHOLE_SIZE);
+
+        ensure_host_buffer(mat_buf, mats.size() * sizeof(PTMat), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        if (!mats.empty()) std::memcpy(mat_buf.mapped, mats.data(), mats.size() * sizeof(PTMat));
+        vmaFlushAllocation(allocator, mat_buf.alloc, 0, VK_WHOLE_SIZE);
+        ensure_host_buffer(prog_buf, prog.size() * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        if (!prog.empty()) std::memcpy(prog_buf.mapped, prog.data(), prog.size() * 4);
+        vmaFlushAllocation(allocator, prog_buf.alloc, 0, VK_WHOLE_SIZE);
 
         ensure_host_buffer(light_buf, lights.size() * sizeof(PTLight), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         auto* lg = static_cast<PTLight*>(light_buf.mapped);
@@ -1524,8 +1642,10 @@ struct VulkanViewport::Impl {
         VkDescriptorBufferInfo ubo{pt_ubo.buffer, 0, sizeof(PTParams)};
         VkDescriptorBufferInfo stats{pt_stats.buffer, 0, VK_WHOLE_SIZE};
         VkDescriptorImageInfo idi{sampler, ids ? id.view : dummy_id.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorBufferInfo mb{mat_buf.buffer, 0, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo pb{prog_buf.buffer, 0, VK_WHOLE_SIZE};
 
-        std::array<VkWriteDescriptorSet, 11> w{};
+        std::array<VkWriteDescriptorSet, 13> w{};
         for (uint32_t i = 0; i < w.size(); ++i) {
             w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             w[i].dstSet = pt_set;
@@ -1544,6 +1664,9 @@ struct VulkanViewport::Impl {
         w[5].pBufferInfo = &lb;
         w[7].pBufferInfo = &ed;
         w[9].pBufferInfo = &stats;
+        w[11].descriptorType = w[12].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        w[11].pBufferInfo = &mb;
+        w[12].pBufferInfo = &pb;
         w[6].descriptorType = w[10].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         w[6].pImageInfo = &env;
         w[10].pImageInfo = &idi;
@@ -1553,7 +1676,8 @@ struct VulkanViewport::Impl {
     }
 
     PathTraceResult path_trace(int w, int h, const Mat4& view, const Mat4& proj, const std::vector<DrawItem>& items,
-                               const std::vector<Light>& lights, const PathTraceSettings& st, bool reset) {
+                               const std::vector<Light>& lights, const PathTraceSettings& st, bool reset,
+                               const std::vector<PTMaterial>& materials) {
         if (!rt) throw std::runtime_error("hardware ray tracing is not available on " + name);
         if (w <= 0 || h <= 0 || w > 16384 || h > 16384) throw std::invalid_argument("bad path trace size");
         ensure_pt_targets(w, h);
@@ -1563,7 +1687,7 @@ struct VulkanViewport::Impl {
         std::vector<GpuMesh*> new_blas;
         if (reset) {
             vkDeviceWaitIdle(device);
-            new_blas = prepare_scene(items, lights, instance_count);
+            new_blas = prepare_scene(items, lights, materials, instance_count);
             pt_samples = 0;
         }
 
@@ -1651,8 +1775,12 @@ struct VulkanViewport::Impl {
 
     // -- meshes ------------------------------------------------------------------------------------
     void upload(uint32_t key, const std::vector<Vec3>& verts, const std::vector<std::vector<int>>& faces,
-                double smooth_angle_deg) {
+                double smooth_angle_deg, const std::vector<float>& uvs) {
         const int nv = static_cast<int>(verts.size());
+        size_t corner_total = 0;
+        for (const auto& f : faces) corner_total += f.size();
+        if (!uvs.empty() && uvs.size() != corner_total * 2)
+            throw std::invalid_argument("uvs need 2 values per face corner");
         std::vector<Vec3> face_area_n(faces.size());   // Newell vector: direction = normal, length = 2 * area
         std::vector<Vec3> face_n(faces.size());
         for (size_t fi = 0; fi < faces.size(); ++fi) {
@@ -1691,16 +1819,23 @@ struct VulkanViewport::Impl {
         };
 
         std::vector<Vertex> tris;
+        size_t corner = 0;
         for (size_t fi = 0; fi < faces.size(); ++fi) {
             const auto& f = faces[fi];
+            const size_t first = corner;
+            corner += f.size();
             if (f.size() < 3) continue;
             std::vector<Vertex> corners;
             corners.reserve(f.size());
-            for (int v : f) {
+            for (size_t k = 0; k < f.size(); ++k) {
+                const int v = f[k];
                 const Vec3& p = verts[v];
                 const Vec3 n = corner_normal(fi, v);
+                const float u = uvs.empty() ? 0.0f : uvs[(first + k) * 2];
+                const float w = uvs.empty() ? 0.0f : uvs[(first + k) * 2 + 1];
                 corners.push_back({{static_cast<float>(p.x), static_cast<float>(p.y), static_cast<float>(p.z)},
-                                   {static_cast<float>(n.x), static_cast<float>(n.y), static_cast<float>(n.z)}});
+                                   {static_cast<float>(n.x), static_cast<float>(n.y), static_cast<float>(n.z)},
+                                   {u, w}});
             }
             for (size_t i = 1; i + 1 < corners.size(); ++i) {
                 tris.push_back(corners[0]);
@@ -1751,9 +1886,10 @@ std::string VulkanViewport::device_name() const { return impl_->name; }
 bool VulkanViewport::ray_tracing_supported() const { return impl_->rt; }
 
 void VulkanViewport::upload_mesh(uint32_t key, const std::vector<Vec3>& verts,
-                                 const std::vector<std::vector<int>>& faces, double smooth_angle_deg) {
+                                 const std::vector<std::vector<int>>& faces, double smooth_angle_deg,
+                                 const std::vector<float>& uvs) {
     std::lock_guard lock(impl_->mutex);
-    impl_->upload(key, verts, faces, smooth_angle_deg);
+    impl_->upload(key, verts, faces, smooth_angle_deg, uvs);
 }
 
 void VulkanViewport::remove_mesh(uint32_t key) {
@@ -1794,9 +1930,20 @@ PassImage VulkanViewport::read_pass(const std::string& name) {
 
 PathTraceResult VulkanViewport::path_trace(int width, int height, const Mat4& view, const Mat4& proj,
                                            const std::vector<DrawItem>& items, const std::vector<Light>& lights,
-                                           const PathTraceSettings& settings, bool reset) {
+                                           const PathTraceSettings& settings, bool reset,
+                                           const std::vector<PTMaterial>& materials) {
     std::lock_guard lock(impl_->mutex);
-    return impl_->path_trace(width, height, view, proj, items, lights, settings, reset);
+    return impl_->path_trace(width, height, view, proj, items, lights, settings, reset, materials);
+}
+
+void VulkanViewport::set_texture(uint32_t slot, int width, int height, const std::vector<uint8_t>& rgba, bool srgb) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->set_texture(slot, width, height, rgba, srgb);
+}
+
+void VulkanViewport::remove_texture(uint32_t slot) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->remove_texture(slot);
 }
 
 void VulkanViewport::set_environment(int width, int height, const std::vector<float>& rgb) {

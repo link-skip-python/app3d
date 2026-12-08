@@ -2,8 +2,9 @@
 // Progressive path tracer (Phase 4): a compute shader that traces with ray queries
 // (VK_KHR_ray_query) against a TLAS of per-mesh BLASes.
 //
-// * Principled BSDF subset: Lambert diffuse + GGX specular (metallic / roughness workflow,
-//   Schlick Fresnel, height-correlated Smith, visible-normal sampling), emission, alpha
+// * Materials: node programs (materials/compiler.py) run by an interpreter here, with image
+//   textures from a bindless array. Principled BSDF: clear coat, metal, rough glass, GGX
+//   specular, Lambert diffuse or random-walk subsurface scattering, emission, alpha
 //   (stochastic, also in shadow rays).
 // * Lights: point / spot (spheres with a radius), sun (cone with an angle), area (rectangle),
 //   HDRI environment with importance sampling. Next-event estimation and BSDF sampling are
@@ -15,6 +16,7 @@
 #extension GL_EXT_ray_query : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_nonuniform_qualifier : require
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -22,11 +24,18 @@ const float PI = 3.14159265358979;
 const float INF = 1e30;
 
 struct Inst {
-    uvec2 vaddr;       // device address of the mesh's vertices (pos3 normal3, 3 per triangle)
+    uvec2 vaddr;       // device address of the mesh's vertices (pos3 normal3 uv2, 3 per triangle)
     uint id_bits;      // object id | flags << 24
-    float alpha;
-    vec4 color_metal;  // linear base colour, metallic
-    vec4 emis_rough;   // linear emission (already * strength), roughness
+    uint material;     // index into mats
+};
+
+// Closure, 6 x vec4 (the flat material, or what its node program outputs):
+//   0 base colour rgb (linear), metallic        1 emission rgb (* strength), roughness
+//   2 ior, transmission, alpha, subsurface      3 subsurface radius rgb, subsurface scale
+//   4 coat weight, coat roughness, -, -         5 world shading normal xyz, w = 1 if set
+struct Mat {
+    vec4 c[6];
+    uvec4 prog;        // x: first instruction, y: count, z: 1 = the program computes alpha
 };
 
 struct Light {
@@ -58,6 +67,9 @@ layout(set = 0, binding = 8, std140) uniform Params {
 } u;
 layout(set = 0, binding = 9, std430) buffer Stats { uint active_pixels; } stats;
 layout(set = 0, binding = 10) uniform usampler2D idTex;
+layout(set = 0, binding = 11, std430) readonly buffer Mats { Mat mats[]; };
+layout(set = 0, binding = 12, std430) readonly buffer Program { uint words[]; };
+layout(set = 0, binding = 13) uniform sampler2D textures[];
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Verts { float v[]; };
 
@@ -129,6 +141,473 @@ float power_heuristic(float a, float b) {
     return a2 / max(a2 + b * b, 1e-30);
 }
 
+// -- shading context ----------------------------------------------------------------------------
+// Everything a node program can read at a point: positions, UVs, normals and a tangent frame
+// (from the UVs when they are usable). `off` shifts the point along T / B for bump mapping.
+struct Ctx {
+    vec3 p;        // world position
+    vec3 obj;      // object-space position
+    vec2 uv;
+    vec3 n;        // shading normal (world, facing the viewer)
+    vec3 wo;
+    vec3 T, B;     // world tangent frame (unit, orthogonal to n)
+    vec3 objT, objB;
+    vec2 uvT, uvB; // uv change per metre along T / B
+    int off;       // 0 none, 1 along T, 2 along B
+};
+
+const float BUMP_STEP = 1e-3;   // metres
+
+vec3 vtx(Verts vs, uint i) { return vec3(vs.v[i], vs.v[i + 1u], vs.v[i + 2u]); }
+
+// Geometry at a hit. Fills the context (except n / wo, set by the caller) and returns the
+// interpolated normal (world, not normalised or flipped) and the geometric normal.
+void geometry(uint ii, uint prim, vec2 bary, mat4x3 o2w, mat4x3 w2o, out Ctx c, out vec3 n, out vec3 ng) {
+    Verts vs = Verts(insts[ii].vaddr);
+    uint b = prim * 24u;
+    vec3 p0 = vtx(vs, b), p1 = vtx(vs, b + 8u), p2 = vtx(vs, b + 16u);
+    vec3 n0 = vtx(vs, b + 3u), n1 = vtx(vs, b + 11u), n2 = vtx(vs, b + 19u);
+    vec2 t0 = vec2(vs.v[b + 6u], vs.v[b + 7u]);
+    vec2 t1 = vec2(vs.v[b + 14u], vs.v[b + 15u]);
+    vec2 t2 = vec2(vs.v[b + 22u], vs.v[b + 23u]);
+    float w0 = 1.0 - bary.x - bary.y;
+    c.obj = p0 * w0 + p1 * bary.x + p2 * bary.y;
+    c.p = o2w * vec4(c.obj, 1.0);
+    c.uv = t0 * w0 + t1 * bary.x + t2 * bary.y;
+    mat3 nm = transpose(mat3(w2o));
+    mat3 lin = mat3(o2w);
+    ng = nm * cross(p1 - p0, p2 - p0);
+    n = nm * (n0 * w0 + n1 * bary.x + n2 * bary.y);
+    // object-space dP/du, dP/dv from the triangle's UVs (zero when they are degenerate)
+    vec3 e1 = p1 - p0, e2 = p2 - p0;
+    vec2 d1 = t1 - t0, d2 = t2 - t0;
+    float det = d1.x * d2.y - d1.y * d2.x;
+    c.objT = vec3(0.0);
+    c.objB = vec3(0.0);
+    if (abs(det) > 1e-12) {
+        c.objT = (d2.y * e1 - d1.y * e2) / det;   // dP/du
+        c.objB = (d1.x * e2 - d2.x * e1) / det;   // dP/dv
+    }
+    c.T = lin * c.objT;   // world dP/du, dP/dv for now; frame() makes them a unit frame
+    c.B = lin * c.objB;
+    c.off = 0;
+}
+
+// Turn dP/du, dP/dv (world, in c.T / c.B) into a unit tangent frame around c.n, and work out
+// how far u, v and the object position move per metre along it.
+void frame(inout Ctx c, mat4x3 w2o) {
+    vec3 dpdu = c.T, dpdv = c.B;
+    vec3 t = dpdu - c.n * dot(c.n, dpdu);
+    if (dot(t, t) < 1e-20) {
+        onb(c.n, c.T, c.B);
+        c.uvT = c.uvB = vec2(0.0);
+    } else {
+        c.T = normalize(t);
+        c.B = cross(c.n, c.T);
+        if (dot(c.B, dpdv) < 0.0) c.B = -c.B;   // mirrored UVs
+        // least squares: d(uv) with dpdu du + dpdv dv = direction
+        float a = dot(dpdu, dpdu), bb = dot(dpdu, dpdv), cc = dot(dpdv, dpdv);
+        float det = a * cc - bb * bb;
+        if (abs(det) < 1e-24) {
+            c.uvT = c.uvB = vec2(0.0);
+        } else {
+            mat2 inv = mat2(cc, -bb, -bb, a) / det;
+            c.uvT = inv * vec2(dot(dpdu, c.T), dot(dpdv, c.T));
+            c.uvB = inv * vec2(dot(dpdu, c.B), dot(dpdv, c.B));
+        }
+    }
+    mat3 back = mat3(w2o);
+    c.objT = back * c.T;
+    c.objB = back * c.B;
+}
+
+// -- noise --------------------------------------------------------------------------------------
+uint hash3(ivec3 p) { return pcg(uint(p.x) + pcg(uint(p.y) + pcg(uint(p.z)))); }
+vec3 hash33(ivec3 p) {
+    uint h = hash3(p);
+    return vec3(float(h & 1023u), float((h >> 10) & 1023u), float((h >> 20) & 1023u)) / 1023.0;
+}
+float fade(float t) { return t * t * t * (t * (t * 6.0 - 15.0) + 10.0); }
+float grad(ivec3 c, vec3 f) {
+    uint h = hash3(c) & 15u;
+    float uu = h < 8u ? f.x : f.y;
+    float vv = h < 4u ? f.y : (h == 12u || h == 14u ? f.x : f.z);
+    return ((h & 1u) == 0u ? uu : -uu) + ((h & 2u) == 0u ? vv : -vv);
+}
+float perlin(vec3 p) {   // improved Perlin noise, roughly [-1, 1]
+    ivec3 i = ivec3(floor(p));
+    vec3 f = p - floor(p);
+    vec3 w = vec3(fade(f.x), fade(f.y), fade(f.z));
+    float x00 = mix(grad(i, f), grad(i + ivec3(1, 0, 0), f - vec3(1, 0, 0)), w.x);
+    float x10 = mix(grad(i + ivec3(0, 1, 0), f - vec3(0, 1, 0)), grad(i + ivec3(1, 1, 0), f - vec3(1, 1, 0)), w.x);
+    float x01 = mix(grad(i + ivec3(0, 0, 1), f - vec3(0, 0, 1)), grad(i + ivec3(1, 0, 1), f - vec3(1, 0, 1)), w.x);
+    float x11 = mix(grad(i + ivec3(0, 1, 1), f - vec3(0, 1, 1)), grad(i + ivec3(1, 1, 1), f - vec3(1, 1, 1)), w.x);
+    return 0.982 * mix(mix(x00, x10, w.y), mix(x01, x11, w.y), w.z);
+}
+float fbm(vec3 p, float detail, float rough) {   // [0, 1]
+    detail = clamp(detail, 0.0, 15.0);
+    float amp = 1.0, sum = 0.0, norm = 0.0;
+    int n = int(detail);
+    for (int i = 0; i <= n; ++i) {
+        sum += amp * perlin(p);
+        norm += amp;
+        amp *= clamp(rough, 0.0, 1.0);
+        p *= 2.0;
+    }
+    float frac = detail - float(n);
+    if (frac > 0.0) {
+        float s2 = sum + amp * perlin(p);
+        sum = mix(sum / norm, s2 / (norm + amp), frac);
+        return sum * 0.5 + 0.5;
+    }
+    return (sum / norm) * 0.5 + 0.5;
+}
+vec4 voronoi(vec3 p, float rnd_amount) {   // rgb: cell colour, a: distance to the nearest point
+    ivec3 cell = ivec3(floor(p));
+    vec3 f = p - floor(p);
+    float best = 1e9;
+    vec3 col = vec3(0.0);
+    for (int z = -1; z <= 1; ++z)
+        for (int y = -1; y <= 1; ++y)
+            for (int x = -1; x <= 1; ++x) {
+                ivec3 o = ivec3(x, y, z);
+                vec3 pt = vec3(o) + hash33(cell + o) * clamp(rnd_amount, 0.0, 1.0);
+                float d = length(pt - f);
+                if (d < best) {
+                    best = d;
+                    col = hash33(cell + o + ivec3(91, 37, 53));
+                }
+            }
+    return vec4(col, best);
+}
+
+// -- node program interpreter -------------------------------------------------------------------
+// Instruction = 8 words: w0 = op | mode << 8 | dst << 16; w1..w4 = source registers (| component
+// << 8 for PACK); w5..w7 op parameters. Ops are numbered as in materials/compiler.py.
+const uint OP_CONST = 1u, OP_COORD = 2u, OP_TEX = 3u, OP_NOISE = 4u, OP_CHECKER = 5u, OP_VORONOI = 6u,
+           OP_RAMP = 7u, OP_MATH = 8u, OP_VMATH = 9u, OP_MIX = 10u, OP_SWIZZLE = 11u, OP_PACK = 12u,
+           OP_INVERT = 13u, OP_MAPPING = 14u, OP_NORMAL_MAP = 15u, OP_OFFSET = 16u, OP_BUMP = 17u,
+           OP_MIX_CLOSURE = 18u, OP_OUTPUT = 19u, OP_GRADIENT = 20u, OP_HSV = 21u, OP_BRIGHT = 22u,
+           OP_GAMMA = 23u, OP_MAP_RANGE = 24u, OP_CLAMP = 25u;
+const int NREG = 32;
+
+float math_op(uint m, float a, float b, float c) {
+    switch (m) {
+    case 0u: return a + b;
+    case 1u: return a - b;
+    case 2u: return a * b;
+    case 3u: return b != 0.0 ? a / b : 0.0;
+    case 4u: return (a >= 0.0 || b == floor(b)) ? pow(abs(a), b) * (a < 0.0 && mod(b, 2.0) == 1.0 ? -1.0 : 1.0) : 0.0;
+    case 5u: return (a > 0.0 && b > 0.0 && b != 1.0) ? log(a) / log(b) : 0.0;
+    case 6u: return a > 0.0 ? sqrt(a) : 0.0;
+    case 7u: return abs(a);
+    case 8u: return min(a, b);
+    case 9u: return max(a, b);
+    case 10u: return a < b ? 1.0 : 0.0;
+    case 11u: return a > b ? 1.0 : 0.0;
+    case 12u: return floor(a + 0.5);
+    case 13u: return floor(a);
+    case 14u: return ceil(a);
+    case 15u: return a - floor(a);
+    case 16u: return b != 0.0 ? a - b * trunc(a / b) : 0.0;
+    case 17u: return sin(a);
+    case 18u: return cos(a);
+    case 19u: return tan(a);
+    case 20u: return atan(a, b);
+    case 21u: return a * b + c;
+    case 22u: return a > 0.0 ? inversesqrt(a) : 0.0;
+    case 23u: return exp(a);
+    case 24u: return sign(a);
+    case 25u: return b != 0.0 ? floor(a / b) * b : 0.0;
+    case 26u: return b != 0.0 ? abs(a - b * (2.0 * floor(a / (2.0 * b) + 0.5)) ) : 0.0;   // ping-pong-ish
+    case 27u: return (c - b) != 0.0 ? a - (c - b) * floor((a - b) / (c - b)) : b;     // wrap a into [b, c)
+    case 28u: return asin(clamp(a, -1.0, 1.0));
+    case 29u: return acos(clamp(a, -1.0, 1.0));
+    case 30u: return atan(a);
+    case 31u: return abs(a - b) <= max(c, 1e-5) ? 1.0 : 0.0;   // compare
+    }
+    return 0.0;
+}
+
+vec4 vmath_op(uint m, vec3 a, vec3 b, float s) {
+    switch (m) {
+    case 0u: return vec4(a + b, 0.0);
+    case 1u: return vec4(a - b, 0.0);
+    case 2u: return vec4(a * b, 0.0);
+    case 3u: return vec4(mix(vec3(0.0), a / b, notEqual(b, vec3(0.0))), 0.0);
+    case 4u: return vec4(cross(a, b), 0.0);
+    case 5u: { float bb = dot(b, b); return vec4(bb > 0.0 ? b * (dot(a, b) / bb) : vec3(0.0), 0.0); }
+    case 6u: { vec3 nb = length(b) > 0.0 ? normalize(b) : b; return vec4(a - 2.0 * dot(a, nb) * nb, 0.0); }
+    case 7u: return vec4(dot(a, b));
+    case 8u: return vec4(distance(a, b));
+    case 9u: return vec4(length(a));
+    case 10u: return vec4(a * s, 0.0);
+    case 11u: return vec4(length(a) > 0.0 ? normalize(a) : a, 0.0);
+    case 12u: return vec4(abs(a), 0.0);
+    case 13u: return vec4(min(a, b), 0.0);
+    case 14u: return vec4(max(a, b), 0.0);
+    case 15u: return vec4(floor(a), 0.0);
+    case 16u: return vec4(ceil(a), 0.0);
+    case 17u: return vec4(a - floor(a), 0.0);
+    case 18u: return vec4(mix(vec3(0.0), a - b * trunc(a / b), notEqual(b, vec3(0.0))), 0.0);
+    case 19u: return vec4(sin(a), 0.0);
+    case 20u: return vec4(cos(a), 0.0);
+    }
+    return vec4(0.0);
+}
+
+vec3 blend(uint m, vec3 a, vec3 b, float t) {
+    switch (m) {
+    case 0u: return mix(a, b, t);
+    case 1u: return a + b * t;
+    case 2u: return mix(a, a * b, t);
+    case 3u: return a - b * t;
+    case 4u: return 1.0 - (1.0 - t + t * (1.0 - b)) * (1.0 - a);
+    case 5u: return mix(a, mix(vec3(0.0), a / b, notEqual(b, vec3(0.0))), t);
+    case 6u: return mix(a, abs(a - b), t);
+    case 7u: return mix(a, min(a, b), t);
+    case 8u: return mix(a, max(a, b), t);
+    case 9u: {
+        vec3 o = mix(2.0 * a * b, 1.0 - 2.0 * (1.0 - a) * (1.0 - b), step(0.5, a));
+        return mix(a, o, t);
+    }
+    case 10u: {
+        vec3 scr = 1.0 - (1.0 - b) * (1.0 - a);
+        return mix(a, (1.0 - a) * b * a + a * scr, t);
+    }
+    case 11u: return a + t * (2.0 * b - 1.0);
+    }
+    return mix(a, b, t);
+}
+
+vec3 rgb_to_hsv(vec3 c) {
+    vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+    vec4 p = mix(vec4(c.bg, K.wz), vec4(c.gb, K.xy), step(c.b, c.g));
+    vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));
+    float d = q.x - min(q.w, q.y);
+    return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + 1e-10)), d / (q.x + 1e-10), q.x);
+}
+vec3 hsv_to_rgb(vec3 c) {
+    vec3 p = abs(fract(c.xxx + vec3(1.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0);
+    return c.z * mix(vec3(1.0), clamp(p - 1.0, 0.0, 1.0), c.y);
+}
+
+mat3 euler_xyz(vec3 r) {   // radians, applied X then Y then Z (Blender's XYZ Euler)
+    float cx = cos(r.x), sx = sin(r.x), cy = cos(r.y), sy = sin(r.y), cz = cos(r.z), sz = sin(r.z);
+    mat3 X = mat3(1, 0, 0, 0, cx, sx, 0, -sx, cx);
+    mat3 Y = mat3(cy, 0, -sy, 0, 1, 0, sy, 0, cy);
+    mat3 Z = mat3(cz, sz, 0, -sz, cz, 0, 0, 0, 1);
+    return Z * Y * X;
+}
+
+uint pw(uint i, uint k) { return words[i * 8u + k]; }
+float pf(uint i, uint k) { return uintBitsToFloat(words[i * 8u + k]); }
+
+vec3 coord_offset(Ctx c) { return c.off == 1 ? c.T : (c.off == 2 ? c.B : vec3(0.0)); }
+
+// Runs material `mi`'s program (if any); `cl` starts as the flat closure.
+void run_material(uint mi, Ctx c, out vec4 cl[6]) {
+    Mat m = mats[mi];
+    for (int k = 0; k < 6; ++k) cl[k] = m.c[k];
+    cl[5] = vec4(c.n, 1.0);
+    if (m.prog.y == 0u) return;
+    vec4 r[NREG];
+    for (int k = 0; k < NREG; ++k) r[k] = vec4(0.0);
+    uint end = m.prog.x + m.prog.y;
+    for (uint i = m.prog.x; i < end; ++i) {
+        uint w0 = pw(i, 0u);
+        uint op = w0 & 255u, mode = (w0 >> 8) & 255u, dst = (w0 >> 16) & 255u;
+        uint a = pw(i, 1u) & 255u, b = pw(i, 2u) & 255u, cc = pw(i, 3u) & 255u, d = pw(i, 4u) & 255u;
+        vec4 res = vec4(0.0);
+        switch (op) {
+        case OP_CONST:
+            res = vec4(pf(i, 4u), pf(i, 5u), pf(i, 6u), pf(i, 7u));
+            break;
+        case OP_COORD: {
+            vec3 off = coord_offset(c) * BUMP_STEP;
+            if (mode == 0u) res = vec4(c.uv + (c.off == 1 ? c.uvT : (c.off == 2 ? c.uvB : vec2(0.0))) * BUMP_STEP, 0.0, 1.0);
+            else if (mode == 1u) res = vec4(c.obj + (c.off == 1 ? c.objT : (c.off == 2 ? c.objB : vec3(0.0))) * BUMP_STEP, 1.0);
+            else if (mode == 2u) res = vec4(c.p + off, 1.0);
+            else if (mode == 3u) res = vec4(c.n, 1.0);
+            else if (mode == 4u) res = vec4(c.wo, 1.0);
+            else if (mode == 5u) res = vec4(c.T, 1.0);
+            break;
+        }
+        case OP_TEX: {
+            uint slot = pw(i, 5u);
+            if (slot >= 4096u) { res = vec4(1.0, 0.0, 1.0, 1.0); break; }   // missing image: magenta
+            vec2 uv = vec2(r[a].x, 1.0 - r[a].y);                              // images store the top row first
+            if ((mode & 1u) != 0u) {
+                ivec2 sz = textureSize(textures[nonuniformEXT(slot)], 0);
+                ivec2 t = ivec2(floor(fract(uv) * vec2(sz)));
+                res = texelFetch(textures[nonuniformEXT(slot)], clamp(t, ivec2(0), sz - 1), 0);
+            } else {
+                res = textureLod(textures[nonuniformEXT(slot)], uv, 0.0);
+            }
+            break;
+        }
+        case OP_NOISE: {   // a vector, b scale, cc detail, d roughness; w5 distortion register
+            vec3 p = r[a].xyz * r[b].x;
+            float dist = r[pw(i, 5u) & 255u].x;
+            if (dist != 0.0) p += vec3(perlin(p + 13.5), perlin(p + 71.3), perlin(p - 31.7)) * dist;
+            float f = fbm(p, r[cc].x, r[d].x);
+            res = vec4(f, fbm(p + vec3(97.0, 11.0, 43.0), r[cc].x, r[d].x),
+                       fbm(p + vec3(-53.0, 79.0, 3.0), r[cc].x, r[d].x), f);
+            break;
+        }
+        case OP_CHECKER: {   // a vector, b colour 1, cc colour 2, d scale
+            vec3 p = (r[a].xyz * r[d].x + 1e-6) * 0.999999;
+            ivec3 q = ivec3(floor(p));
+            bool odd = ((q.x + q.y + q.z) & 1) != 0;
+            res = odd ? vec4(r[cc].rgb, 0.0) : vec4(r[b].rgb, 1.0);
+            break;
+        }
+        case OP_VORONOI:   // a vector, b scale, cc randomness
+            res = voronoi(r[a].xyz * r[b].x, r[cc].x);
+            break;
+        case OP_RAMP: {    // a fac; w5 stop count, w6 interpolation; the stops follow as instructions
+            uint n = pw(i, 5u), interp = pw(i, 6u);
+            float t = clamp(r[a].x, 0.0, 1.0);
+            uint s0 = i + 1u;
+            res = vec4(pf(s0, 1u), pf(s0, 2u), pf(s0, 3u), pf(s0, 4u));
+            for (uint k = 0u; k < n; ++k) {
+                uint s = i + 1u + k;
+                if (pf(s, 0u) <= t) res = vec4(pf(s, 1u), pf(s, 2u), pf(s, 3u), pf(s, 4u));
+                if (k + 1u < n) {
+                    uint s1 = s + 1u;
+                    float x0 = pf(s, 0u), x1 = pf(s1, 0u);
+                    if (t >= x0 && t < x1) {
+                        vec4 c0 = vec4(pf(s, 1u), pf(s, 2u), pf(s, 3u), pf(s, 4u));
+                        vec4 c1 = vec4(pf(s1, 1u), pf(s1, 2u), pf(s1, 3u), pf(s1, 4u));
+                        float f = x1 > x0 ? (t - x0) / (x1 - x0) : 0.0;
+                        if (interp == 1u) f = 0.0;
+                        else if (interp == 2u) f = f * f * (3.0 - 2.0 * f);
+                        res = mix(c0, c1, f);
+                    }
+                }
+            }
+            i += n;
+            break;
+        }
+        case OP_MATH: {
+            float v = math_op(mode & 127u, r[a].x, r[b].x, r[cc].x);
+            if ((mode & 128u) != 0u) v = clamp(v, 0.0, 1.0);
+            res = vec4(v);
+            break;
+        }
+        case OP_VMATH:
+            res = vmath_op(mode, r[a].xyz, r[b].xyz, r[cc].x);
+            break;
+        case OP_MIX: {     // a factor, b A, cc B; mode blend | 128 clamp; w5 = 1: plain lerp of all 4
+            float t = clamp(r[a].x, 0.0, 1.0);
+            if (pw(i, 5u) == 1u) { res = mix(r[b], r[cc], t); break; }
+            vec3 o = blend(mode & 127u, r[b].rgb, r[cc].rgb, t);
+            if ((mode & 128u) != 0u) o = clamp(o, 0.0, 1.0);
+            res = vec4(o, 1.0);
+            break;
+        }
+        case OP_SWIZZLE:
+            res = vec4(r[a][mode & 3u]);
+            break;
+        case OP_PACK: {
+            uint s0 = pw(i, 1u), s1 = pw(i, 2u), s2 = pw(i, 3u), s3 = pw(i, 4u);
+            res = vec4(r[s0 & 255u][(s0 >> 8) & 3u], r[s1 & 255u][(s1 >> 8) & 3u],
+                       r[s2 & 255u][(s2 >> 8) & 3u], r[s3 & 255u][(s3 >> 8) & 3u]);
+            break;
+        }
+        case OP_INVERT:    // a factor, b colour
+            res = vec4(mix(r[b].rgb, 1.0 - r[b].rgb, r[a].x), r[b].a);
+            break;
+        case OP_MAPPING: { // a vector, b location, cc rotation (rad), d scale; mode 0 point 1 texture 2 vector 3 normal
+            mat3 R = euler_xyz(r[cc].xyz);
+            vec3 v = r[a].xyz;
+            if (mode == 0u) v = R * (v * r[d].xyz) + r[b].xyz;
+            else if (mode == 1u) v = (transpose(R) * (v - r[b].xyz)) / r[d].xyz;
+            else if (mode == 2u) v = R * (v * r[d].xyz);
+            else v = normalize(R * (v / r[d].xyz));
+            res = vec4(v, 1.0);
+            break;
+        }
+        case OP_NORMAL_MAP: {   // a strength, b colour (tangent space)
+            vec3 t = r[b].rgb * 2.0 - 1.0;
+            vec3 nn = normalize(c.T * t.x + c.B * t.y + c.n * max(t.z, 1e-4));
+            res = vec4(normalize(mix(c.n, nn, clamp(r[a].x, 0.0, 10.0))), 1.0);
+            break;
+        }
+        case OP_OFFSET:
+            c.off = int(mode);
+            continue;
+        case OP_BUMP: {    // a strength, b distance, cc normal (255 = shading normal), d h0; w5 hT, w6 hB; mode 1 invert
+            vec3 nb = cc == 255u ? c.n : normalize(r[cc].xyz);
+            float h0 = r[d].x, ht = r[pw(i, 5u) & 255u].x, hb = r[pw(i, 6u) & 255u].x;
+            float s = r[b].x * (mode == 1u ? -1.0 : 1.0);
+            vec3 g = ((ht - h0) * c.T + (hb - h0) * c.B) / BUMP_STEP;
+            vec3 pert = normalize(nb - s * (g - nb * dot(nb, g)));
+            res = vec4(normalize(mix(nb, pert, clamp(r[a].x, 0.0, 1.0))), 1.0);
+            break;
+        }
+        case OP_MIX_CLOSURE: {   // a factor, b first register of closure A, cc of B; mode 1 = add
+            float t = clamp(r[a].x, 0.0, 1.0);
+            if (mode == 1u) {
+                for (uint k = 0u; k < 6u; ++k) r[dst + k] = 0.5 * (r[b + k] + r[cc + k]);
+                r[dst + 1u].rgb = r[b + 1u].rgb + r[cc + 1u].rgb;
+                r[dst + 2u].z = min(r[b + 2u].z + r[cc + 2u].z, 1.0);
+            } else {
+                for (uint k = 0u; k < 6u; ++k) r[dst + k] = mix(r[b + k], r[cc + k], t);
+            }
+            r[dst + 5u] = vec4(normalize(r[dst + 5u].xyz + 1e-9), 1.0);
+            continue;
+        }
+        case OP_OUTPUT:
+            for (uint k = 0u; k < 6u; ++k) cl[k] = r[a + k];
+            return;
+        case OP_GRADIENT: {   // a vector; mode 0 linear 1 quadratic 2 easing 3 diagonal 4 spherical 5 quadratic sphere 6 radial
+            vec3 p = r[a].xyz;
+            float f = 0.0;
+            if (mode == 0u) f = p.x;
+            else if (mode == 1u) f = max(p.x, 0.0) * max(p.x, 0.0);
+            else if (mode == 2u) { float t = clamp(p.x, 0.0, 1.0); f = t * t * (3.0 - 2.0 * t); }
+            else if (mode == 3u) f = (p.x + p.y) * 0.5;
+            else if (mode == 4u) f = max(1.0 - length(p), 0.0);
+            else if (mode == 5u) { float t = max(1.0 - length(p), 0.0); f = t * t; }
+            else f = atan(p.y, p.x) / (2.0 * PI) + 0.5;
+            f = clamp(f, 0.0, 1.0);
+            res = vec4(f, f, f, f);
+            break;
+        }
+        case OP_HSV: {   // a hue, b saturation, cc value, d factor; w5 colour register
+            vec3 col = r[pw(i, 5u) & 255u].rgb;
+            vec3 h = rgb_to_hsv(col);
+            h.x = fract(h.x + r[a].x + 0.5);
+            h.y = clamp(h.y * r[b].x, 0.0, 1.0);
+            h.z *= r[cc].x;
+            res = vec4(mix(col, max(hsv_to_rgb(h), vec3(0.0)), r[d].x), 1.0);
+            break;
+        }
+        case OP_BRIGHT: {   // a colour, b bright, cc contrast
+            float bright = r[b].x, contrast = r[cc].x;
+            float aa = 1.0 + contrast, bb = bright - contrast * 0.5;
+            res = vec4(max(aa * r[a].rgb + bb, vec3(0.0)), r[a].a);
+            break;
+        }
+        case OP_GAMMA:      // a colour, b gamma
+            res = vec4(pow(max(r[a].rgb, vec3(0.0)), vec3(r[b].x)), r[a].a);
+            break;
+        case OP_MAP_RANGE: {   // a value, b from min, cc from max, d to min; w5 to max; mode 1 clamp
+            float f0 = r[b].x, f1 = r[cc].x, t0 = r[d].x, t1 = r[pw(i, 5u) & 255u].x;
+            float t = f1 != f0 ? (r[a].x - f0) / (f1 - f0) : 0.0;
+            if (mode == 1u) t = clamp(t, 0.0, 1.0);
+            res = vec4(t0 + t * (t1 - t0));
+            break;
+        }
+        case OP_CLAMP:      // a value, b min, cc max
+            res = vec4(clamp(r[a].x, min(r[b].x, r[cc].x), max(r[b].x, r[cc].x)));
+            break;
+        }
+        if (dst < uint(NREG)) r[dst] = res;
+    }
+}
+
 // -- tracing ------------------------------------------------------------------------------------
 struct Hit {
     float t;
@@ -137,10 +616,35 @@ struct Hit {
     vec2 bary;
     mat4x3 o2w;
     mat4x3 w2o;
+    bool front;
 };
 
-bool alpha_pass(uint ii, inout uint rng) {
-    float a = insts[ii].alpha;
+float material_alpha(uint ii, uint prim, vec2 bary, mat4x3 o2w, mat4x3 w2o, vec3 rd) {
+    uint mi = insts[ii].material;
+    if (mats[mi].prog.z == 0u) return mats[mi].c[2].z;
+    Ctx c;
+    vec3 n, ng;
+    geometry(ii, prim, bary, o2w, w2o, c, n, ng);
+    c.n = dot(n, n) > 1e-20 ? normalize(n) : vec3(0.0, 0.0, 1.0);
+    if (dot(c.n, rd) > 0.0) c.n = -c.n;
+    c.wo = -rd;
+    frame(c, w2o);
+    vec4 cl[6];
+    run_material(mi, c, cl);
+    return cl[2].z;
+}
+
+bool alpha_pass(rayQueryEXT q, vec3 rd, inout uint rng) {
+    uint ii = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false));
+    uint mi = insts[ii].material;
+    if (mats[mi].prog.z == 0u) {
+        float a = mats[mi].c[2].z;
+        return a >= 1.0 || rnd(rng) < a;
+    }
+    float a = material_alpha(ii, uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)),
+                             rayQueryGetIntersectionBarycentricsEXT(q, false),
+                             rayQueryGetIntersectionObjectToWorldEXT(q, false),
+                             rayQueryGetIntersectionWorldToObjectEXT(q, false), rd);
     return a >= 1.0 || rnd(rng) < a;
 }
 
@@ -149,7 +653,7 @@ bool trace(vec3 o, vec3 d, inout uint rng, out Hit h) {
     rayQueryInitializeEXT(q, tlas, gl_RayFlagsNoneEXT, 0xFF, o, 0.0, d, INF);
     while (rayQueryProceedEXT(q)) {
         if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
-            alpha_pass(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false)), rng))
+            alpha_pass(q, d, rng))
             rayQueryConfirmIntersectionEXT(q);
     }
     if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) return false;
@@ -159,6 +663,7 @@ bool trace(vec3 o, vec3 d, inout uint rng, out Hit h) {
     h.bary = rayQueryGetIntersectionBarycentricsEXT(q, true);
     h.o2w = rayQueryGetIntersectionObjectToWorldEXT(q, true);
     h.w2o = rayQueryGetIntersectionWorldToObjectEXT(q, true);
+    h.front = rayQueryGetIntersectionFrontFaceEXT(q, true);
     return true;
 }
 
@@ -167,7 +672,7 @@ bool occluded(vec3 o, vec3 d, float tmax, inout uint rng) {
     rayQueryInitializeEXT(q, tlas, gl_RayFlagsTerminateOnFirstHitEXT, 0xFF, o, 0.0, d, tmax);
     while (rayQueryProceedEXT(q)) {
         if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
-            alpha_pass(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false)), rng))
+            alpha_pass(q, d, rng))
             rayQueryConfirmIntersectionEXT(q);
     }
     return rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT;
@@ -178,50 +683,83 @@ struct Surface {
     vec3 p;
     vec3 ng;          // geometric normal, facing the incoming ray
     vec3 n;           // shading normal, same side as ng
+    bool entering;    // the ray hit the outside of the mesh (counter-clockwise side)
     vec3 base;
     float metallic;
     float a;          // GGX alpha
     vec3 emission;
+    float ior;
+    float transmission;
+    float sss;
+    vec3 sss_radius;  // metres (radius * scale)
+    float coat;
+    float coat_a;
 };
 
-vec3 vtx(Verts vs, uint i) { return vec3(vs.v[i], vs.v[i + 1u], vs.v[i + 2u]); }
-
-Surface surface(Hit h, vec3 rd) {
-    Inst I = insts[h.inst];
-    Verts vs = Verts(I.vaddr);
-    uint b = h.prim * 18u;
-    vec3 p0 = vtx(vs, b), n0 = vtx(vs, b + 3u);
-    vec3 p1 = vtx(vs, b + 6u), n1 = vtx(vs, b + 9u);
-    vec3 p2 = vtx(vs, b + 12u), n2 = vtx(vs, b + 15u);
-    float w0 = 1.0 - h.bary.x - h.bary.y;
-    Surface s;
-    s.p = h.o2w * vec4(p0 * w0 + p1 * h.bary.x + p2 * h.bary.y, 1.0);
-    mat3 nm = transpose(mat3(h.w2o));
-    vec3 ng = nm * cross(p1 - p0, p2 - p0);
-    vec3 n = nm * (n0 * w0 + n1 * h.bary.x + n2 * h.bary.y);
-    n = dot(n, n) > 1e-20 ? normalize(n) : vec3(0.0, 0.0, 1.0);
-    ng = dot(ng, ng) > 1e-30 ? normalize(ng) : n;
-    if (dot(ng, rd) > 0.0) ng = -ng;   // two-sided
+// Keep the shading normal visible from the viewer, or smooth low-poly meshes get black spots.
+vec3 visible_normal(vec3 n, vec3 ng, vec3 wo) {
     if (dot(n, ng) < 0.0) n = -n;
-    // Keep the shading normal visible from the viewer, or smooth low-poly meshes get black spots.
-    vec3 wo = -rd;
     float nv = dot(n, wo);
     if (nv < 0.01) n = normalize(n + wo * (0.01 - nv));
+    return n;
+}
+
+Surface surface(Hit h, vec3 rd) {
+    Ctx c;
+    vec3 n, ng;
+    geometry(h.inst, h.prim, h.bary, h.o2w, h.w2o, c, n, ng);
+    n = dot(n, n) > 1e-20 ? normalize(n) : vec3(0.0, 0.0, 1.0);
+    ng = dot(ng, ng) > 1e-30 ? normalize(ng) : n;
+    Surface s;
+    s.p = c.p;
+    s.entering = dot(ng, rd) < 0.0;
+    if (!s.entering) ng = -ng;   // two-sided
+    vec3 wo = -rd;
+    c.n = visible_normal(n, ng, wo);
+    c.wo = wo;
+    frame(c, h.w2o);
+    vec4 cl[6];
+    run_material(insts[h.inst].material, c, cl);
     s.ng = ng;
-    s.n = n;
-    s.base = I.color_metal.rgb;
-    s.metallic = clamp(I.color_metal.a, 0.0, 1.0);
-    float r = clamp(I.emis_rough.a, 0.0, 1.0);
+    s.n = visible_normal(cl[5].w > 0.5 ? normalize(cl[5].xyz) : c.n, ng, wo);
+    s.base = max(cl[0].rgb, vec3(0.0));
+    s.metallic = clamp(cl[0].a, 0.0, 1.0);
+    float r = clamp(cl[1].a, 0.0, 1.0);
     s.a = max(r * r, 0.0016);
-    s.emission = I.emis_rough.rgb;
+    s.emission = max(cl[1].rgb, vec3(0.0));
+    s.ior = max(cl[2].x, 1.0);
+    s.transmission = clamp(cl[2].y, 0.0, 1.0);
+    s.sss = clamp(cl[2].w, 0.0, 1.0);
+    s.sss_radius = max(cl[3].rgb * cl[3].a, vec3(1e-6));
+    s.coat = clamp(cl[4].x, 0.0, 1.0);
+    float cr = clamp(cl[4].y, 0.0, 1.0);
+    s.coat_a = max(cr * cr, 0.0016);
     return s;
 }
 
 // -- BSDF ---------------------------------------------------------------------------------------
+// Layers, top to bottom: clear coat (IOR 1.5) over either metal (Schlick, F0 = base colour) or a
+// dielectric that splits into rough glass (transmission, pbrt-v4's microfacet dielectric) and
+// an opaque part: GGX specular with F0 from the IOR over Lambert diffuse or random-walk
+// subsurface scattering. Lobes are sampled in proportion to their rough weight for wo.
 vec3 fresnel(vec3 f0, float c) {
     float m = clamp(1.0 - c, 0.0, 1.0);
     float m2 = m * m;
     return f0 + (1.0 - f0) * (m2 * m2 * m);
+}
+float fresnel1(float f0, float c) { return fresnel(vec3(f0), c).x; }
+float fr_dielectric(float cos_i, float eta) {
+    cos_i = clamp(cos_i, -1.0, 1.0);
+    if (cos_i < 0.0) {
+        eta = 1.0 / eta;
+        cos_i = -cos_i;
+    }
+    float sin2t = (1.0 - cos_i * cos_i) / (eta * eta);
+    if (sin2t >= 1.0) return 1.0;
+    float cos_t = sqrt(max(0.0, 1.0 - sin2t));
+    float rpar = (eta * cos_i - cos_t) / (eta * cos_i + cos_t);
+    float rper = (cos_i - eta * cos_t) / (cos_i + eta * cos_t);
+    return 0.5 * (rpar * rpar + rper * rper);
 }
 float ggx_d(float noh, float a2) {
     float d = noh * noh * (a2 - 1.0) + 1.0;
@@ -233,31 +771,115 @@ float smith_vis(float nov, float nol, float a2) {   // G2 / (4 nov nol), height 
     float gl = nov * sqrt(nol * nol * (1.0 - a2) + a2);
     return 0.5 / max(gv + gl, 1e-12);
 }
-
-float spec_prob(Surface s, float nov) {
-    vec3 f0 = mix(vec3(0.04), s.base, s.metallic);
-    float ws = luminance(fresnel(f0, nov));
-    float wd = luminance(s.base) * (1.0 - s.metallic);
-    if (wd <= 0.0) return 1.0;
-    return clamp(ws / (ws + wd), 0.1, 0.9);
+float smith_lambda(float c, float a2) {
+    c = abs(c);
+    float c2 = max(c * c, 1e-12);
+    return 0.5 * (-1.0 + sqrt(1.0 + a2 * (1.0 - c2) / c2));
+}
+float f0_ior(float ior) {
+    float r = (ior - 1.0) / (ior + 1.0);
+    return r * r;
 }
 
-// f * cos(theta_i) and the pdf (solid angle) of sample_bsdf picking wi.
+struct Lobes {
+    float coat, spec, glass, diff, sss;   // selection probabilities (sum 1, or all 0)
+    float att;                            // what the coat lets through
+};
+
+Lobes lobes(Surface s, float nov) {
+    Lobes l;
+    float fc = s.coat * fresnel1(0.04, nov);
+    l.att = 1.0 - fc;
+    float diel = l.att * (1.0 - s.metallic);
+    float opaque = diel * (1.0 - s.transmission);
+    float fs = fresnel1(f0_ior(s.ior), nov);
+    float base = max(luminance(s.base), 0.02);
+    l.coat = fc;
+    l.spec = l.att * s.metallic * max(luminance(fresnel(s.base, nov)), 0.02) + opaque * fs;
+    l.glass = diel * s.transmission;
+    float d = opaque * (1.0 - fs) * base;
+    l.diff = d * (1.0 - s.sss);
+    l.sss = d * s.sss;
+    float sum = l.coat + l.spec + l.glass + l.diff + l.sss;
+    if (sum <= 0.0) {
+        l.coat = l.spec = l.glass = l.diff = l.sss = 0.0;
+        return l;
+    }
+    l.coat /= sum; l.spec /= sum; l.glass /= sum; l.diff /= sum; l.sss /= sum;
+    return l;
+}
+
+// Rough dielectric (glass) in the local frame, wo.z > 0. eta = IOR inside / outside the side
+// wo is on. Returns f * |cos_i| (radiance transport) and the pdf of sampling wi.
+vec3 glass_eval(vec3 wo, vec3 wi, float eta, float a, vec3 tint, out float pdf) {
+    pdf = 0.0;
+    float co = wo.z, ci = wi.z;
+    if (co <= 0.0 || ci == 0.0) return vec3(0.0);
+    bool refl = ci > 0.0;
+    float etap = refl ? 1.0 : eta;
+    vec3 wm = wi * etap + wo;
+    if (dot(wm, wm) < 1e-20) return vec3(0.0);
+    wm = normalize(wm);
+    if (wm.z < 0.0) wm = -wm;
+    if (dot(wm, wi) * ci < 0.0 || dot(wm, wo) * co < 0.0) return vec3(0.0);
+    float a2 = a * a;
+    float F = fr_dielectric(dot(wo, wm), eta);
+    float D = ggx_d(wm.z, a2);
+    float G = 1.0 / (1.0 + smith_lambda(co, a2) + smith_lambda(ci, a2));
+    float dvis = smith_g1(co, a2) / co * D * abs(dot(wo, wm));   // visible normal density
+    if (refl) {
+        pdf = dvis / (4.0 * abs(dot(wo, wm))) * F;
+        return vec3(D * G * F / (4.0 * co));   // * |cos_i| / (4 |cos_i| cos_o)
+    }
+    float denom = dot(wi, wm) + dot(wo, wm) / etap;
+    denom *= denom;
+    float dwm = abs(dot(wi, wm)) / denom;
+    pdf = dvis * dwm * (1.0 - F);
+    float f = (1.0 - F) * D * G * abs(dot(wi, wm) * dot(wo, wm) / (denom * co));   // already * |cos_i|
+    return tint * (f / (etap * etap));
+}
+
+vec3 to_local(vec3 v, vec3 t, vec3 b, vec3 n) { return vec3(dot(v, t), dot(v, b), dot(v, n)); }
+
+// f * |cos(theta_i)| and the pdf (solid angle) of sample_bsdf picking wi (subsurface excluded:
+// light enters that lobe elsewhere).
 vec3 eval_bsdf(Surface s, vec3 wo, vec3 wi, out float pdf) {
     pdf = 0.0;
-    float nol = dot(s.n, wi), nov = dot(s.n, wo);
-    if (nol <= 0.0 || nov <= 0.0 || dot(s.ng, wi) <= 0.0) return vec3(0.0);
+    float nov = dot(s.n, wo), nol = dot(s.n, wi);
+    if (nov <= 0.0) return vec3(0.0);
+    Lobes lb = lobes(s, nov);
+    bool upper = nol > 0.0 && dot(s.ng, wi) > 0.0;
+    bool lower = nol < 0.0 && dot(s.ng, wi) < 0.0;
+    vec3 f = vec3(0.0);
+    if (lb.glass > 0.0 && (upper || lower)) {
+        vec3 t, b;
+        onb(s.n, t, b);
+        float eta = s.entering ? s.ior : 1.0 / s.ior;
+        float gp;
+        vec3 g = glass_eval(to_local(wo, t, b, s.n), to_local(wi, t, b, s.n), eta, s.a,
+                            lower ? s.base : vec3(1.0), gp);
+        f += g * (lb.att * (1.0 - s.metallic) * s.transmission);
+        pdf += lb.glass * gp;
+    }
+    if (!upper) return f;
     vec3 h = normalize(wo + wi);
     float noh = max(dot(s.n, h), 0.0), voh = max(dot(wo, h), 0.0);
     float a2 = s.a * s.a;
-    vec3 f0 = mix(vec3(0.04), s.base, s.metallic);
-    vec3 F = fresnel(f0, voh);
     float D = ggx_d(noh, a2);
-    vec3 spec = F * (D * smith_vis(nov, nol, a2) * nol);
-    vec3 diff = (1.0 - s.metallic) * s.base * (1.0 - F) * (nol / PI);
-    float ps = spec_prob(s, nov);
-    pdf = ps * smith_g1(nov, a2) * D / (4.0 * nov) + (1.0 - ps) * nol / PI;
-    return spec + diff;
+    float opaque = (1.0 - s.metallic) * (1.0 - s.transmission);
+    float f0 = f0_ior(s.ior);
+    vec3 F = s.metallic * fresnel(s.base, voh) + opaque * fresnel1(f0, voh);
+    f += lb.att * F * (D * smith_vis(nov, nol, a2) * nol);
+    pdf += lb.spec * smith_g1(nov, a2) * D / (4.0 * nov);
+    f += lb.att * opaque * (1.0 - s.sss) * (1.0 - fresnel1(f0, nov)) * s.base * (nol / PI);
+    pdf += lb.diff * nol / PI;
+    if (s.coat > 0.0) {
+        float c2 = s.coat_a * s.coat_a;
+        float Dc = ggx_d(noh, c2);
+        f += vec3(s.coat * fresnel1(0.04, voh) * Dc * smith_vis(nov, nol, c2) * nol);
+        pdf += lb.coat * smith_g1(nov, c2) * Dc / (4.0 * nov);
+    }
+    return f;
 }
 
 // Visible-normal sampling of GGX (Dupuy & Benyoub 2023), in the local frame (z = normal).
@@ -270,22 +892,117 @@ vec3 sample_vndf(vec3 wi, float a, vec2 r) {
     return normalize(vec3(h.xy * a, h.z));
 }
 
-bool sample_bsdf(Surface s, vec3 wo, inout uint rng, out vec3 wi, out vec3 f, out float pdf) {
+vec3 cosine_dir(vec3 n, vec2 r) {
+    vec3 t, b;
+    onb(n, t, b);
+    float rad = sqrt(r.x), phi = 2.0 * PI * r.y;
+    return t * (rad * cos(phi)) + b * (rad * sin(phi)) + n * sqrt(max(0.0, 1.0 - r.x));
+}
+
+const int SAMPLED_NONE = 0, SAMPLED_BSDF = 1, SAMPLED_SSS = 2;
+
+// Picks wi. SAMPLED_SSS: the subsurface lobe was chosen, `f` is its weight / probability and
+// the caller runs the random walk.
+int sample_bsdf(Surface s, vec3 wo, inout uint rng, out vec3 wi, out vec3 f, out float pdf) {
+    float nov = dot(s.n, wo);
+    Lobes lb = lobes(s, nov);
+    float x = rnd(rng);
     vec3 t, b;
     onb(s.n, t, b);
-    float ps = spec_prob(s, dot(s.n, wo));
-    if (rnd(rng) < ps) {
-        vec3 wol = vec3(dot(wo, t), dot(wo, b), dot(wo, s.n));
+    vec3 wol = to_local(wo, t, b, s.n);
+    if (x < lb.sss) {
+        float opaque = (1.0 - s.metallic) * (1.0 - s.transmission);
+        float w = lb.att * opaque * s.sss * (1.0 - fresnel1(f0_ior(s.ior), nov));
+        f = vec3(w / lb.sss);
+        pdf = 1.0;
+        wi = -s.n;
+        return SAMPLED_SSS;
+    }
+    x -= lb.sss;
+    if (x < lb.glass) {
+        float a = s.a;
+        vec3 m = sample_vndf(wol, a, rnd2(rng));
+        float eta = s.entering ? s.ior : 1.0 / s.ior;
+        float F = fr_dielectric(dot(wol, m), eta);
+        vec3 wil;
+        if (rnd(rng) < F) {
+            wil = reflect(-wol, m);
+        } else {
+            wil = refract(-wol, m, 1.0 / eta);
+            if (dot(wil, wil) < 1e-12) wil = reflect(-wol, m);   // total internal reflection
+        }
+        wi = t * wil.x + b * wil.y + s.n * wil.z;
+    } else if (x < lb.glass + lb.spec) {
         vec3 m = sample_vndf(wol, s.a, rnd2(rng));
         vec3 wil = reflect(-wol, m);
         wi = t * wil.x + b * wil.y + s.n * wil.z;
+    } else if (x < lb.glass + lb.spec + lb.coat) {
+        vec3 m = sample_vndf(wol, s.coat_a, rnd2(rng));
+        vec3 wil = reflect(-wol, m);
+        wi = t * wil.x + b * wil.y + s.n * wil.z;
     } else {
-        vec2 r = rnd2(rng);
-        float rad = sqrt(r.x), phi = 2.0 * PI * r.y;
-        wi = t * (rad * cos(phi)) + b * (rad * sin(phi)) + s.n * sqrt(max(0.0, 1.0 - r.x));
+        wi = cosine_dir(s.n, rnd2(rng));
     }
     f = eval_bsdf(s, wo, wi, pdf);
-    return pdf > 0.0 && max(f.r, max(f.g, f.b)) > 0.0;
+    return pdf > 0.0 && max(f.r, max(f.g, f.b)) > 0.0 ? SAMPLED_BSDF : SAMPLED_NONE;
+}
+
+// Albedo inversion for random walks (Chiang et al. 2016, as in Cycles).
+vec3 walk_albedo(vec3 A) {
+    A = clamp(A, vec3(0.0), vec3(0.999));
+    vec3 q = 4.09712 + 4.20863 * A - sqrt(9.59217 + 41.6808 * A + 17.7126 * A * A);
+    return 1.0 - q * q;
+}
+
+// Random-walk subsurface scattering from s: enters the mesh, scatters with a chromatic
+// exponential medium (spectral MIS over the three channels) until it leaves. On success `exit`
+// is a white Lambert surface at the exit point facing out, and `w` the walk's throughput.
+bool random_walk(Surface s, inout uint rng, out Surface ex, out vec3 w) {
+    vec3 sigt = 1.0 / s.sss_radius;
+    vec3 sigs = walk_albedo(s.base) * sigt;
+    vec3 o = offset_ray(s.p, -s.ng);
+    vec3 d = cosine_dir(-s.n, rnd2(rng));
+    if (dot(d, s.ng) >= 0.0) d = -s.ng;
+    w = vec3(1.0);
+    for (int i = 0; i < 1024; ++i) {
+        // channel picked in proportion to the throughput (keeps the weights bounded)
+        vec3 pc = w / max(w.r + w.g + w.b, 1e-30);
+        float x = rnd(rng);
+        float st = x < pc.r ? sigt.r : (x < pc.r + pc.g ? sigt.g : sigt.b);
+        float dist = -log(max(1.0 - rnd(rng), 1e-12)) / st;
+        Hit h;
+        bool hit = trace(o, d, rng, h);
+        if (hit && h.t <= dist) {
+            vec3 tr = exp(-sigt * h.t);
+            float pdf = dot(pc, tr);
+            w *= tr / max(pdf, 1e-12);
+            ex = surface(h, d);
+            ex.ng = -ex.ng;          // face out of the mesh
+            ex.n = -ex.n;
+            ex.base = vec3(1.0);
+            ex.metallic = 0.0;
+            ex.ior = 1.0;
+            ex.transmission = 0.0;
+            ex.sss = 0.0;
+            ex.coat = 0.0;
+            ex.emission = vec3(0.0);
+            return true;
+        }
+        vec3 tr = exp(-sigt * dist);
+        float pdf = dot(pc, sigt * tr);
+        w *= sigs * tr / max(pdf, 1e-12);
+        if (max(w.r, max(w.g, w.b)) < 1e-6) return false;
+        o += d * dist;
+        vec2 r = rnd2(rng);   // isotropic phase function
+        float z = 1.0 - 2.0 * r.x, sr = sqrt(max(0.0, 1.0 - z * z)), phi = 2.0 * PI * r.y;
+        d = vec3(sr * cos(phi), sr * sin(phi), z);
+        if (i >= 8) {         // Russian roulette on absorbing walks only (white media keep w ~ 1)
+            float p = clamp(max(w.r, max(w.g, w.b)), 0.05, 1.0);
+            if (rnd(rng) > p) return false;
+            w /= p;
+        }
+    }
+    return false;
 }
 
 // -- environment --------------------------------------------------------------------------------
@@ -495,7 +1212,7 @@ vec3 direct_light(Surface s, vec3 wo, bool mis, inout uint rng) {
     float pdf_b;
     vec3 f = eval_bsdf(s, wo, wi, pdf_b);
     if (max(f.r, max(f.g, f.b)) <= 0.0) return vec3(0.0);
-    vec3 o = offset_ray(s.p, s.ng);
+    vec3 o = offset_ray(s.p, dot(wi, s.ng) > 0.0 ? s.ng : -s.ng);
     if (occluded(o, wi, dist < INF ? dist * 0.9999 : INF, rng)) return vec3(0.0);
     if (delta) return Le * f / sel;
     float w = mis ? power_heuristic(pdf_l * sel, pdf_b) : 1.0;
@@ -506,7 +1223,7 @@ vec3 trace_path(vec3 ro, vec3 rd, inout uint rng, out float alpha) {
     vec3 L = vec3(0.0), thr = vec3(1.0);
     alpha = 1.0;
     int depth = 0;            // scattering events so far
-    int passes = 0;           // alpha pass-throughs (bounded)
+    int passes = 0;           // loop guard
     float last_pdf = 0.0;
     int maxb = max(u.frame.y, 0);
     float sel = light_candidates() > 0 ? 1.0 / float(light_candidates()) : 0.0;
@@ -532,18 +1249,36 @@ vec3 trace_path(vec3 ro, vec3 rd, inout uint rng, out float alpha) {
         if (last) break;
         vec3 wi, f;
         float pdf;
-        if (!sample_bsdf(s, wo, rng, wi, f, pdf)) break;
-        thr *= f / pdf;
-        last_pdf = pdf;
-        ro = offset_ray(s.p, s.ng);
-        rd = wi;
+        int kind = sample_bsdf(s, wo, rng, wi, f, pdf);
+        if (kind == SAMPLED_NONE) break;
+        if (kind == SAMPLED_SSS) {
+            // the light leaves somewhere else: walk there, then continue from a white Lambert exit
+            Surface ex;
+            vec3 w;
+            if (!random_walk(s, rng, ex, w)) break;
+            thr *= f * w;
+            ++depth;
+            if (depth >= maxb) break;
+            L += clamp_indirect(thr * direct_light(ex, ex.n, true, rng), depth + 1);
+            wi = cosine_dir(ex.n, rnd2(rng));
+            pdf = max(dot(wi, ex.n), 0.0) / PI;
+            if (pdf <= 0.0) break;
+            last_pdf = pdf;
+            ro = offset_ray(ex.p, ex.ng);
+            rd = wi;
+        } else {
+            thr *= f / pdf;
+            last_pdf = pdf;
+            ro = offset_ray(s.p, dot(wi, s.ng) > 0.0 ? s.ng : -s.ng);
+            rd = wi;
+        }
         ++depth;
         if (depth >= 3) {
             float p = clamp(max(thr.r, max(thr.g, thr.b)), 0.05, 0.95);
             if (rnd(rng) > p) break;
             thr /= p;
         }
-        if (++passes > 64) break;
+        if (++passes > 256) break;
     }
     return L;
 }

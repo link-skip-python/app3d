@@ -23,7 +23,8 @@ from ..core import log, models
 from ..core.mathutils import Mat4, Vec3
 from ..core.native import core
 from ..core.scene import Mesh
-from . import device
+from ..materials import compiler
+from . import device, textures
 from .engine import RenderEngine, RenderResult, register
 
 HELPERS = {"CAMERA", "LIGHT", "EMPTY", "FORCE_FIELD", "SPEAKER"}
@@ -57,12 +58,49 @@ def material_values(obj):
     if mat is None:
         return (0.8, 0.8, 0.8), [0.0, 0.5, 0.0, 0.0, 0.0, 1.0]
     em = [c * mat.emission_strength for c in mat.emission]
-    return tuple(mat.base_color), [mat.metallic, mat.roughness, *em, float(getattr(mat, "alpha", 1.0))]
+    color = compiler.preview_color(mat, textures.average_color)
+    return tuple(color), [mat.metallic, mat.roughness, *em, float(getattr(mat, "alpha", 1.0))]
 
 
-def scene_items(scene):
-    """Draw items for every visible renderable object (see module docstring)."""
+_compiled = {}   # id(Material) -> (signature, Material, Compiled)
+
+
+def _mesh_bounds(mesh):
+    if not mesh.verts:
+        return None
+    lo = [min(v[k] for v in mesh.verts) for k in range(3)]
+    hi = [max(v[k] for v in mesh.verts) for k in range(3)]
+    return tuple(lo), tuple(h - l for h, l in zip(hi, lo))
+
+
+def compiled_material(mat, mesh=None):
+    """The material's node program (cached until the material changes)."""
+    sig = repr(mat.to_dict())
+    entry = _compiled.get(id(mat))
+    if entry is None or entry[0] != sig or entry[1] is not mat:
+        comp = compiler.compile_material(mat, textures.slot)
+        if comp.error:
+            log.warn(f"Material {mat.name}: {comp.error}; rendering its flat values")
+        entry = (sig, mat, comp)
+        _compiled[id(mat)] = entry
+    comp = entry[2]
+    if comp.uses_generated and mesh is not None:
+        # Generated coordinates follow each mesh's bounds: a variant per mesh
+        bounds = _mesh_bounds(mesh)
+        key = (id(mat), bounds)
+        entry = _compiled.get(key)
+        if entry is None or entry[0] != sig:
+            entry = (sig, mat, compiler.compile_material(mat, textures.slot, bounds))
+            _compiled[key] = entry
+        comp = entry[2]
+    return comp
+
+
+def scene_items(scene, materials=None):
+    """Draw items for every visible renderable object (see module docstring). With a list in
+    `materials`, mesh objects get compiled node materials appended to it (item field 6 indexes it)."""
     items = []
+    index = {}
     for obj in scene.objects:
         if not obj.visible or obj.type in HELPERS:
             continue
@@ -77,9 +115,27 @@ def scene_items(scene):
         else:
             continue
         model = list(obj.matrix_world().m)
+        mat_index = None
+        mat = obj.material() if isinstance(obj.data, Mesh) else None
+        if materials is not None and mat is not None:
+            comp = compiled_material(mat, obj.data)
+            if comp.program or comp.closure:
+                key = id(comp)
+                if key not in index:
+                    index[key] = len(materials)
+                    materials.append(comp)
+                mat_index = index[key]
         for mesh, color, material in parts:
-            items.append((device.mesh_key(mesh), model, tuple(color), 0, 0, material))
+            items.append((device.mesh_key(mesh), model, tuple(color), 0, 0, material, mat_index))
     return items
+
+
+def scene_materials(scene):
+    """(items, [Compiled]) for a render; frees image textures no material uses any more."""
+    mats = []
+    items = scene_items(scene, mats)
+    textures.collect([t for m in mats for t in m.textures])
+    return items, mats
 
 
 def light_params(scene):
@@ -253,7 +309,8 @@ class RenderJob:
             raise RuntimeError("The path tracer needs a GPU with hardware ray tracing (Vulkan ray queries).")
         self.width, self.height = width, height
         self.view, self.proj = list(view.m), list(proj.m)
-        self.items = scene_items(scene)
+        self.items, mats = scene_materials(scene)
+        self.materials = [m.core() for m in mats]
         ensure_environment(scene)
         self.lights = to_core_lights(light_params(scene))
         self.params = settings_params(scene, preview=False)
@@ -276,7 +333,7 @@ class RenderJob:
         t0 = time.perf_counter()
         r = device.get().path_trace(self.width, self.height, self.view, self.proj, self.items, self.lights,
                                     to_core_settings(self.params, self.chunk, self.aperture, self.focus),
-                                    self._first or _owner is not self)
+                                    self._first or _owner is not self, self.materials)
         _owner = self
         self._first = False
         ms = (time.perf_counter() - t0) * 1000.0
@@ -349,11 +406,12 @@ class ViewportTracer:
         """RGBA bytes for this paint, or the cached image when converged and unchanged."""
         global _owner
         env_changed = ensure_environment(scene)
-        items = scene_items(scene)
+        items, mats = scene_materials(scene)
+        materials = [m.core() for m in mats]
         lights = light_params(scene)
         params = settings_params(scene, preview=True)
         sig = (w, h, tuple(view.m), tuple(proj.m), repr(items), tuple(lights), params,
-               getattr(scene.world, "hdri", ""))
+               getattr(scene.world, "hdri", ""), tuple(id(m) for m in mats))
         reset = sig != self.sig or env_changed or _owner is not self
         if not reset and self.done and not outline_changed and self.rgba is not None:
             return self.rgba
@@ -362,7 +420,7 @@ class ViewportTracer:
         samples = 0 if self.done else self.chunk
         t0 = time.perf_counter()
         r = device.get().path_trace(w, h, list(view.m), list(proj.m), items, to_core_lights(lights),
-                                    to_core_settings(params, samples, outline=True), reset)
+                                    to_core_settings(params, samples, outline=True), reset, materials)
         _owner = self
         ms = (time.perf_counter() - t0) * 1000.0
         if samples and ms > 0:

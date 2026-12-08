@@ -51,9 +51,22 @@ else()
     target_link_libraries(easy3d_vk PUBLIC ${CMAKE_DL_LIBS})
 endif()
 
+# Basis Universal transcoder (KTX2 textures of the asset library)
+add_library(easy3d_basisu STATIC
+    ${TP}/basisu/transcoder/basisu_transcoder.cpp
+    ${TP}/basisu/zstd/zstddeclib.c)
+target_include_directories(easy3d_basisu SYSTEM PUBLIC ${TP}/basisu/transcoder)
+set_target_properties(easy3d_basisu PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(MSVC)
+    target_compile_options(easy3d_basisu PRIVATE /W0)
+else()
+    target_compile_options(easy3d_basisu PRIVATE -w)
+endif()
+
 # --- Engine code shared by the module and the tests ------------------------------------------------
 add_library(easy3d_engine STATIC
     cpp/src/hdr.cpp
+    cpp/src/ktx2.cpp
     cpp/src/math.cpp
     cpp/src/mesh.cpp
     cpp/src/render_engine.cpp
@@ -61,7 +74,7 @@ add_library(easy3d_engine STATIC
     cpp/src/vk/vk_viewport.cpp)
 add_dependencies(easy3d_engine easy3d_shaders)
 target_include_directories(easy3d_engine PUBLIC cpp/include PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
-target_link_libraries(easy3d_engine PUBLIC easy3d_vk)
+target_link_libraries(easy3d_engine PUBLIC easy3d_vk PRIVATE easy3d_basisu)
 set_target_properties(easy3d_engine PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 if(MSVC)
@@ -86,7 +99,7 @@ if(EASY3D_BUILD_TESTS)
     add_executable(easy3d_tests
         cpp/tests/test_math.cpp
         cpp/tests/test_vk_viewport.cpp
-        cpp/tests/test_pathtracer.cpp
+        cpp/tests/test_pathtracer.cpp cpp/tests/test_materials.cpp
         ${TP}/catch2/catch_amalgamated.cpp)
     target_include_directories(easy3d_tests SYSTEM PRIVATE ${TP}/catch2)
     target_link_libraries(easy3d_tests PRIVATE easy3d_engine)
