@@ -96,6 +96,10 @@ class GpuRenderer:
         s.show_grid = bool(ctx.show_overlays)
         s.show_overlays = True
         s.grid_fade = max(60.0, viewport.cam.distance * 6.0)
+        # Anti-aliasing by supersampling: 3x3 samples per pixel, 2x2 on very large (4K) viewports
+        # to bound GPU memory. APP3D_SSAA=1..4 overrides.
+        ssaa = os.environ.get("APP3D_SSAA", "")
+        s.supersample = int(ssaa) if ssaa.isdigit() else (3 if w * h <= 2_100_000 else 2)
         if ctx.shading == "RENDERED":
             wc = [min(1.0, c + 0.12) for c in scene.world.color]
             s.bg_top = core.Vec3(*[min(1.0, c * 1.3) for c in wc])

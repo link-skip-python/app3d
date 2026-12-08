@@ -136,6 +136,7 @@ PYBIND11_MODULE(_core, m) {
         .def_readwrite("show_grid", &ViewportSettings::show_grid)
         .def_readwrite("show_overlays", &ViewportSettings::show_overlays)
         .def_readwrite("grid_fade", &ViewportSettings::grid_fade)
+        .def_readwrite("supersample", &ViewportSettings::supersample)
         .def_readwrite("bg_top", &ViewportSettings::bg_top)
         .def_readwrite("bg_bottom", &ViewportSettings::bg_bottom);
 

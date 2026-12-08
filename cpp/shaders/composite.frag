@@ -8,7 +8,7 @@ layout(set = 0, binding = 3) uniform sampler2D depthTex;
 
 layout(push_constant) uniform Push {
     mat4 invViewProj;   // Vulkan clip -> world
-    vec4 params;        // x = show grid, y = grid fade distance, z = show overlays
+    vec4 params;        // x = show grid, y = grid fade distance, z = show overlays, w = supersample factor
     vec4 bgTop;
     vec4 bgBottom;
 } pc;
@@ -57,8 +57,9 @@ void main() {
     vec3 rayD = normalize(worldAt(vUv, 1.0) - rayO);
     float t = (abs(rayD.z) > 1e-6) ? -rayO.z / rayD.z : -1.0;
     vec3 hit = rayO + rayD * max(t, 0.0);
-    vec2 w1 = fwidth(hit.xy);
-    vec2 w10 = fwidth(hit.xy * 0.1);
+    // Line widths are in output pixels, so scale by the supersample factor.
+    vec2 w1 = fwidth(hit.xy) * pc.params.w;
+    vec2 w10 = fwidth(hit.xy * 0.1) * pc.params.w;
     float minor = gridLine(hit.xy, w1);
     float major = gridLine(hit.xy * 0.1, w10);
     float axisX = 1.0 - min(abs(hit.y) / max(w1.y, 1e-6), 1.0);
@@ -78,14 +79,18 @@ void main() {
         }
     }
 
-    // -- selection outline (2 px, from the ID buffer) ---------------------------------
+    // -- selection outline (~2 output px, from the ID buffer) -------------------------
+    // The search radius grows with the supersample factor so the outline keeps its width
+    // and gets smooth edges after the downsample pass.
+    int r = max(1, int(pc.params.w + 0.5));
     if (pc.params.z > 0.5) {
         uint myObj = idv & 0xFFFFFFu;
         uint myFlags = idv >> 24;
         bool outline = false;
         bool isActive = false;
-        for (int dy = -1; dy <= 1; ++dy) {
-            for (int dx = -1; dx <= 1; ++dx) {
+        for (int dy = -r; dy <= r; ++dy) {
+            for (int dx = -r; dx <= r; ++dx) {
+                if (dx * dx + dy * dy > r * r + 1) continue;
                 if (dx == 0 && dy == 0) continue;
                 uint nv = texelFetch(idTex, clamp(px + ivec2(dx, dy), ivec2(0), size - 1), 0).r;
                 uint nObj = nv & 0xFFFFFFu;

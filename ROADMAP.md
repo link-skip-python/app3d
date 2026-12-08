@@ -161,7 +161,8 @@ F3 search, presets and agents all go through the same path.
 - [ ] C++ half-edge mesh
 - [ ] Matcap for Solid, PBR + HDRI for Material Preview
 - [ ] Gizmo / edit wire drawn on the GPU (still QPainter)
-- [ ] TAA
+- [x] Anti-aliasing: supersampling (3x3, 2x2 on 4K viewports) with a box-filter resolve pass; `APP3D_SSAA` overrides
+- [ ] TAA (cheaper AA once there is motion-vector output)
 - [ ] Render passes tool for agents (the G-buffer now exists)
 
 ### Phase 3: Usable tool

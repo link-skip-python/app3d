@@ -32,6 +32,7 @@ struct ViewportSettings {
     bool show_grid = true;
     bool show_overlays = true;
     double grid_fade = 60.0;            // metres from the camera where the grid fades out
+    int supersample = 2;                // anti-aliasing: render N x N samples per pixel (1 = off, max 4)
     Vec3 bg_top{0.235, 0.235, 0.235};
     Vec3 bg_bottom{0.165, 0.165, 0.165};
 };

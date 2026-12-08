@@ -9,6 +9,7 @@
 
 #include <VkBootstrap.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +19,7 @@
 
 #include "shaders/composite_frag.h"
 #include "shaders/composite_vert.h"
+#include "shaders/downsample_frag.h"
 #include "shaders/gbuffer_frag.h"
 #include "shaders/gbuffer_vert.h"
 
@@ -111,9 +113,15 @@ struct VulkanViewport::Impl {
     VkPipeline comp_pipeline = VK_NULL_HANDLE;
     VkDescriptorPool desc_pool = VK_NULL_HANDLE;
     VkDescriptorSet desc_set = VK_NULL_HANDLE;
+    VkDescriptorSetLayout ds_set_layout = VK_NULL_HANDLE;   // supersample resolve
+    VkPipelineLayout ds_layout = VK_NULL_HANDLE;
+    VkPipeline ds_pipeline = VK_NULL_HANDLE;
+    VkDescriptorSet ds_set = VK_NULL_HANDLE;
 
-    int width = 0, height = 0;
-    Image albedo, normal, id, depth, output;
+    int width = 0, height = 0;     // internal (supersampled) size
+    int out_w = 0, out_h = 0;      // output size
+    int scale = 1;
+    Image albedo, normal, id, depth, color_hi, output;
     Buffer readback, pick_buf;
     bool have_frame = false;
 
@@ -199,10 +207,13 @@ struct VulkanViewport::Impl {
         if (device) {
             vkDestroyPipeline(device, gb_pipeline, nullptr);
             vkDestroyPipeline(device, comp_pipeline, nullptr);
+            vkDestroyPipeline(device, ds_pipeline, nullptr);
             vkDestroyPipelineLayout(device, gb_layout, nullptr);
             vkDestroyPipelineLayout(device, comp_layout, nullptr);
+            vkDestroyPipelineLayout(device, ds_layout, nullptr);
             vkDestroyDescriptorPool(device, desc_pool, nullptr);
             vkDestroyDescriptorSetLayout(device, comp_set_layout, nullptr);
+            vkDestroyDescriptorSetLayout(device, ds_set_layout, nullptr);
             vkDestroySampler(device, sampler, nullptr);
             vkDestroyFence(device, fence, nullptr);
             vkDestroyCommandPool(device, pool, nullptr);
@@ -235,12 +246,12 @@ struct VulkanViewport::Impl {
         b = Buffer{};
     }
 
-    Image create_image(VkFormat fmt, VkImageUsageFlags usage, VkImageAspectFlags aspect) {
+    Image create_image(VkFormat fmt, VkImageUsageFlags usage, VkImageAspectFlags aspect, int w, int h) {
         Image img;
         VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         ici.imageType = VK_IMAGE_TYPE_2D;
         ici.format = fmt;
-        ici.extent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1};
+        ici.extent = {static_cast<uint32_t>(w), static_cast<uint32_t>(h), 1};
         ici.mipLevels = 1;
         ici.arrayLayers = 1;
         ici.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -271,28 +282,43 @@ struct VulkanViewport::Impl {
         destroy_image(normal);
         destroy_image(id);
         destroy_image(depth);
+        destroy_image(color_hi);
         destroy_image(output);
         destroy_buffer(readback);
-        width = height = 0;
+        width = height = out_w = out_h = 0;
         have_frame = false;
     }
 
-    void ensure_targets(int w, int h) {
-        if (w == width && h == height && output.image) return;
+    void ensure_targets(int w, int h, int s) {
+        if (w == out_w && h == out_h && s == scale && output.image) return;
         vkDeviceWaitIdle(device);
         destroy_targets();
-        width = w;
-        height = h;
+        out_w = w;
+        out_h = h;
+        scale = s;
+        width = w * s;
+        height = h * s;
         const auto sampled = VK_IMAGE_USAGE_SAMPLED_BIT;
-        albedo = create_image(FMT_ALBEDO, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | sampled, VK_IMAGE_ASPECT_COLOR_BIT);
-        normal = create_image(FMT_NORMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | sampled, VK_IMAGE_ASPECT_COLOR_BIT);
-        id = create_image(FMT_ID, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | sampled | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                          VK_IMAGE_ASPECT_COLOR_BIT);
-        depth = create_image(FMT_DEPTH, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | sampled, VK_IMAGE_ASPECT_DEPTH_BIT);
-        output = create_image(FMT_OUT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                              VK_IMAGE_ASPECT_COLOR_BIT);
+        const auto att = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        const auto color = VK_IMAGE_ASPECT_COLOR_BIT;
+        albedo = create_image(FMT_ALBEDO, att | sampled, color, width, height);
+        normal = create_image(FMT_NORMAL, att | sampled, color, width, height);
+        id = create_image(FMT_ID, att | sampled | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, color, width, height);
+        depth = create_image(FMT_DEPTH, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | sampled, VK_IMAGE_ASPECT_DEPTH_BIT,
+                             width, height);
+        color_hi = create_image(FMT_OUT, att | sampled, color, width, height);
+        output = create_image(FMT_OUT, att | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, color, w, h);
         readback = create_buffer(static_cast<VkDeviceSize>(w) * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                  VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT);
+
+        VkDescriptorImageInfo hi{sampler, color_hi.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet hw{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        hw.dstSet = ds_set;
+        hw.dstBinding = 0;
+        hw.descriptorCount = 1;
+        hw.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        hw.pImageInfo = &hi;
+        vkUpdateDescriptorSets(device, 1, &hw, 0, nullptr);
 
         std::array<VkDescriptorImageInfo, 4> infos{};
         infos[0] = {sampler, albedo.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -429,12 +455,30 @@ struct VulkanViewport::Impl {
         VkShaderModule cvs = module(composite_vert, sizeof(composite_vert));
         VkShaderModule cfs = module(composite_frag, sizeof(composite_frag));
         comp_pipeline = build_pipeline(cvs, cfs, comp_layout, empty, {FMT_OUT}, false);
+
+        // Supersample resolve (reuses the fullscreen-triangle vertex shader)
+        VkDescriptorSetLayoutBinding hb{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
+                                        nullptr};
+        VkDescriptorSetLayoutCreateInfo hdci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        hdci.bindingCount = 1;
+        hdci.pBindings = &hb;
+        check(vkCreateDescriptorSetLayout(device, &hdci, nullptr, &ds_set_layout), "vkCreateDescriptorSetLayout");
+        VkPushConstantRange dpr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(int32_t)};
+        VkPipelineLayoutCreateInfo dli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        dli.setLayoutCount = 1;
+        dli.pSetLayouts = &ds_set_layout;
+        dli.pushConstantRangeCount = 1;
+        dli.pPushConstantRanges = &dpr;
+        check(vkCreatePipelineLayout(device, &dli, nullptr, &ds_layout), "vkCreatePipelineLayout");
+        VkShaderModule dfs = module(downsample_frag, sizeof(downsample_frag));
+        ds_pipeline = build_pipeline(cvs, dfs, ds_layout, empty, {FMT_OUT}, false);
+        vkDestroyShaderModule(device, dfs, nullptr);
         vkDestroyShaderModule(device, cvs, nullptr);
         vkDestroyShaderModule(device, cfs, nullptr);
 
-        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4};
+        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5};
         VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        pci.maxSets = 1;
+        pci.maxSets = 2;
         pci.poolSizeCount = 1;
         pci.pPoolSizes = &ps;
         check(vkCreateDescriptorPool(device, &pci, nullptr, &desc_pool), "vkCreateDescriptorPool");
@@ -443,6 +487,8 @@ struct VulkanViewport::Impl {
         dai.descriptorSetCount = 1;
         dai.pSetLayouts = &comp_set_layout;
         check(vkAllocateDescriptorSets(device, &dai, &desc_set), "vkAllocateDescriptorSets");
+        dai.pSetLayouts = &ds_set_layout;
+        check(vkAllocateDescriptorSets(device, &dai, &ds_set), "vkAllocateDescriptorSets");
     }
 
     // -- commands ----------------------------------------------------------------------------------
@@ -502,9 +548,9 @@ struct VulkanViewport::Impl {
         return a;
     }
 
-    void set_viewport() {
-        VkViewport v{0, 0, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
-        VkRect2D s{{0, 0}, {static_cast<uint32_t>(width), static_cast<uint32_t>(height)}};
+    void set_viewport(int w, int h) {
+        VkViewport v{0, 0, static_cast<float>(w), static_cast<float>(h), 0.0f, 1.0f};
+        VkRect2D s{{0, 0}, {static_cast<uint32_t>(w), static_cast<uint32_t>(h)}};
         vkCmdSetViewport(cmd, 0, 1, &v);
         vkCmdSetScissor(cmd, 0, 1, &s);
     }
@@ -513,7 +559,10 @@ struct VulkanViewport::Impl {
     void render(int w, int h, const Mat4& view, const Mat4& proj, const std::vector<DrawItem>& items,
                 const ViewportSettings& st, std::vector<uint8_t>& out) {
         if (w <= 0 || h <= 0) throw std::invalid_argument("render size must be positive");
-        ensure_targets(w, h);
+        int s = std::clamp(st.supersample, 1, 4);
+        while (s > 1 && (static_cast<int64_t>(w) * s > 16384 || static_cast<int64_t>(h) * s > 16384)) --s;
+        ensure_targets(w, h, s);
+        const int iw = width, ih = height;   // internal (supersampled) size
         const Mat4 view_proj = gl_to_vk() * proj * view;
 
         begin();
@@ -549,14 +598,14 @@ struct VulkanViewport::Impl {
         datt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         datt.clearValue.depthStencil = {1.0f, 0};
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
-        ri.renderArea = {{0, 0}, {static_cast<uint32_t>(w), static_cast<uint32_t>(h)}};
+        ri.renderArea = {{0, 0}, {static_cast<uint32_t>(iw), static_cast<uint32_t>(ih)}};
         ri.layerCount = 1;
         ri.colorAttachmentCount = 3;
         ri.pColorAttachments = gatts.data();
         ri.pDepthAttachment = &datt;
         vkCmdBeginRendering(cmd, &ri);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gb_pipeline);
-        set_viewport();
+        set_viewport(iw, ih);
         for (const DrawItem& it : items) {
             auto found = meshes.find(it.mesh_key);
             if (found == meshes.end() || found->second.vertex_count == 0) continue;
@@ -586,9 +635,9 @@ struct VulkanViewport::Impl {
             barrier(id.image, COLOR, ATT, SRO, COLOR_OUT, COLOR_W, FRAG, READ),
             barrier(depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
                     VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, DEPTH_TESTS, DEPTH_W, FRAG, READ),
-            barrier(output.image, COLOR, UNDEF, ATT, TOP, 0, COLOR_OUT, COLOR_W),
+            barrier(color_hi.image, COLOR, UNDEF, ATT, TOP, 0, COLOR_OUT, COLOR_W),
         });
-        VkRenderingAttachmentInfo oatt = color_att(output.view, zero);
+        VkRenderingAttachmentInfo oatt = color_att(color_hi.view, zero);
         oatt.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         ri.colorAttachmentCount = 1;
         ri.pColorAttachments = &oatt;
@@ -596,12 +645,13 @@ struct VulkanViewport::Impl {
         vkCmdBeginRendering(cmd, &ri);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, comp_pipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, comp_layout, 0, 1, &desc_set, 0, nullptr);
-        set_viewport();
+        set_viewport(iw, ih);
         CompositePush cp{};
         to_gl(view_proj.inverted(), cp.inv_view_proj);
         cp.params[0] = st.show_grid ? 1.0f : 0.0f;
         cp.params[1] = static_cast<float>(st.grid_fade);
         cp.params[2] = st.show_overlays ? 1.0f : 0.0f;
+        cp.params[3] = static_cast<float>(s);
         cp.bg_top[0] = static_cast<float>(st.bg_top.x);
         cp.bg_top[1] = static_cast<float>(st.bg_top.y);
         cp.bg_top[2] = static_cast<float>(st.bg_top.z);
@@ -612,7 +662,25 @@ struct VulkanViewport::Impl {
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
 
-        // 3. Readback
+        // 3. Supersample resolve: box filter s x s internal pixels into each output pixel
+        barriers({
+            barrier(color_hi.image, COLOR, ATT, SRO, COLOR_OUT, COLOR_W, FRAG, READ),
+            barrier(output.image, COLOR, UNDEF, ATT, TOP, 0, COLOR_OUT, COLOR_W),
+        });
+        VkRenderingAttachmentInfo ratt = color_att(output.view, zero);
+        ratt.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        ri.renderArea = {{0, 0}, {static_cast<uint32_t>(w), static_cast<uint32_t>(h)}};
+        ri.pColorAttachments = &ratt;
+        vkCmdBeginRendering(cmd, &ri);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ds_pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ds_layout, 0, 1, &ds_set, 0, nullptr);
+        set_viewport(w, h);
+        const int32_t scale_pc = s;
+        vkCmdPushConstants(cmd, ds_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(scale_pc), &scale_pc);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        vkCmdEndRendering(cmd);
+
+        // 4. Readback
         barriers({barrier(output.image, COLOR, ATT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, COLOR_OUT, COLOR_W,
                           VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT)});
         VkBufferImageCopy region{};
@@ -637,7 +705,10 @@ struct VulkanViewport::Impl {
     }
 
     uint32_t pick(int x, int y) {
-        if (!have_frame || x < 0 || y < 0 || x >= width || y >= height) return 0;
+        if (!have_frame || x < 0 || y < 0 || x >= out_w || y >= out_h) return 0;
+        // Sample the centre of the s x s block that makes up this output pixel.
+        x = x * scale + scale / 2;
+        y = y * scale + scale / 2;
         begin();
         constexpr auto SRO = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         constexpr auto SRC = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
