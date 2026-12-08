@@ -38,6 +38,38 @@ API = "https://api.sketchfab.com/v3"
 UA = {"User-Agent": "Easy3D-asset-fetcher/0.1"}
 LICENSES = ["cc0", "by", "by-sa"]
 
+# Usefulness filters (the weapons-military category is full of museum scans of medals, coins,
+# uniforms and documents, and a few creators upload long series of near-identical items).
+MIN_FACES = 300
+MAX_PER_AUTHOR = 8
+BLOCKED_AUTHORS = {"treehero"}   # removed by the user: blocky low-detail series (lowercase name or username)
+GEAR_WORDS = ("gun", "pistol", "rifle", "revolver", "shotgun", "carbine", "musket", "cannon", "mortar", "grenade",
+              "sword", "sabre", "saber", "knife", "dagger", "bayonet", "axe", "spear", "halberd", "bow", "crossbow",
+              "helmet", "armor", "armour", "shield", "ammo", "bullet", "cartridge", "magazine", "launcher", "rocket",
+              "missile", "bomb", "mine", "tank", "artillery", "machine", "weapon", "scope", "holster", "tool")
+
+
+def author_key(display_name, username):
+    """Per-author cap key. Old manifest records only have the display name, so count by that."""
+    return (display_name or username or "").lower()
+
+
+def useful(m, author_counts):
+    """Why a search result is not worth downloading, or None if it is."""
+    if (m.get("faceCount") or 0) < MIN_FACES:
+        return f"too simple ({m.get('faceCount')} faces)"
+    user = m.get("user") or {}
+    if {str(user.get("username")).lower(), str(user.get("displayName")).lower()} & BLOCKED_AUTHORS:
+        return "blocked author"
+    if author_counts.get(author_key(user.get("displayName"), user.get("username")), 0) >= MAX_PER_AUTHOR:
+        return "author cap"
+    cats = " ".join((c.get("name") or "") for c in m.get("categories", [])).lower()
+    if "cultural" in cats or "heritage" in cats:
+        text = (m.get("name", "") + " " + " ".join(t.get("name", "") for t in m.get("tags", []))).lower()
+        if not any(w in text for w in GEAR_WORDS):
+            return "museum item, not gear"
+    return None
+
 # (bucket, search params). Order = priority.
 SOURCES = [("weapons", {"categories": "weapons-military"})]
 SOURCES += [("weapons", {"q": q}) for q in (
@@ -159,6 +191,12 @@ def main():
 
     have = read_ids(MANIFEST, "uid")
     skipped = read_ids(SKIPPED, "uid")
+    author_counts = {}
+    if os.path.exists(MANIFEST):
+        for line in open(MANIFEST, encoding="utf-8"):
+            rec = json.loads(line)
+            key = author_key(rec.get("author"), rec.get("author_username"))
+            author_counts[key] = author_counts.get(key, 0) + 1
     if not assetpack.available():
         sys.exit("tools/bin/gltfpack.exe is missing (see tools/assetpack.py)")
     log(f"start: {len(have)} models already, target {args.target}")
@@ -181,6 +219,12 @@ def main():
                 for m in page.get("results", []):
                     uid = m["uid"]
                     if uid in have or uid in skipped:
+                        continue
+                    why = useful(m, author_counts)
+                    if why:
+                        if why != "author cap":   # author caps can change; do not remember them
+                            append(SKIPPED, {"uid": uid, "reason": why})
+                            skipped.add(uid)
                         continue
                     if m.get("isAgeRestricted"):
                         append(SKIPPED, {"uid": uid, "reason": "age-restricted"})
@@ -243,7 +287,7 @@ def main():
                     record = {
                         "uid": uid, "name": m["name"], "file": f"{bucket}/{base}.glb", "thumbnail": thumb_file,
                         "bucket": bucket, "source": label, "license": (m.get("license") or {}).get("label", lic),
-                        "license_slug": lic, "author": user.get("displayName") or user.get("username"),
+                        "license_slug": lic, "author": user.get("displayName") or user.get("username"), "author_username": user.get("username"),
                         "author_url": user.get("profileUrl"), "url": m.get("viewerUrl"),
                         "faces": m.get("faceCount"), "vertices": m.get("vertexCount"),
                         "animations": m.get("animationCount"), "bytes": packed, "original_bytes": len(data),
@@ -254,6 +298,8 @@ def main():
                     }
                     append(MANIFEST, record)
                     have.add(uid)
+                    key = author_key(user.get("displayName"), user.get("username"))
+                    author_counts[key] = author_counts.get(key, 0) + 1
                     got_here += 1
                     if len(have) % 25 == 0:
                         write_credits()
