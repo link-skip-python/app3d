@@ -1,0 +1,14 @@
+{
+  "name": "Smoke Plume",
+  "category": "VFX",
+  "tags": ["smoke", "fire", "fluid", "volume"],
+  "description": "A fluid domain with a fire+smoke emitter at its base.",
+  "steps": [
+    {"op": "object.add", "args": {"kind": "FLUID_DOMAIN", "name": "Smoke Domain", "location": [0, 0, 4]}},
+    {"op": "sim.set", "args": {"object": "$last", "sim": "fluid_domain", "settings": {"domain_type": "Gas", "resolution": 96}}},
+    {"op": "object.add", "args": {"kind": "CYLINDER", "name": "Emitter", "location": [0, 0, 0.5]}},
+    {"op": "object.transform_set", "args": {"name": "$last", "scale": [0.6, 0.6, 0.25]}},
+    {"op": "sim.add", "args": {"object": "$last", "sim": "fluid_flow"}},
+    {"op": "sim.set", "args": {"object": "$last", "sim": "fluid_flow", "settings": {"flow_type": "Fire + Smoke"}}}
+  ]
+}

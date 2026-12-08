@@ -1,0 +1,271 @@
+"""Main window: fixed layout (answer #13).
+
+ +-------------------------------------------------------------+
+ | File Edit Add Object Render Simulation Window Help          |
+ +----+--------------------------------------+-----------------+
+ |tool| viewport header                      | Outliner        |
+ |bar |            3D Viewport               +-----------------+
+ |    |                                      | Properties      |
+ +----+--------------------------------------+                 |
+ | Timeline | Nodes | UV/Image | Sound | Sims | Info           |
+ +-------------------------------------------------------------+
+ | status: messages                               scene stats  |
+ +-------------------------------------------------------------+
+"""
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QMessageBox, QSplitter, QTabWidget, QVBoxLayout, QWidget
+
+from .. import APP_NAME, __version__
+from ..core import events, log, operators
+from ..core.native import describe as native_describe
+from ..core.startup import load_startup_scene
+from ..render import get_engine
+from . import menus
+from .addon_api import AddonAPI
+from .dialogs import OperatorSearch, PreferencesDialog, RenderWindow
+from .editors.info_log import InfoLog
+from .editors.node_editor import NodeEditor
+from .editors.outliner import Outliner
+from .editors.properties import PropertiesEditor
+from .editors.sim_editor import SimulationEditor
+from .editors.sound_editor import SoundEditor
+from .editors.timeline import TimelineEditor
+from .editors.uv_editor import UVImageEditor
+from .status_bar import AppStatusBar
+from .viewport.header import ViewportHeader
+from .viewport.toolbar import ToolBar
+from .viewport.viewport import Viewport
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, ctx):
+        super().__init__()
+        self.ctx = ctx
+        self.menus = {}
+        self.addon_api = AddonAPI(self)
+        self._render_windows = []
+        self.setWindowTitle(f"{APP_NAME} {__version__}  —  (unsaved)")
+        self.resize(1600, 960)
+
+        # -- viewport column ----------------------------------------------------
+        self.viewport = Viewport(ctx)
+        self.toolbar = ToolBar(ctx)
+        self.viewport.toolbarToggleRequested.connect(lambda: self.toolbar.setVisible(not self.toolbar.isVisible()))
+        vp_box = QWidget()
+        vb = QVBoxLayout(vp_box)
+        vb.setContentsMargins(0, 0, 0, 0)
+        vb.setSpacing(0)
+        vb.addWidget(ViewportHeader(ctx, self.viewport))
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+        row.addWidget(self.toolbar)
+        row.addWidget(self.viewport, 1)
+        vb.addLayout(row, 1)
+
+        # -- bottom tabbed area ---------------------------------------------------
+        self.bottom = QTabWidget()
+        self.bottom.setDocumentMode(True)
+        self.timeline = TimelineEditor(ctx)
+        self.node_editor = NodeEditor(ctx)
+        self.editor_tabs = {
+            "TIMELINE": self.bottom.addTab(self.timeline, "⏱  Timeline"),
+            "NODES": self.bottom.addTab(self.node_editor, "⬡  Node Editor"),
+            "UV": self.bottom.addTab(UVImageEditor(ctx), "▦  UV / Image"),
+            "SOUND": self.bottom.addTab(SoundEditor(ctx), "♪  Sound Maker"),
+            "SIMS": self.bottom.addTab(SimulationEditor(ctx), "≈  Simulations"),
+            "INFO": self.bottom.addTab(InfoLog(), "ⓘ  Info"),
+        }
+        events.subscribe("show_editor", lambda key: self.bottom.setCurrentIndex(self.editor_tabs[key]))
+
+        left = QSplitter(Qt.Orientation.Vertical)
+        left.addWidget(vp_box)
+        left.addWidget(self.bottom)
+        left.setStretchFactor(0, 1)
+        left.setSizes([680, 250])
+
+        right = QSplitter(Qt.Orientation.Vertical)
+        right.addWidget(Outliner(ctx))
+        right.addWidget(PropertiesEditor(ctx))
+        right.setSizes([260, 640])
+
+        main = QSplitter(Qt.Orientation.Horizontal)
+        main.addWidget(left)
+        main.addWidget(right)
+        main.setStretchFactor(0, 1)
+        main.setSizes([1210, 390])
+        for s in (left, right, main):
+            s.setChildrenCollapsible(False)
+        right.setMinimumWidth(330)
+        self.bottom.setMinimumHeight(160)
+        self._splitters = (left, right, main)
+        self._sized = False
+        self.setCentralWidget(main)
+
+        self.setStatusBar(AppStatusBar(ctx))
+        self._register_ui_operators()
+        self._build_menubar()
+        self.viewport.setFocus()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        if not self._sized:   # apply proportions once the real window size is known
+            self._sized = True
+            left, right, main = self._splitters
+            w, h = max(1000, self.width()), max(700, self.height())
+            main.setSizes([w - 400, 400])
+            left.setSizes([int(h * 0.70), int(h * 0.30)])
+            right.setSizes([int(h * 0.30), int(h * 0.70)])
+
+    # =====================================================================
+    # Operators that need the UI
+    # =====================================================================
+    def _register_ui_operators(self):
+        operators.register("render.render", "Render Image", lambda ctx: self.render_image(), shortcut="F12")
+        operators.register("wm.preferences", "Preferences", lambda ctx: PreferencesDialog(ctx, self.addon_api, self).exec(),
+                           shortcut="Ctrl ,")
+        operators.register("wm.search", "Search Operators", lambda ctx: self._search(), shortcut="F3")
+        operators.register("wm.new", "New File", lambda ctx: load_startup_scene(ctx), shortcut="Ctrl N",
+                           description="Discard the scene and start from the baseplate.", destructive=True)
+        operators.register("screen.play", "Play Animation", lambda ctx: self.timeline.toggle_play(), shortcut="Space")
+        operators.register("wm.fullscreen", "Toggle Fullscreen", lambda ctx: self._fullscreen(), shortcut="F11")
+        operators.register("wm.about", "About", lambda ctx: self._about())
+
+    def confirm_agent_action(self, op, args):
+        """Decision #48: destructive operators requested by an AI agent need the user's OK."""
+        import json
+
+        self.raise_()
+        self.activateWindow()
+        detail = json.dumps(args, indent=1) if args else "(no arguments)"
+        answer = QMessageBox.question(
+            self, "AI agent request",
+            f"An AI agent wants to run:\n\n    {op.label}  ({op.idname})\n\n{detail}\n\nAllow it?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        return answer == QMessageBox.StandardButton.Yes
+
+    def render_image(self):
+        scene = self.ctx.scene
+        r = scene.render
+        w = max(4, r.resolution_x * r.resolution_percent // 100)
+        h = max(4, r.resolution_y * r.resolution_percent // 100)
+        engine = get_engine(r.engine)
+        V, P = self.viewport.view_matrices()   # TODO(impl): use the scene's active camera
+        log.info(f"Rendering {w}×{h} with {engine.label}...")
+        result = engine.render(scene, V, P, w, h)
+        if result is None:
+            return
+        win = RenderWindow(result, self)
+        self._render_windows.append(win)
+        win.show()
+        log.info(f"Render finished in {result.time_ms:.1f} ms")
+
+    def _search(self):
+        dlg = OperatorSearch(self)
+        dlg.move(self.mapToGlobal(self.rect().center()) - dlg.rect().center())
+        dlg.show()
+        dlg.edit.setFocus()
+
+    def _fullscreen(self):
+        self.showNormal() if self.isFullScreen() else self.showFullScreen()
+
+    def _about(self):
+        QMessageBox.about(self, f"About {APP_NAME}",
+                          f"<h3>{APP_NAME} {__version__}</h3>"
+                          "<p>A Blender-like 3D creation suite - skeleton build.</p>"
+                          f"<p>{native_describe()}</p>"
+                          "<p>Menu entries marked • are placeholders.</p>")
+
+    # =====================================================================
+    # Menu bar
+    # =====================================================================
+    def _shortcut_action(self, menu, idname, label=None):
+        """Operator action that also owns a real keyboard shortcut (modifier/F keys)."""
+        op = operators.get(idname)
+        act = QAction((label or op.label) + ("  •" if op.is_stub else ""), self)
+        if op.shortcut:
+            act.setShortcut(QKeySequence(op.shortcut.replace(" ", "+")))
+            act.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        act.triggered.connect(lambda _=False: operators.call(idname))
+        menu.addAction(act)
+        return act
+
+    def _build_menubar(self):
+        mb = self.menuBar()
+        sa = self._shortcut_action
+
+        m = self.menus["File"] = mb.addMenu("File")
+        sa(m, "wm.new")
+        sa(m, "wm.open")
+        m.addMenu("Open Recent  •").addAction("(empty)").setEnabled(False)
+        sa(m, "wm.revert")
+        m.addSeparator()
+        sa(m, "wm.save")
+        sa(m, "wm.save_as")
+        m.addSeparator()
+        sa(m, "wm.link")
+        imp = m.addMenu("Import")
+        for op in ("wm.import_obj", "wm.import_fbx", "wm.import_gltf", "wm.import_stl"):
+            menus.op_action(imp, op)
+        exp = m.addMenu("Export")
+        for op in ("wm.export_obj", "wm.export_fbx", "wm.export_gltf", "wm.export_stl"):
+            menus.op_action(exp, op)
+        m.addSeparator()
+        quit_ = m.addAction("Quit")
+        quit_.setShortcut(QKeySequence("Ctrl+Q"))
+        quit_.triggered.connect(self.close)
+
+        m = self.menus["Edit"] = mb.addMenu("Edit")
+        sa(m, "ed.undo")
+        sa(m, "ed.redo")
+        menus.op_action(m, "ed.undo_history")
+        m.addSeparator()
+        sa(m, "wm.search", "Operator Search...")
+        m.addSeparator()
+        sa(m, "wm.preferences", "Preferences...")
+
+        m = self.menus["Add"] = menus.build_add_menu(self)
+        mb.addMenu(m)
+
+        m = self.menus["Object"] = mb.addMenu("Object")
+        for op in ("object.duplicate", "object.join", "object.parent_set", "object.transform_apply",
+                   "object.origin_set", "object.convert", "object.shade_smooth", "object.shade_flat"):
+            menus.op_action(m, op)
+        m.addSeparator()
+        menus.op_action(m, "anim.keyframe_insert")
+        m.addSeparator()
+        menus.op_action(m, "object.hide")
+        menus.op_action(m, "object.reveal")
+        menus.op_action(m, "object.delete")
+
+        m = self.menus["Render"] = mb.addMenu("Render")
+        sa(m, "render.render")
+        sa(m, "render.render_animation")
+        menus.op_action(m, "render.view_render")
+        m.addSeparator()
+        m.addAction("Render Settings...").triggered.connect(lambda: log.info("See Properties ▸ Render tab"))
+
+        m = self.menus["Simulation"] = mb.addMenu("Simulation")
+        menus.op_action(m, "sim.bake_all")
+        menus.op_action(m, "sim.free_all")
+        m.addSeparator()
+        m.addAction("Show Simulations Editor").triggered.connect(lambda: events.emit("show_editor", "SIMS"))
+        m.addAction("Show Sound Maker").triggered.connect(lambda: events.emit("show_editor", "SOUND"))
+
+        m = self.menus["Window"] = mb.addMenu("Window")
+        sa(m, "wm.fullscreen")
+        sa(m, "screen.play")
+        m.addSeparator()
+        for key, label in (("TIMELINE", "Timeline"), ("NODES", "Node Editor"), ("UV", "UV / Image Editor"),
+                           ("SOUND", "Sound Maker"), ("SIMS", "Simulations"), ("INFO", "Info Log")):
+            m.addAction(label).triggered.connect(lambda _=False, k=key: events.emit("show_editor", k))
+
+        m = self.menus["Help"] = mb.addMenu("Help")
+        sa(m, "wm.manual")
+        menus.op_action(m, "wm.report_bug")
+        m.addSeparator()
+        m.addAction("About").triggered.connect(self._about)
+        m.addSeparator()

@@ -1,0 +1,16 @@
+{
+  "name": "Product Shot",
+  "category": "Scenes",
+  "tags": ["studio", "lighting", "turntable", "product"],
+  "description": "Three-point studio lighting around a hero object, with a camera.",
+  "steps": [
+    {"op": "object.add", "args": {"kind": "UV_SPHERE", "name": "Hero"}},
+    {"op": "material.new", "args": {"object": "$last", "name": "Glossy Red", "base_color": [0.8, 0.08, 0.06]}},
+    {"op": "material.set", "args": {"object": "$0", "roughness": 0.15}},
+    {"op": "object.add", "args": {"kind": "LIGHT_AREA", "name": "Key", "location": [3, -3, 4]}},
+    {"op": "object.add", "args": {"kind": "LIGHT_AREA", "name": "Fill", "location": [-4, -2, 2.5]}},
+    {"op": "object.add", "args": {"kind": "LIGHT_SPOT", "name": "Rim", "location": [0, 4, 4]}},
+    {"op": "object.add", "args": {"kind": "CAMERA", "name": "Product Camera", "location": [0, -6, 1.5]}},
+    {"op": "object.transform_set", "args": {"name": "$last", "rotation": [85, 0, 0]}}
+  ]
+}

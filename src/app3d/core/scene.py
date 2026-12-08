@@ -1,0 +1,194 @@
+"""Scene data: meshes, objects and the scene itself."""
+
+from . import events
+from .mathutils import Mat4, Vec3
+
+# Object types. Non-mesh types are drawn as wire "glyphs" in the viewport.
+OBJECT_TYPES = (
+    "MESH", "CAMERA", "LIGHT", "EMPTY", "FORCE_FIELD", "SPEAKER", "HUMAN", "GUN", "CURVE",
+)
+
+
+class Mesh:
+    def __init__(self, verts=None, faces=None, name="Mesh"):
+        self.name = name
+        self.verts = [Vec3(*v) for v in (verts or [])]
+        self.faces = [tuple(f) for f in (faces or [])]
+        self.uvs = None                 # TODO(impl): per-loop UV coordinates
+        self.selected_verts: set[int] = set()   # Edit Mode selection
+        self.vertex_colors = None       # TODO(impl): Vertex Paint layer
+        self.vertex_groups = {}         # TODO(impl): Weight Paint groups
+
+    def edges(self):
+        seen = set()
+        for face in self.faces:
+            for i in range(len(face)):
+                a, b = face[i], face[(i + 1) % len(face)]
+                seen.add((a, b) if a < b else (b, a))
+        return sorted(seen)
+
+    def copy(self):
+        m = Mesh(self.verts, self.faces, self.name)
+        return m
+
+
+class Object:
+    def __init__(self, name, type="MESH", data=None):
+        assert type in OBJECT_TYPES, type
+        self.name = name
+        self.type = type
+        self.data = data                # Mesh for MESH objects
+        self.location = Vec3()
+        self.rotation = Vec3()          # Euler XYZ, degrees
+        self.scale = Vec3(1, 1, 1)
+        self.visible = True
+        self.materials = []             # list[Material]
+        self.active_material = 0
+        self.modifiers = []             # list[dict] - TODO(impl): modifier stack
+        self.constraints = []           # TODO(impl)
+        self.simulations = {}           # idname -> Simulation instance
+        self.props = {}                 # type specific (light power, camera lens...)
+        self.parent = None              # TODO(impl): parenting
+
+    def matrix_world(self) -> Mat4:
+        return Mat4.compose(self.location, self.rotation, self.scale)
+
+    def material(self):
+        if 0 <= self.active_material < len(self.materials):
+            return self.materials[self.active_material]
+        return None
+
+    def copy(self, name):
+        o = Object(name, self.type, self.data.copy() if isinstance(self.data, Mesh) else self.data)
+        o.location, o.rotation, o.scale = self.location.copy(), self.rotation.copy(), self.scale.copy()
+        o.materials = list(self.materials)
+        o.props = dict(self.props)
+        return o
+
+
+class RenderSettings:
+    def __init__(self):
+        self.engine = "RASTER"
+        self.resolution_x = 1920
+        self.resolution_y = 1080
+        self.resolution_percent = 50
+        self.samples = 64
+        self.output_path = "//render/"
+        self.file_format = "PNG"
+
+
+class WorldSettings:
+    def __init__(self):
+        self.color = (0.05, 0.05, 0.05)
+        self.strength = 1.0
+
+
+class Scene:
+    def __init__(self, name="Scene"):
+        self.name = name
+        self.objects: list[Object] = []
+        self.active: Object | None = None
+        self.selected: list[Object] = []
+        self.frame_current = 1
+        self.frame_start = 1
+        self.frame_end = 250
+        self.fps = 24
+        self.cursor = Vec3()            # 3D cursor - new objects are added here
+        self.gravity = Vec3(0, 0, -9.81)
+        self.unit_system = "Metric"
+        self.render = RenderSettings()
+        self.world = WorldSettings()
+        self.sequencer = None           # audio.sequencer.Sequencer, set at startup
+        self.node_trees = {}            # non-material trees: "GEOMETRY", "SOUND", ...
+
+    # -- objects --------------------------------------------------------------
+    def unique_name(self, base):
+        names = {o.name for o in self.objects}
+        if base not in names:
+            return base
+        i = 1
+        while f"{base}.{i:03d}" in names:
+            i += 1
+        return f"{base}.{i:03d}"
+
+    def link(self, obj, select=True):
+        obj.name = self.unique_name(obj.name)
+        self.objects.append(obj)
+        events.emit("scene")
+        if select:
+            self.select(obj)
+        return obj
+
+    def unlink(self, obj):
+        if obj in self.objects:
+            self.objects.remove(obj)
+        if obj in self.selected:
+            self.selected.remove(obj)
+        if self.active is obj:
+            self.active = self.selected[-1] if self.selected else None
+        events.emit("scene")
+        events.emit("selection")
+
+    def rename(self, obj, name):
+        if name and name != obj.name:
+            obj.name = self.unique_name(name)
+            events.emit("scene")
+
+    # -- selection ------------------------------------------------------------
+    def is_selected(self, obj):
+        return obj in self.selected
+
+    def select(self, obj, extend=False, toggle=False):
+        if obj is None:
+            return
+        if toggle and obj in self.selected and self.active is obj:
+            self.selected.remove(obj)
+            self.active = self.selected[-1] if self.selected else None
+        else:
+            if not extend:
+                self.selected = []
+            if obj not in self.selected:
+                self.selected.append(obj)
+            self.active = obj
+        events.emit("selection")
+
+    def select_many(self, objs, extend=False):
+        if not extend:
+            self.selected = []
+        for o in objs:
+            if o not in self.selected:
+                self.selected.append(o)
+        if objs:
+            self.active = objs[-1]
+        events.emit("selection")
+
+    def deselect_all(self):
+        self.selected = []
+        events.emit("selection")
+
+    def select_all(self):
+        self.selected = [o for o in self.objects if o.visible]
+        if self.active not in self.selected:
+            self.active = self.selected[-1] if self.selected else None
+        events.emit("selection")
+
+    # -- time -----------------------------------------------------------------
+    def set_frame(self, frame):
+        frame = int(frame)
+        if frame != self.frame_current:
+            self.frame_current = frame
+            events.emit("frame", frame)
+
+    # -- info -----------------------------------------------------------------
+    def stats(self):
+        verts = faces = 0
+        for o in self.objects:
+            if isinstance(o.data, Mesh) and o.visible:
+                verts += len(o.data.verts)
+                faces += len(o.data.faces)
+        return {
+            "objects": len(self.objects),
+            "selected": len(self.selected),
+            "verts": verts,
+            "faces": faces,
+        }

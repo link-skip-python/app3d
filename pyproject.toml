@@ -1,0 +1,22 @@
+[build-system]
+requires = ["scikit-build-core>=0.9", "pybind11>=2.12"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "app3d"
+version = "0.0.1"
+description = "A Blender-like 3D creation suite (skeleton with stubs)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["PySide6>=6.6"]
+
+[project.optional-dependencies]
+package = ["pyinstaller>=6.0"]
+
+[project.scripts]
+app3d = "app3d.__main__:main"
+app3d-mcp = "app3d.agent.bridge:main"
+
+[tool.scikit-build]
+wheel.packages = ["src/app3d"]
+cmake.build-type = "Release"

@@ -1,0 +1,476 @@
+"""Properties editor: vertical tabs (Render, Output, Scene, World, Object, Modifiers,
+Particles, Physics, Constraints, Data, Material, Texture) like Blender."""
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QMenu, QPushButton, QScrollArea, QTabWidget, QToolButton, QVBoxLayout, QWidget,
+)
+
+from ...core import events, operators
+from ...core.context import TOOLS
+from ...core.mathutils import Vec3
+from ...core.scene import Mesh
+from ...core.stub import not_implemented
+from ...render import REGISTRY as ENGINES
+from ...sim import REGISTRY as SIMS, add_simulation, by_category, remove_simulation
+from ..widgets import CollapsiblePanel, ColorButton, FloatField, IntField, Vec3Field, build_schema_form
+
+PAGES = [
+    ("tool", "⚒", "Tool"),
+    ("render", "◫", "Render"),
+    ("output", "⎙", "Output"),
+    ("scene", "⌂", "Scene"),
+    ("world", "◍", "World"),
+    ("object", "▣", "Object"),
+    ("modifiers", "⚙", "Modifiers"),
+    ("particles", "∴", "Particles"),
+    ("physics", "◉", "Physics"),
+    ("constraints", "⊸", "Object Constraints"),
+    ("data", "△", "Object Data"),
+    ("material", "●", "Material"),
+    ("texture", "▦", "Texture"),
+]
+
+MODIFIERS = {
+    "Subdivision Surface": [("levels_viewport", 1), ("levels_render", 2), ("quality", 3)],
+    "Mirror": [("axis", ("X", ["X", "Y", "Z"])), ("clipping", False), ("merge", True)],
+    "Array": [("count", 2), ("relative_offset", 1.0), ("merge", False)],
+    "Bevel": [("width", 0.1), ("segments", 1), ("limit_method", ("Angle", ["None", "Angle", "Weight"]))],
+    "Boolean": [("operation", ("Difference", ["Intersect", "Union", "Difference"])), ("object", "")],
+    "Solidify": [("thickness", 0.01), ("offset", -1.0), ("even_thickness", False)],
+    "Displace": [("strength", 1.0), ("midlevel", 0.5), ("direction", ("Normal", ["X", "Y", "Z", "Normal"]))],
+    "Remesh": [("mode", ("Voxel", ["Blocks", "Smooth", "Sharp", "Voxel"])), ("voxel_size", 0.1)],
+    "Decimate": [("ratio", 1.0), ("method", ("Collapse", ["Collapse", "Un-Subdivide", "Planar"]))],
+    "Armature": [("object", ""), ("preserve_volume", False)],
+    "Geometry Nodes": [("node_group", "Geometry Nodes")],
+}
+
+
+def _label(text, dim=True):
+    lab = QLabel(text)
+    lab.setWordWrap(True)
+    if dim:
+        lab.setProperty("dim", True)
+    return lab
+
+
+class PropertiesEditor(QWidget):
+    def __init__(self, ctx, parent=None):
+        super().__init__(parent)
+        self.ctx = ctx
+        self._pending = False
+        self._xform = None
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.tabs = QTabWidget()
+        self.tabs.setTabPosition(QTabWidget.TabPosition.West)
+        self.tabs.setDocumentMode(True)
+        self.pages = {}
+        for pid, glyph, label in PAGES:
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+            idx = self.tabs.addTab(scroll, glyph)
+            self.tabs.setTabToolTip(idx, label)
+            self.pages[pid] = scroll
+        self.tabs.setCurrentIndex([p[0] for p in PAGES].index("object"))
+        self.tabs.currentChanged.connect(lambda *_: self.schedule_rebuild())
+        lay.addWidget(self.tabs)
+
+        for topic in ("selection", "scene", "simulation", "material", "mode", "tool"):
+            events.subscribe(topic, lambda *_: self.schedule_rebuild())
+        events.subscribe("transform", lambda *_: self._sync_transform())
+        self.rebuild()
+
+    # ---------------------------------------------------------------------
+    def schedule_rebuild(self):
+        if not self._pending:
+            self._pending = True
+            QTimer.singleShot(0, self.rebuild)
+
+    def rebuild(self):
+        self._pending = False
+        self._xform = None
+        pid = PAGES[self.tabs.currentIndex()][0]
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(6)
+        title = QLabel(f"<b>{PAGES[self.tabs.currentIndex()][2]}</b>")
+        lay.addWidget(title)
+        getattr(self, f"_page_{pid}")(lay)
+        lay.addStretch(1)
+        old = self.pages[pid].takeWidget()
+        if old is not None:
+            old.deleteLater()
+        self.pages[pid].setWidget(page)
+
+    def _need_object(self, lay):
+        obj = self.ctx.active_object
+        if obj is None:
+            lay.addWidget(_label("No active object. Click an object in the viewport or outliner."))
+        return obj
+
+    # -- Tool ------------------------------------------------------------------
+    def _page_tool(self, lay):
+        tools = {t[0]: t for t in TOOLS.get(self.ctx.mode, [])}
+        tid, glyph, label, implemented = tools.get(self.ctx.tool, (self.ctx.tool, "", self.ctx.tool, False))
+        p = CollapsiblePanel(f"{glyph}  {label}")
+        p.add_row("Mode", _label(self.ctx.mode.title().replace("_", " "), False))
+        p.add_row("Status", _label("Implemented" if implemented else "Placeholder - settings TODO", False))
+        if self.ctx.mode in ("SCULPT", "VERTEX_PAINT", "WEIGHT_PAINT", "TEXTURE_PAINT"):
+            p.add_row("Radius", FloatField(50.0, 1.0, 0, 1, 500, " px"))
+            p.add_row("Strength", FloatField(0.5, 0.05, 2, 0, 1))
+            p.add_row("Falloff", self._combo(["Smooth", "Sphere", "Root", "Sharp", "Linear", "Constant"]))
+            if self.ctx.mode != "SCULPT":
+                p.add_row("Colour", ColorButton((1, 1, 1)))
+        lay.addWidget(p)
+
+    # -- Render ----------------------------------------------------------------
+    def _page_render(self, lay):
+        r = self.ctx.scene.render
+        engine = QComboBox()
+        for eid, eng in ENGINES.items():
+            engine.addItem(eng.label + ("  (placeholder)" if eng.is_placeholder else ""), eid)
+        engine.setCurrentIndex(max(0, engine.findData(r.engine)))
+        engine.currentIndexChanged.connect(lambda i: setattr(r, "engine", engine.itemData(i)))
+        top = CollapsiblePanel("Render Engine")
+        top.add_row("Engine", engine)
+        lay.addWidget(top)
+
+        sampling = CollapsiblePanel("Sampling")
+        s = IntField(r.samples, 1, 65536)
+        s.valueChanged.connect(lambda v: setattr(r, "samples", v))
+        sampling.add_row("Samples", s)
+        sampling.add_row("Denoise", QCheckBox())
+        lay.addWidget(sampling)
+
+        fmt = CollapsiblePanel("Format")
+        rx, ry, rp = IntField(r.resolution_x, 4, 16384), IntField(r.resolution_y, 4, 16384), IntField(r.resolution_percent, 1, 100)
+        rx.valueChanged.connect(lambda v: setattr(r, "resolution_x", v))
+        ry.valueChanged.connect(lambda v: setattr(r, "resolution_y", v))
+        rp.valueChanged.connect(lambda v: setattr(r, "resolution_percent", v))
+        fmt.add_row("Resolution X", rx)
+        fmt.add_row("Y", ry)
+        fmt.add_row("%", rp)
+        fps = IntField(self.ctx.scene.fps, 1, 240)
+        fps.valueChanged.connect(lambda v: setattr(self.ctx.scene, "fps", v))
+        fmt.add_row("Frame Rate", fps)
+        lay.addWidget(fmt)
+
+        btns = QHBoxLayout()
+        b1 = QPushButton("◫  Render Image  (F12)")
+        b1.clicked.connect(lambda: operators.call("render.render"))
+        b2 = QPushButton("Render Animation  •")
+        b2.clicked.connect(lambda: operators.call("render.render_animation"))
+        btns.addWidget(b1)
+        btns.addWidget(b2)
+        lay.addLayout(btns)
+
+    # -- Output ------------------------------------------------------------------
+    def _page_output(self, lay):
+        scene, r = self.ctx.scene, self.ctx.scene.render
+        p = CollapsiblePanel("Frame Range")
+        fs, fe = IntField(scene.frame_start, 0, 10**6), IntField(scene.frame_end, 0, 10**6)
+        fs.valueChanged.connect(lambda v: (setattr(scene, "frame_start", v), events.emit("frame", scene.frame_current)))
+        fe.valueChanged.connect(lambda v: (setattr(scene, "frame_end", v), events.emit("frame", scene.frame_current)))
+        p.add_row("Frame Start", fs)
+        p.add_row("End", fe)
+        lay.addWidget(p)
+        o = CollapsiblePanel("Output")
+        path = QLineEdit(r.output_path)
+        path.editingFinished.connect(lambda: setattr(r, "output_path", path.text()))
+        o.add_row("Path", path)
+        o.add_row("File Format", self._combo(["PNG", "JPEG", "OpenEXR", "TIFF", "FFmpeg Video"], r.file_format,
+                                              lambda v: setattr(r, "file_format", v)))
+        lay.addWidget(o)
+
+    # -- Scene -----------------------------------------------------------------------
+    def _page_scene(self, lay):
+        scene = self.ctx.scene
+        p = CollapsiblePanel("Scene")
+        p.add_row("Camera", _label("(none) - active camera TODO", False))
+        p.add_row("Units", self._combo(["Metric", "Imperial", "None"], scene.unit_system,
+                                       lambda v: setattr(scene, "unit_system", v)))
+        lay.addWidget(p)
+        g = CollapsiblePanel("Gravity")
+        grav = Vec3Field(tuple(scene.gravity))
+        grav.valueChanged.connect(lambda v: setattr(scene, "gravity", Vec3(*v)))
+        g.add_row("Gravity", grav)
+        lay.addWidget(g)
+        a = CollapsiblePanel("Audio")
+        a.add_row("Sample Rate", self._combo(["44100 Hz", "48000 Hz", "96000 Hz"], "48000 Hz"))
+        a.add_row("Volume", FloatField(1.0, 0.05, 2, 0, 100))
+        lay.addWidget(a)
+
+    # -- World -----------------------------------------------------------------------
+    def _page_world(self, lay):
+        world = self.ctx.scene.world
+        p = CollapsiblePanel("Surface")
+        c = ColorButton(world.color)
+        c.colorChanged.connect(lambda v: (setattr(world, "color", v), events.emit("redraw")))
+        p.add_row("Colour", c)
+        st = FloatField(world.strength, 0.1, 3, 0, 1000)
+        st.valueChanged.connect(lambda v: setattr(world, "strength", v))
+        p.add_row("Strength", st)
+        hdri = QPushButton("Load HDRI  •")
+        hdri.clicked.connect(lambda: not_implemented("HDRI environment"))
+        p.add_row("", hdri)
+        lay.addWidget(p)
+
+    # -- Object -------------------------------------------------------------------------
+    def _page_object(self, lay):
+        obj = self._need_object(lay)
+        if obj is None:
+            return
+        name = QLineEdit(obj.name)
+        name.editingFinished.connect(lambda: self.ctx.scene.rename(obj, name.text()))
+        lay.addWidget(name)
+        p = CollapsiblePanel("Transform")
+        loc = Vec3Field(tuple(obj.location), 0.1, " m")
+        rot = Vec3Field(tuple(obj.rotation), 1.0, "°")
+        scl = Vec3Field(tuple(obj.scale), 0.1)
+        loc.valueChanged.connect(lambda v: self._set_xform(obj, "location", v))
+        rot.valueChanged.connect(lambda v: self._set_xform(obj, "rotation", v))
+        scl.valueChanged.connect(lambda v: self._set_xform(obj, "scale", v))
+        p.add_row("Location", loc)
+        p.add_row("Rotation", rot)
+        p.add_row("Scale", scl)
+        self._xform = (obj, loc, rot, scl)
+        lay.addWidget(p)
+        rel = CollapsiblePanel("Relations", expanded=False)
+        rel.add_row("Parent", _label("TODO(impl): parenting", False))
+        lay.addWidget(rel)
+        vis = CollapsiblePanel("Visibility")
+        cb = QCheckBox("Show in Viewport")
+        cb.setChecked(obj.visible)
+        cb.toggled.connect(lambda v: (setattr(obj, "visible", v), events.emit("scene")))
+        vis.add_row("", cb)
+        rc = QCheckBox("Show in Renders")
+        rc.setChecked(True)
+        vis.add_row("", rc)
+        lay.addWidget(vis)
+
+    def _set_xform(self, obj, attr, value):
+        setattr(obj, attr, Vec3(*value))
+        events.emit("redraw")
+
+    def _sync_transform(self):
+        if not self._xform:
+            return
+        obj, loc, rot, scl = self._xform
+        loc.set_quiet(tuple(obj.location))
+        rot.set_quiet(tuple(obj.rotation))
+        scl.set_quiet(tuple(obj.scale))
+
+    # -- Modifiers ---------------------------------------------------------------------
+    def _page_modifiers(self, lay):
+        obj = self._need_object(lay)
+        if obj is None:
+            return
+        add = QToolButton()
+        add.setText("+  Add Modifier")
+        add.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(add)
+        for name in MODIFIERS:
+            menu.addAction(name).triggered.connect(lambda _=False, n=name: self._add_modifier(obj, n))
+        add.setMenu(menu)
+        lay.addWidget(add)
+        if not obj.modifiers:
+            lay.addWidget(_label("No modifiers. Evaluation of the modifier stack is TODO(impl)."))
+        for i, mod in enumerate(obj.modifiers):
+            p = CollapsiblePanel(f"⚙  {mod['type']}")
+            build_schema_form(p, MODIFIERS[mod["type"]], mod["settings"],
+                              lambda *_ , t=mod["type"]: not_implemented(f"{t} modifier evaluation"))
+            rm = QPushButton("Remove")
+            rm.clicked.connect(lambda _=False, m=mod: (obj.modifiers.remove(m), self.schedule_rebuild()))
+            apply_ = QPushButton("Apply  •")
+            apply_.clicked.connect(lambda _=False, t=mod["type"]: not_implemented(f"Apply {t} modifier"))
+            row = QWidget()
+            h = QHBoxLayout(row)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.addWidget(apply_)
+            h.addWidget(rm)
+            p.add_row("", row)
+            lay.addWidget(p)
+
+    def _add_modifier(self, obj, name):
+        settings = {}
+        for key, default in MODIFIERS[name]:
+            settings[key] = default[0] if isinstance(default, tuple) and isinstance(default[-1], list) else default
+        obj.modifiers.append({"type": name, "settings": settings})
+        self.schedule_rebuild()
+
+    # -- Particles / Physics -------------------------------------------------------------
+    def _page_particles(self, lay):
+        obj = self._need_object(lay)
+        if obj is None:
+            return
+        self._sim_buttons(lay, obj, ["Particles"])
+        self._sim_panels(lay, obj, ["Particles"])
+
+    def _page_physics(self, lay):
+        obj = self._need_object(lay)
+        if obj is None:
+            return
+        cats = ["Physics", "Fluids", "Gunshot", "Human"]
+        self._sim_buttons(lay, obj, cats)
+        self._sim_panels(lay, obj, cats)
+
+    def _sim_buttons(self, lay, obj, categories):
+        groups = by_category()
+        for cat in categories:
+            lay.addWidget(_label(cat.upper()))
+            grid = QGridLayout()
+            grid.setSpacing(4)
+            for i, cls in enumerate(groups.get(cat, [])):
+                on = cls.idname in obj.simulations
+                b = QPushButton(("✕  " if on else "+  ") + cls.label)
+                b.setCheckable(True)
+                b.setChecked(on)
+                b.setToolTip(cls.description)
+                b.clicked.connect(lambda _=False, sid=cls.idname: self._toggle_sim(obj, sid))
+                grid.addWidget(b, i // 2, i % 2)
+            lay.addLayout(grid)
+
+    def _toggle_sim(self, obj, sid):
+        if sid in obj.simulations:
+            remove_simulation(obj, sid)
+        else:
+            add_simulation(obj, sid)
+
+    def _sim_panels(self, lay, obj, categories):
+        for sid, sim in obj.simulations.items():
+            if SIMS[sid].category not in categories:
+                continue
+            p = CollapsiblePanel(f"≈  {sim.label}")
+            build_schema_form(p, sim.settings_schema, sim.settings)
+            status = "Baked" if sim.baked else "Not baked"
+            p.add_row("Cache", _label(status, False))
+            row = QWidget()
+            h = QHBoxLayout(row)
+            h.setContentsMargins(0, 0, 0, 0)
+            bake = QPushButton("Bake")
+            bake.clicked.connect(lambda _=False, s=sim: s.bake(self.ctx.scene))
+            free = QPushButton("Free Bake")
+            free.clicked.connect(lambda _=False, s=sim: s.free_bake())
+            h.addWidget(bake)
+            h.addWidget(free)
+            p.add_row("", row)
+            lay.addWidget(p)
+
+    # -- Constraints -----------------------------------------------------------------------
+    def _page_constraints(self, lay):
+        obj = self._need_object(lay)
+        if obj is None:
+            return
+        b = QPushButton("+  Add Object Constraint  •")
+        b.clicked.connect(lambda: operators.call("object.constraint_add"))
+        lay.addWidget(b)
+        lay.addWidget(_label("Copy Location / Track To / Child Of / IK ... TODO(impl)"))
+
+    # -- Data --------------------------------------------------------------------------------
+    def _page_data(self, lay):
+        obj = self._need_object(lay)
+        if obj is None:
+            return
+        if isinstance(obj.data, Mesh):
+            p = CollapsiblePanel(f"△  {obj.data.name}")
+            p.add_row("Vertices", _label(str(len(obj.data.verts)), False))
+            p.add_row("Edges", _label(str(len(obj.data.edges())), False))
+            p.add_row("Faces", _label(str(len(obj.data.faces)), False))
+            lay.addWidget(p)
+            for title in ("Vertex Groups", "Shape Keys", "UV Maps", "Color Attributes", "Normals"):
+                sub = CollapsiblePanel(title, expanded=False)
+                sub.add_row("", _label("TODO(impl)"))
+                lay.addWidget(sub)
+            return
+        p = CollapsiblePanel(obj.type.title().replace("_", " "))
+        if not obj.props:
+            p.add_row("", _label("No data settings for this object type yet."))
+        for key, value in obj.props.items():
+            if isinstance(value, bool):
+                w = QCheckBox()
+                w.setChecked(value)
+                w.toggled.connect(lambda v, k=key: obj.props.__setitem__(k, v))
+            elif isinstance(value, float):
+                w = FloatField(value)
+                w.valueChanged.connect(lambda v, k=key: obj.props.__setitem__(k, v))
+            elif isinstance(value, tuple) and len(value) == 3:
+                w = ColorButton(value)
+                w.colorChanged.connect(lambda v, k=key: obj.props.__setitem__(k, v))
+            else:
+                w = QLineEdit(str(value))
+                w.editingFinished.connect(lambda k=key, e=w: obj.props.__setitem__(k, e.text()))
+            p.add_row(key.replace("_", " ").title(), w)
+        lay.addWidget(p)
+
+    # -- Material -------------------------------------------------------------------------
+    def _page_material(self, lay):
+        obj = self._need_object(lay)
+        if obj is None:
+            return
+        slots = QListWidget()
+        slots.setMaximumHeight(110)
+        for m in obj.materials:
+            slots.addItem(f"●  {m.name}")
+        if obj.materials:
+            slots.setCurrentRow(obj.active_material)
+        slots.currentRowChanged.connect(lambda i: (setattr(obj, "active_material", i), events.emit("redraw")))
+        lay.addWidget(slots)
+        row = QHBoxLayout()
+        new = QPushButton("+  New")
+        new.clicked.connect(lambda: operators.call("material.new"))
+        rem = QPushButton("−  Remove Slot")
+        rem.clicked.connect(lambda: self._remove_slot(obj))
+        row.addWidget(new)
+        row.addWidget(rem)
+        lay.addLayout(row)
+        mat = obj.material()
+        if mat is None:
+            return
+        p = CollapsiblePanel("Surface")
+        name = QLineEdit(mat.name)
+        name.editingFinished.connect(lambda: (setattr(mat, "name", name.text()), events.emit("material")))
+        p.add_row("Name", name)
+        p.add_row("Surface", _label("Principled BSDF", False))
+        col = ColorButton(mat.base_color)
+        col.colorChanged.connect(lambda v: (setattr(mat, "base_color", v), events.emit("redraw")))
+        p.add_row("Base Colour", col)
+        for attr, lo, hi in (("metallic", 0, 1), ("roughness", 0, 1), ("emission_strength", 0, 1000), ("alpha", 0, 1)):
+            f = FloatField(getattr(mat, attr), 0.05, 3, lo, hi)
+            f.valueChanged.connect(lambda v, a=attr: setattr(mat, a, v))
+            p.add_row(attr.replace("_", " ").title(), f)
+        nodes = QPushButton("Edit in Node Editor")
+        nodes.clicked.connect(lambda: events.emit("show_editor", "NODES"))
+        p.add_row("", nodes)
+        lay.addWidget(p)
+        settings = CollapsiblePanel("Settings", expanded=False)
+        settings.add_row("Blend Mode", self._combo(["Opaque", "Alpha Clip", "Alpha Blend"]))
+        settings.add_row("Backface Culling", QCheckBox())
+        lay.addWidget(settings)
+
+    def _remove_slot(self, obj):
+        if obj.materials:
+            obj.materials.pop(obj.active_material)
+            obj.active_material = max(0, obj.active_material - 1)
+            events.emit("material")
+
+    # -- Texture ---------------------------------------------------------------------------
+    def _page_texture(self, lay):
+        b = QPushButton("+  New Texture  •")
+        b.clicked.connect(lambda: not_implemented("Texture data blocks"))
+        lay.addWidget(b)
+        lay.addWidget(_label("Brush / displacement / particle textures - TODO(impl)"))
+
+    # ---------------------------------------------------------------------------------------
+    @staticmethod
+    def _combo(items, current=None, on_change=None):
+        c = QComboBox()
+        c.addItems(items)
+        if current:
+            c.setCurrentText(current)
+        if on_change:
+            c.currentTextChanged.connect(on_change)
+        return c

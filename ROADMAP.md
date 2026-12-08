@@ -1,0 +1,184 @@
+# App3D Roadmap
+
+**What App3D is:** a Blender-like 3D suite that AI agents can drive to produce better VFX, models
+and movies. It also aims to be easier than Blender for people using it by hand. Agents connect over
+MCP (in Claude Code, via `/mcp`). This document records the 100 design decisions and the order we
+build in.
+
+---
+
+## 1. Architecture at a glance
+
+```
+ Claude Code / agents ──stdio MCP──► app3d-mcp bridge ──local socket──► App3D (running)
+ other tools ─────────REST / WebSocket (localhost)─────────────────────►   │
+                                                                            ▼
+ PySide6 UI (Simple / Pro) ── operators (one registry) ── command-pattern undo
+                                   │
+                 pybind11 (GIL released, progress + cancel callbacks)
+                                   ▼
+ C++20 core:  task system (enkiTS-style) · half-edge mesh · geometry nodes · modifier stack
+              Vulkan 1.3 renderer on its own thread · Jolt physics · GPU XPBD / FLIP / smoke
+              DSP sound graph (miniaudio) · OpenVDB caches
+ Files: USD (.usda/.usdc via pip usd-core) with app3d:* custom attributes
+```
+
+Every feature is an **operator**, and every operator is automatically an **MCP tool**. The UI, the
+F3 search, presets and agents all go through the same path.
+
+## 2. Decisions
+
+### Rendering
+| # | Decision |
+|---|---|
+| 1, 5 | **Vulkan only** (no OpenGL path) |
+| 2, 28 | Hosted in Qt via **QVulkanWindow in a container**. Qt creates the instance and surface, C++ records commands |
+| 3, 7 | **volk** loader, **VMA**, **vk-bootstrap**, **glm** |
+| 4 | All C++ dependencies **vendored** in `cpp/third_party` |
+| 6 | **GLSL → SPIR-V at build time** (glslang), embedded in the binary |
+| 8 | Minimum **Vulkan 1.3 + hardware ray tracing** (RTX / RDNA2+ / Arc) |
+| 9 | Final engine: **GPU hardware path tracer** (VK_KHR_ray_tracing_pipeline) |
+| 10, 13 | Rendered viewport = progressive path tracing with selectable **DLSS (Streamline), DLSS Ray Reconstruction, FSR 3, XeSS**, or none |
+| 14 | Denoising: **OIDN** for F12, **NRD** in the viewport, and DLSS-RR replaces both when selected |
+| 15 | F12 may optionally use an upscaler |
+| 16 | **Progressive + adaptive** sampling (noise threshold + max samples) |
+| 17 | Lights: point/spot/sun/area, emissive meshes, HDRI (importance sampled), **ReSTIR** many-light |
+| 18, 19 | **Principled BSDF**. Node trees generate **GLSL per material**, cached as SPIR-V |
+| 20 | Volumes, subsurface, motion blur, depth of field |
+| 11 | Material Preview = raster **PBR + HDRI** |
+| 12 | Solid = **studio/matcap** lighting with cavity and outline options |
+| 21 | Raster engine is **deferred (G-buffer)**, sharing buffers with the denoisers and upscalers |
+| 22 | GPU overlays: grid/axes/gizmos, selection outline, edit-mode wire/verts |
+| 23 | **ID-buffer picking** |
+| 24 | **TAA**, or the selected upscaler's AA mode |
+| 25 | Simulations show results only (no debug draw) |
+| 26 | **Dirty-flag** Python→C++ scene sync |
+
+### Core / engineering
+| # | Decision |
+|---|---|
+| 27 | Mesh data lives in a **C++ half-edge (BMesh-like)** structure |
+| 29 | **C++20** |
+| 30 | One **task system** for sims, mesh operators and BVH builds |
+| 31 | **Separate render thread**. F12 renders in the background |
+| 32 | Heavy calls **release the GIL**, with progress and cancel callbacks |
+| 33, 37, 38 | Native file = **USD** via pip `usd-core` (Python side), App3D data as **custom `app3d:` attributes** |
+| 34, 40 | **Command-pattern undo**. Selection changes are undoable, view changes are not |
+| 35 | Import/export: **OBJ, glTF 2.0, USD** first |
+| 36 | **Autosave** plus crash recovery |
+| 39 | Sim caches: **OpenVDB** volumes plus per-frame binaries |
+| 89 | Tests: **pytest**, **Catch2/doctest**, **golden-image render tests** |
+| 90, 98 | Private GitHub repo **app3d** |
+| 91 | **GitHub Actions** Windows build and tests (lavapipe for Vulkan in CI) |
+| 92 | Validation layers (debug), **RenderDoc** capture, **Tracy**, crash minidump and log |
+| 93, 97 | Crash logs uploaded to the repo using **your `gh` login, dev builds only** (no embedded token) |
+
+### AI agents
+| # | Decision |
+|---|---|
+| 41 | **MCP server**, plus a **REST / WebSocket** API |
+| 42 | Agents get screenshots, multi-view renders, render passes and scene JSON |
+| 43, 44 | No built-in chat panel. Agents connect from Claude Code via `/mcp` |
+| 45 | **Every operator is its own MCP tool** (auto-generated from the registry) |
+| 46 | The server runs **inside the running app**, so you watch the agent work live |
+| 47 | Transport: **stdio bridge (`app3d-mcp`) → local socket**, added as a User server. Streamable HTTP is also planned |
+| 48 | **Destructive operators ask the user** before running |
+| 55, 56 | Presets are **JSON recipes of operator calls**. Guides are **Markdown how-tos** exposed via MCP |
+
+### Ease of use
+| # | Decision |
+|---|---|
+| 49 | **Simple / Pro toggle**, presets everywhere, guided hover hints, smart defaults |
+| 50 | Sims compute **live on Play** and cache in the background. Explicit Bake is for final quality |
+| 51, 54 | **~300 presets and guides**, organized **by goal**, in an **asset browser** |
+| 52, 87 | **Interactive tutorial**: a step overlay spotlights the next button. Lessons are JSON |
+| 53 | **Text labels next to icons** |
+| 85 | Fixed layout in Simple mode, splittable areas in Pro mode |
+| 86 | **Top-bar search box** (operators, presets, settings, guides) |
+| 88 | Same shortcuts in both modes |
+
+### Modeling
+| # | Decision |
+|---|---|
+| 57 | First operators: extrude/inset/bevel, subdivide/merge/fill, **booleans (manifold)** |
+| 58 | **GPU-accelerated multires sculpting** |
+| 59 | **Geometry nodes engine** is the main way agents model |
+| 60 | Live non-destructive **modifier stack** |
+| 81 | Textures: PNG/JPG/TGA (stb), EXR/HDR (tinyexr), KTX2/Basis, UDIM |
+| 82 | **GPU projection texture painting** with layers |
+| 83 | **xatlas** automatic UVs |
+| 84 | No text-to-material generator |
+
+### Simulation and VFX
+| # | Decision |
+|---|---|
+| 61 | Rigid bodies: **Jolt Physics** |
+| 62 | Cloth / soft body: **XPBD on the GPU** |
+| 63 | Liquids: **FLIP on the GPU** |
+| 64 | Smoke / fire: **GPU sparse grid**, written to OpenVDB |
+| 65 | Ballistics: **cinematic-plausible**, with a time-scale control to watch bullets fly in slow motion |
+| 66 | **Pre-fracture (Voronoi) + Jolt activation** on impact |
+| 67 | Per-material impact effects: decals, debris, dust/smoke puffs, sparks |
+| 68 | Muzzle flash: short sim burst + light flash + flipbook |
+| 69 | **Built-in parametric human** with auto-rig |
+| 70 | **Jolt ragdoll** blended from animation, reacting to bullet impulses |
+| 71 | Muscle/skin: **XPBD jiggle + corrective shapes** |
+| 72 | Crowds: agents + **RVO2** avoidance + clip library, instanced |
+
+### Animation, film and sound
+| # | Decision |
+|---|---|
+| 73 | **F-curves + Graph Editor** |
+| 74 | Full **video editor** (cuts, transitions, grading, titles) |
+| 75 | Lens/sensor presets, camera rigs, follow/look-at, viewport fly mode |
+| 76 | **FFmpeg** (vendored binary) for video output |
+| 77 | **miniaudio** playback |
+| 78 | Sound nodes compile to a **C++ DSP graph** |
+| 79 | Simulation events **auto-place sounds** on the timeline |
+| 80 | **Full spatial audio + reverb zones** |
+
+---
+
+## 3. Phases
+
+### Phase 1: Agent access (MCP)  ← *in progress*
+- [x] Operator parameter schemas, plus `destructive` flags
+- [x] In-app local socket server (JSON-RPC, localhost only, per-session token)
+- [x] `app3d-mcp` stdio bridge (dependency-free MCP: initialize, tools/list, tools/call)
+- [x] Every operator becomes a tool. Plus `get_scene`, `screenshot`, `render_views`, `list_guides`, `read_guide`
+- [x] Destructive operators ask for approval in the app
+- [ ] Streamable HTTP transport + REST / WebSocket API
+- [ ] Render passes tool (depth / normal / ID). Needs the Vulkan G-buffer (Phase 2)
+
+### Phase 2: Vulkan viewport + C++ scene
+Toolchain (VS Build Tools, Vulkan SDK) · vendored volk/VMA/vk-bootstrap/glm/glad-free build ·
+QVulkanWindow host · render thread · dirty-flag sync · C++ half-edge mesh · deferred G-buffer ·
+studio/matcap Solid · grid/gizmo/outline overlays · ID-buffer picking · TAA.
+
+### Phase 3: Usable tool
+Command-pattern undo · USD save/load with `app3d:` attributes · autosave/recovery · OBJ/glTF/USD
+I/O · pytest + Catch2 + CI · crash logs.
+
+### Phase 4: Path tracer
+Hardware RT pipeline · Principled BSDF · node→GLSL compiler · lights + HDRI + ReSTIR · progressive
+adaptive sampling · OIDN/NRD · DLSS/RR/FSR/XeSS options · volumes, SSS, motion blur, DoF ·
+golden-image tests.
+
+### Phase 5: Modeling
+Extrude/inset/bevel, subdivide/merge/fill, booleans (manifold) · modifier stack · geometry nodes
+engine · xatlas UVs · sculpting · texture painting.
+
+### Phase 6: Simulation and VFX
+Jolt rigid bodies · pre-fracture + activation · ballistics with slow-motion time scale · impact
+effects · GPU XPBD cloth · GPU FLIP · GPU smoke/fire → OpenVDB · muzzle flash · live bake on play.
+
+### Phase 7: Humans
+Parametric human + auto-rig · Jolt ragdoll blend · jiggle/correctives · RVO crowds.
+
+### Phase 8: Animation, film and sound
+F-curves + Graph Editor · camera tools · video editor · FFmpeg output · miniaudio · DSP sound graph ·
+auto-placed sim sounds · spatial audio + reverb zones.
+
+### Phase 9: Ease of use
+Simple/Pro toggle · ~300 presets + guides · asset browser · top-bar search · interactive tutorial ·
+icon labels · hover hints.

@@ -1,0 +1,98 @@
+# App3D
+
+A Blender-like 3D creation suite: **Python (PySide6) UI** with a **C++ core** (pybind11) for math,
+rendering and simulation. This is the skeleton: the whole interface and data model exist, and
+features that still need implementing are stubs.
+
+## Run it
+
+```bat
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+run.bat
+```
+
+`run.bat` runs straight from `src/` on the pure-Python fallbacks. No compiler is needed.
+
+### Build the C++ core (optional for now)
+
+Needs a C++17 compiler (Visual Studio Build Tools) and CMake (pip pulls CMake in automatically):
+
+```bat
+.venv\Scripts\pip install -e .
+.venv\Scripts\app3d
+```
+
+scikit-build-core compiles `cpp/` into `app3d/_core*.pyd`. `core/native.py` detects it and the app
+switches to the native code paths. Help ▸ About shows which core is active.
+
+### One .exe
+
+```bat
+.venv\Scripts\pip install -e .[package]
+.venv\Scripts\pyinstaller packaging\app3d.spec
+```
+
+## Controls (Blender-like, left-click select)
+
+| Input | Action |
+|---|---|
+| Hold **Right Mouse** + drag / **Middle Mouse** drag | Orbit |
+| Shift + Middle/Right drag | Pan |
+| Wheel, Ctrl + Middle drag | Zoom |
+| Left click / Shift+click / Left drag | Select / extend / box select |
+| Right click (no drag) | Context menu |
+| **G R S**, then **X Y Z** | Move / rotate / scale, constrained to an axis. LMB or Enter confirms, RMB or Esc cancels |
+| Tab | Object ↔ Edit Mode |
+| Shift+A | Add menu |
+| X / Delete, Shift+D, A, Alt+A, H, Alt+H | Delete, duplicate, select all, deselect, hide, reveal |
+| Z | Cycle shading (Solid → Material Preview → Rendered) |
+| Numpad 1 3 7 5 . / Home | Views, ortho toggle, frame selected / all |
+| T | Toggle tool shelf |
+| F3 | Operator search |
+| F12 | Render image |
+| Space | Play / pause |
+
+## Layout (fixed)
+
+The 3D viewport (header, tool shelf, nav gizmo) sits in the middle. The Outliner and Properties
+(Render, Output, Scene, World, Object, Modifiers, Particles, Physics, Constraints, Data, Material,
+Texture) are on the right. The bottom is a tabbed area with Timeline, Node Editor
+(Shader/Geometry/Sound/Compositor), UV / Image, Sound Maker, Simulations and Info.
+
+## Project map
+
+```
+src/app3d/
+  core/        mathutils, scene, context, operators (+ ops_builtin), keymap, events, log, stub, native
+  render/      engine interface, raster (stub engine in use now), pathtracer (RT placeholder)
+  sim/         physics (rigid/soft/cloth/collision/force field), fluids, particles+hair,
+               gunshot (ballistics, fracture, muzzle flash), human (ragdoll, muscle, crowd, walk/IK)
+  audio/       synth (procedural SFX), sequencer (tracks + clips)
+  materials/   material, node trees + node catalogue
+  addons/      add-on loader + hello_world example
+  ui/          app, main_window, theme, widgets, menus, dialogs, status_bar
+    viewport/  viewport (QPainter fallback renderer), camera, modal transforms, gizmos, header, toolbar
+    editors/   outliner, properties, timeline, node_editor, uv_editor, sound_editor, sim_editor, info_log
+cpp/           math, mesh, render_engine (Raster + PathTracer), solvers, synth, pybind11 bindings
+```
+
+## Filling in the stubs
+
+* Search for **`TODO(impl)`**. Every placeholder is marked.
+* Stub operators live at the bottom of `core/ops_builtin.py`. To replace one, register an operator
+  with the same id using `@operator("wm.save", "Save")`.
+* A stub reports `"<Feature>: not implemented yet"` in the status bar and the Info log
+  (`core/stub.py`). Menu entries marked **•** are stubs.
+* New simulation settings: add a line to a class's `settings_schema`. The Properties UI builds itself
+  from it.
+* Add-ons: add a package with `ADDON_INFO`, `register(api)` and `unregister(api)` to
+  `src/app3d/addons/` or `%APPDATA%\App3D\addons\`.
+
+### Main next steps
+
+1. **GL viewport**: back `Viewport` with a `QOpenGLWidget` and draw via `_core.RasterEngine.view_draw`
+   (adds a depth buffer and speed, and replaces the QPainter fallback).
+2. **Undo stack** and **file save/load**.
+3. **Edit Mode operators** (extrude, bevel, loop cut...) on a proper mesh topology in C++.
+4. **Solvers** in `cpp/include/app3d/solvers.hpp`, then the **RT path tracer**.

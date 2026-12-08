@@ -1,0 +1,12 @@
+{
+  "name": "Ragdoll Hit",
+  "category": "VFX",
+  "tags": ["human", "ragdoll", "impact", "stunt"],
+  "description": "A human that switches to ragdoll physics when hit, with a gun aimed at it.",
+  "steps": [
+    {"op": "object.add", "args": {"kind": "HUMAN", "name": "Stunt Double", "location": [3, 0, 0]}},
+    {"op": "sim.set", "args": {"object": "$last", "sim": "ragdoll", "settings": {"activate_on": "Impact", "body_mass_kg": 80.0}}},
+    {"op": "sim.add", "args": {"object": "$last", "sim": "muscle"}},
+    {"op": "object.add", "args": {"kind": "GUN", "name": "Gun", "location": [-5, 0, 1.4]}}
+  ]
+}

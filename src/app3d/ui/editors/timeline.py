@@ -1,0 +1,170 @@
+"""Timeline: playback controls, frame range and a scrubbable frame ruler."""
+
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
+from PySide6.QtWidgets import QLabel, QToolButton, QVBoxLayout, QWidget
+
+from ...core import events, operators
+from .. import theme
+from ..widgets import EditorHeader, IntField
+
+MARGIN = 24
+
+
+class TimelineRuler(QWidget):
+    def __init__(self, ctx, parent=None):
+        super().__init__(parent)
+        self.ctx = ctx
+        self.setMinimumHeight(70)
+        events.subscribe("frame", lambda *_: self.update())
+
+    def _x_for(self, frame):
+        s = self.ctx.scene
+        span = max(1, s.frame_end - s.frame_start)
+        return MARGIN + (frame - s.frame_start) / span * (self.width() - 2 * MARGIN)
+
+    def _frame_at(self, x):
+        s = self.ctx.scene
+        span = max(1, s.frame_end - s.frame_start)
+        t = (x - MARGIN) / max(1, self.width() - 2 * MARGIN)
+        return max(s.frame_start, min(s.frame_end, round(s.frame_start + t * span)))
+
+    def paintEvent(self, _):
+        s = self.ctx.scene
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.fillRect(self.rect(), QColor(theme.PANEL_ALT))
+        p.fillRect(QRectF(0, 0, self.width(), 22), QColor("#262626"))
+        span = max(1, s.frame_end - s.frame_start)
+        px_per_frame = (self.width() - 2 * MARGIN) / span
+        step = next(st for st in (1, 2, 5, 10, 20, 50, 100, 250, 500, 1000) if st * px_per_frame >= 40)
+        font = QFont(self.font())
+        font.setPointSizeF(8.5)
+        p.setFont(font)
+        first = s.frame_start - s.frame_start % step
+        for f in range(first, s.frame_end + 1, step):
+            if f < s.frame_start:
+                continue
+            x = self._x_for(f)
+            p.setPen(QPen(QColor("#3a3a3a"), 1))
+            p.drawLine(QPointF(x, 22), QPointF(x, self.height()))
+            p.setPen(QColor(theme.TEXT_DIM))
+            p.drawText(QRectF(x - 25, 2, 50, 18), Qt.AlignmentFlag.AlignCenter, str(f))
+
+        # keyframes of the active object (TODO(impl): real animation data)
+        obj = s.active
+        if obj is not None:
+            for kf in obj.props.get("_keyframes", []):
+                x = self._x_for(kf)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor("#e8e8e8"))
+                p.drawPolygon(QPolygonF([QPointF(x, 38), QPointF(x + 6, 44), QPointF(x, 50), QPointF(x - 6, 44)]))
+
+        # playhead
+        x = self._x_for(s.frame_current)
+        p.setPen(QPen(QColor(theme.ACCENT), 2))
+        p.drawLine(QPointF(x, 20), QPointF(x, self.height()))
+        r = QRectF(x - 20, 1, 40, 20)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(theme.ACCENT))
+        p.drawRoundedRect(r, 5, 5)
+        p.setPen(QColor("white"))
+        p.drawText(r, Qt.AlignmentFlag.AlignCenter, str(s.frame_current))
+        p.end()
+
+    def mousePressEvent(self, e):
+        self.ctx.scene.set_frame(self._frame_at(e.position().x()))
+
+    def mouseMoveEvent(self, e):
+        if e.buttons() & Qt.MouseButton.LeftButton:
+            self.ctx.scene.set_frame(self._frame_at(e.position().x()))
+
+
+class TimelineEditor(QWidget):
+    def __init__(self, ctx, parent=None):
+        super().__init__(parent)
+        self.ctx = ctx
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._tick)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        h = EditorHeader()
+        h.add(self._btn("●", "Auto Keying (placeholder)", lambda: operators.call("anim.keyframe_insert"), True))
+        h.add(QLabel("  "))
+        h.add(self._btn("⏮", "Jump to Start", lambda: self._jump(ctx.scene.frame_start)))
+        h.add(self._btn("◀◀", "Previous Keyframe (placeholder)", lambda: self._step(-10)))
+        self.play_btn = self._btn("▶", "Play / Pause  (Space)", self.toggle_play)
+        h.add(self.play_btn)
+        h.add(self._btn("▶▶", "Next Keyframe (placeholder)", lambda: self._step(10)))
+        h.add(self._btn("⏭", "Jump to End", lambda: self._jump(ctx.scene.frame_end)))
+        h.add_stretch()
+        h.add(QLabel("Frame"))
+        self.frame = IntField(ctx.scene.frame_current, -100000, 100000)
+        self.frame.setFixedWidth(70)
+        self.frame.valueChanged.connect(lambda v: ctx.scene.set_frame(v))
+        h.add(self.frame)
+        h.add(QLabel("Start"))
+        self.start = IntField(ctx.scene.frame_start, 0, 100000)
+        self.start.setFixedWidth(70)
+        self.start.valueChanged.connect(self._range_changed)
+        h.add(self.start)
+        h.add(QLabel("End"))
+        self.end = IntField(ctx.scene.frame_end, 0, 100000)
+        self.end.setFixedWidth(70)
+        self.end.valueChanged.connect(self._range_changed)
+        h.add(self.end)
+        lay.addWidget(h)
+
+        self.ruler = TimelineRuler(ctx)
+        lay.addWidget(self.ruler, 1)
+        events.subscribe("frame", lambda *_: self._sync())
+        events.subscribe("scene", lambda *_: self._sync())
+
+    def _btn(self, text, tip, fn, checkable=False):
+        b = QToolButton()
+        b.setText(text)
+        b.setToolTip(tip)
+        b.setProperty("flat", True)
+        b.setCheckable(checkable)
+        b.clicked.connect(lambda _=False: fn())
+        return b
+
+    def _sync(self):
+        s = self.ctx.scene
+        for w, v in ((self.frame, s.frame_current), (self.start, s.frame_start), (self.end, s.frame_end)):
+            w.blockSignals(True)
+            w.setValue(v)
+            w.blockSignals(False)
+        self.ruler.update()
+
+    def _range_changed(self, *_):
+        s = self.ctx.scene
+        s.frame_start, s.frame_end = self.start.value(), max(self.start.value() + 1, self.end.value())
+        self.ruler.update()
+
+    def _jump(self, frame):
+        self.ctx.scene.set_frame(frame)
+
+    def _step(self, delta):
+        s = self.ctx.scene
+        s.set_frame(max(s.frame_start, min(s.frame_end, s.frame_current + delta)))
+
+    def toggle_play(self):
+        if self.timer.isActive():
+            self.timer.stop()
+            self.play_btn.setText("▶")
+        else:
+            self.timer.start(int(1000 / max(1, self.ctx.scene.fps)))
+            self.play_btn.setText("⏸")
+
+    def _tick(self):
+        s = self.ctx.scene
+        nxt = s.frame_current + 1
+        if nxt > s.frame_end:
+            nxt = s.frame_start
+        s.set_frame(nxt)
+        for obj in s.objects:
+            for sim in obj.simulations.values():
+                sim.step(s, nxt)   # TODO(impl): solvers advance here

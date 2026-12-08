@@ -1,0 +1,224 @@
+"""MCP tool catalogue: every operator is a tool (decision #45) plus scene/vision tools (#42).
+
+Runs on the Qt UI thread inside the app. Results use MCP content blocks:
+    {"content": [{"type": "text", "text": ...} | {"type": "image", "data": b64, "mimeType": "image/png"}],
+     "isError": bool}
+"""
+
+import base64
+import json
+import os
+
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice
+
+from .. import presets
+from ..core import events, log, operators
+from ..core.context import ctx
+from ..core.mathutils import Vec3
+from ..core.scene import Mesh, Object
+from ..materials.material import Material
+
+GUIDE_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "guides")
+EMPTY_SCHEMA = {"type": "object", "properties": {}}
+
+
+def tool_name(idname: str) -> str:
+    return idname.replace(".", "_")
+
+
+def text(msg, error=False):
+    return {"content": [{"type": "text", "text": msg}], "isError": error}
+
+
+def _png_b64(qimage_or_pixmap):
+    data = QByteArray()
+    buf = QBuffer(data)
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    qimage_or_pixmap.save(buf, "PNG")
+    return base64.b64encode(bytes(data)).decode("ascii")
+
+
+def _summarize(result):
+    if result is None:
+        return "Done."
+    if isinstance(result, Object):
+        o = result
+        return (f"{o.name} ({o.type}) location={list(o.location)} rotation={list(o.rotation)} "
+                f"scale={list(o.scale)}")
+    if isinstance(result, Material):
+        return f"Material {result.name!r} base_color={list(result.base_color)}"
+    if isinstance(result, (list, tuple)):
+        return ", ".join(_summarize(r) for r in result) or "Done."
+    return str(result)
+
+
+def scene_json():
+    s = ctx.scene
+
+    def obj_json(o):
+        d = {
+            "name": o.name,
+            "type": o.type,
+            "location": [round(v, 4) for v in o.location],
+            "rotation_deg": [round(v, 3) for v in o.rotation],
+            "scale": [round(v, 4) for v in o.scale],
+            "visible": o.visible,
+            "selected": o in s.selected,
+        }
+        if isinstance(o.data, Mesh):
+            d["mesh"] = {"verts": len(o.data.verts), "faces": len(o.data.faces)}
+        if o.materials:
+            d["materials"] = [{"name": m.name, "base_color": list(m.base_color), "metallic": m.metallic,
+                               "roughness": m.roughness} for m in o.materials]
+        if o.simulations:
+            d["simulations"] = {k: {"settings": v.settings, "baked": v.baked} for k, v in o.simulations.items()}
+        if o.modifiers:
+            d["modifiers"] = o.modifiers
+        if o.props:
+            d["props"] = {k: v for k, v in o.props.items() if not k.startswith("_")}
+        return d
+
+    return {
+        "units": "metres, Z up, rotations in degrees",
+        "mode": ctx.mode,
+        "shading": ctx.shading,
+        "frame": {"current": s.frame_current, "start": s.frame_start, "end": s.frame_end, "fps": s.fps},
+        "active": s.active.name if s.active else None,
+        "render": {"engine": s.render.engine, "resolution": [s.render.resolution_x, s.render.resolution_y]},
+        "objects": [obj_json(o) for o in s.objects],
+    }
+
+
+class AgentTools:
+    def __init__(self, window):
+        self.window = window
+        self.extra = {
+            "get_scene": ("Return the whole scene as JSON: objects, transforms, materials, simulations, frame range.",
+                          EMPTY_SCHEMA, self._get_scene),
+            "screenshot": ("Return a PNG screenshot of the 3D viewport exactly as the user sees it.",
+                           EMPTY_SCHEMA, self._screenshot),
+            "render_views": ("Return viewport images from several angles (FRONT, RIGHT, TOP, USER) for spatial "
+                             "reasoning. Optionally frame all objects first.",
+                             operators.schema(views={"type": "array", "items": operators.enum(
+                                 "FRONT", "BACK", "RIGHT", "LEFT", "TOP", "BOTTOM", "USER")},
+                                 frame_all=operators.BOOL),
+                             self._render_views),
+            "render_passes": ("Depth / normal / object-ID passes. NOT IMPLEMENTED YET (needs the Vulkan G-buffer).",
+                              EMPTY_SCHEMA, lambda a: text("render_passes: not implemented yet (roadmap Phase 2)", True)),
+            "list_presets": ("List preset recipes (id, name, category, tags, description). Apply with preset_apply.",
+                             EMPTY_SCHEMA, self._list_presets),
+            "list_guides": ("List how-to guides for using App3D.", EMPTY_SCHEMA, self._list_guides),
+            "read_guide": ("Read a guide by id (see list_guides). Start with 'getting_started'.",
+                           operators.schema(["guide"], guide=operators.STRING), self._read_guide),
+        }
+
+    # -- catalogue --------------------------------------------------------------
+    def list(self):
+        tools = []
+        for name, (desc, schema, _) in self.extra.items():
+            tools.append({"name": name, "description": desc, "inputSchema": schema})
+        for op in operators.all_operators():
+            desc = op.description or op.label
+            if op.is_stub:
+                desc += " [NOT IMPLEMENTED YET - placeholder that only logs a message]"
+            if op.destructive:
+                desc += " [Destructive: the user is asked to approve it in the app.]"
+            tools.append({
+                "name": tool_name(op.idname),
+                "description": f"{op.label}. {desc} (operator {op.idname})",
+                "inputSchema": op.params or EMPTY_SCHEMA,
+            })
+        return tools
+
+    # -- dispatch ------------------------------------------------------------------
+    def call(self, name, args):
+        args = args or {}
+        if name in self.extra:
+            try:
+                return self.extra[name][2](args)
+            except Exception as exc:
+                return text(f"{type(exc).__name__}: {exc}", True)
+        op = next((o for o in operators.all_operators() if tool_name(o.idname) == name), None)
+        if op is None:
+            return text(f"Unknown tool {name!r}", True)
+        if op.destructive and not self.window.confirm_agent_action(op, args):
+            log.info(f"Agent request declined: {op.label}")
+            return text(f"The user declined '{op.label}'. Do not retry it; ask the user or try another approach.", True)
+
+        messages = []
+
+        def collect(entry):
+            messages.append(f"[{entry.level}] {entry.message}")
+
+        log.info(f"Agent ▸ {op.label} {json.dumps(args) if args else ''}")
+        events.subscribe("log", collect)
+        try:
+            result = operators.call(op.idname, raise_errors=True, **args)
+        except TypeError as exc:
+            return text(f"Bad arguments for {name}: {exc}. Schema: {json.dumps(op.params or EMPTY_SCHEMA)}", True)
+        except ValueError as exc:
+            return text(str(exc), True)
+        except Exception as exc:   # never let an agent crash the app
+            return text(f"{type(exc).__name__}: {exc}", True)
+        finally:
+            events.unsubscribe("log", collect)
+        out = _summarize(result)
+        if messages:
+            out += "\n" + "\n".join(messages)
+        return text(out, op.is_stub)
+
+    # -- extra tools --------------------------------------------------------------
+    def _get_scene(self, _args):
+        return text(json.dumps(scene_json(), indent=1))
+
+    def _grab(self):
+        vp = self.window.viewport
+        vp.repaint()
+        return vp.grab()
+
+    def _screenshot(self, _args):
+        return {"content": [{"type": "image", "data": _png_b64(self._grab()), "mimeType": "image/png"}],
+                "isError": False}
+
+    def _render_views(self, args):
+        vp = self.window.viewport
+        cam = vp.cam
+        saved = (cam.yaw, cam.pitch, cam.view_name, cam.target.copy(), cam.distance)
+        views = args.get("views") or ["FRONT", "RIGHT", "TOP", "USER"]
+        content = []
+        try:
+            if args.get("frame_all", True):
+                objs = [o for o in ctx.scene.objects if o.visible and not o.props.get("ground")]
+                if objs:
+                    vp.frame_objects(objs)
+            for view in views:
+                if view == "USER":
+                    cam.yaw, cam.pitch, cam.view_name = saved[0], saved[1], saved[2]
+                else:
+                    cam.set_view(view)
+                content.append({"type": "text", "text": f"{view} view:"})
+                content.append({"type": "image", "data": _png_b64(self._grab()), "mimeType": "image/png"})
+        finally:
+            cam.yaw, cam.pitch, cam.view_name, cam.target, cam.distance = saved
+            vp.update()
+        return {"content": content, "isError": False}
+
+    def _list_presets(self, _args):
+        items = [{k: p.get(k) for k in ("id", "name", "category", "tags", "description")}
+                 for p in presets.all_presets()]
+        return text(json.dumps(items, indent=1))
+
+    def _list_guides(self, _args):
+        names = sorted(f[:-3] for f in os.listdir(GUIDE_DIR) if f.endswith(".md"))
+        return text(json.dumps(names))
+
+    def _read_guide(self, args):
+        guide = os.path.basename(args["guide"]).removesuffix(".md")
+        path = os.path.join(GUIDE_DIR, guide + ".md")
+        if not os.path.exists(path):
+            return text(f"No guide {guide!r}. Use list_guides.", True)
+        with open(path, encoding="utf-8") as f:
+            return text(f.read())
+
+
+_ = Vec3  # re-exported for add-ons that build tools

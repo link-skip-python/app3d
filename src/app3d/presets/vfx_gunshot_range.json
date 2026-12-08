@@ -1,0 +1,18 @@
+{
+  "name": "Gunshot Range",
+  "category": "VFX",
+  "tags": ["gun", "ballistics", "fracture", "slow motion", "muzzle flash"],
+  "description": "A gun aimed at a fracturable concrete target, with a key light and a camera framing the shot.",
+  "steps": [
+    {"op": "object.add", "args": {"kind": "GUN", "name": "Gun", "location": [-6, 0, 1.2]}},
+    {"op": "sim.set", "args": {"object": "$last", "sim": "ballistics", "settings": {"fire_frame": 12, "muzzle_velocity": 400.0}}},
+    {"op": "object.add", "args": {"kind": "TARGET", "name": "Target Wall", "location": [4, 0, 1.0]}},
+    {"op": "object.transform_set", "args": {"name": "$last", "rotation": [0, 0, 90]}},
+    {"op": "sim.set", "args": {"object": "$last", "sim": "fracture", "settings": {"material": "Concrete", "piece_count": 80}}},
+    {"op": "material.new", "args": {"object": "$last", "name": "Concrete", "base_color": [0.55, 0.54, 0.5]}},
+    {"op": "object.add", "args": {"kind": "LIGHT_AREA", "name": "Key Light", "location": [-2, -4, 5]}},
+    {"op": "object.add", "args": {"kind": "CAMERA", "name": "Shot Camera", "location": [-1, -7, 1.6]}},
+    {"op": "object.transform_set", "args": {"name": "$last", "rotation": [85, 0, 10]}},
+    {"op": "scene.frame_range_set", "args": {"start": 1, "end": 96, "fps": 24}}
+  ]
+}
