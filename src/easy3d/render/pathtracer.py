@@ -316,6 +316,8 @@ class RenderJob:
         self.params = settings_params(scene, preview=False)
         self.target = self.params[0]
         self.aperture, self.focus = aperture, focus
+        self.denoise = bool(getattr(scene.render, "use_denoising", True))
+        self.denoised = False
         self.samples = 0
         self.rgba = None
         self.done = False
@@ -350,6 +352,11 @@ class RenderJob:
 
     def finish(self):
         global _active_job
+        if not self.done and self.denoise and self.samples > 0 and _owner is self:
+            from . import denoise
+            out = denoise.denoise_current(to_core_settings(self.params, 0, self.aperture, self.focus))
+            if out is not None:
+                self.rgba, self.denoised = out, True
         self.done = True
         if _active_job is self:
             _active_job = None
@@ -359,7 +366,8 @@ class RenderJob:
         return min(1.0, self.samples / max(1, self.target))
 
     def result(self, label="Path Tracer (RT)"):
-        note = f"{self.samples} samples" + (" (stopped)" if self.cancelled else "")
+        note = (f"{self.samples} samples" + (", denoised" if self.denoised else "")
+                + (" (stopped)" if self.cancelled else ""))
         return RenderResult(self.width, self.height, self.rgba, label, self.elapsed_ms, note)
 
 
@@ -401,6 +409,7 @@ class ViewportTracer:
         self.done = False
         self.chunk = 1
         self.rgba = None
+        self.clean = None      # denoised linear RGB of the converged image, or False when not denoised
 
     def frame(self, scene, w, h, view, proj, outline_changed):
         """RGBA bytes for this paint, or the cached image when converged and unchanged."""
@@ -416,7 +425,12 @@ class ViewportTracer:
         if not reset and self.done and not outline_changed and self.rgba is not None:
             return self.rgba
         if reset:
-            self.sig, self.chunk, self.done = sig, 1, False
+            self.sig, self.chunk, self.done, self.clean = sig, 1, False, None
+        if self.done and self.clean:
+            out = self._show(params)
+            if out is not None:
+                self.rgba = out
+                return out
         samples = 0 if self.done else self.chunk
         t0 = time.perf_counter()
         r = device.get().path_trace(w, h, list(view.m), list(proj.m), items, to_core_lights(lights),
@@ -427,7 +441,22 @@ class ViewportTracer:
             self.chunk = max(1, min(64, int(samples * self.FRAME_MS / ms)))
         self.rgba, self.samples, self.target = r["rgba"], r["samples"], params[0]
         self.done = self.samples >= self.target or (r["active_pixels"] == 0 and self.samples > 0)
+        if self.done and self.clean is None:
+            self.clean = False
+            if getattr(scene.render, "use_denoising_viewport", True):
+                from . import denoise
+                d = denoise.denoised_rgb(quality=1)
+                if d is not None and d[:2] == (w, h):
+                    self.clean = d[2]
+                    out = self._show(params)
+                    if out is not None:
+                        self.rgba = out
         return self.rgba
 
+    def _show(self, params):
+        from . import denoise
+        return denoise.show(self.clean, to_core_settings(params, 0, outline=True))
+
     def status(self):
-        return f"{self.samples}/{self.target} samples" + (" (done)" if self.done else "")
+        return f"{self.samples}/{self.target} samples" + (
+            (" (denoised)" if self.clean else " (done)") if self.done else "")

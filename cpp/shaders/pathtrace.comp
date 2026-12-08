@@ -63,13 +63,16 @@ layout(set = 0, binding = 8, std140) uniform Params {
     vec4 dof;             // x: aperture radius (m), y: focus distance, z: orthographic, w: light count
     ivec4 frame;          // x: samples this call, y: max bounces, z: seed, w: outline scale (0 = none)
     vec4 film;            // x: exposure multiplier, y: 1 = AgX, z: transparent, w: indirect clamp (0 = off)
-    vec4 adaptive;        // x: noise threshold (0 = off), y: min samples, z: max samples
+    vec4 adaptive;        // x: noise threshold (0 = off), y: min samples, z: max samples, w: 1 = show `denoised`
 } u;
 layout(set = 0, binding = 9, std430) buffer Stats { uint active_pixels; } stats;
 layout(set = 0, binding = 10) uniform usampler2D idTex;
 layout(set = 0, binding = 11, std430) readonly buffer Mats { Mat mats[]; };
 layout(set = 0, binding = 12, std430) readonly buffer Program { uint words[]; };
 layout(set = 0, binding = 13) uniform sampler2D textures[];
+layout(set = 0, binding = 14, rgba32f) uniform image2D aovAlbedo;   // denoiser guides: first-hit albedo sum
+layout(set = 0, binding = 15, rgba32f) uniform image2D aovNormal;   // and world normal sum
+layout(set = 0, binding = 16, std430) readonly buffer Denoised { float denoised[]; };   // rgb per pixel
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Verts { float v[]; };
 
@@ -1219,9 +1222,15 @@ vec3 direct_light(Surface s, vec3 wo, bool mis, inout uint rng) {
     return Le * f * (w / (pdf_l * sel));
 }
 
+// First-hit guides for the denoiser (Open Image Denoise wants albedo and normal of what the camera
+// sees; mirror-like glass and metal are given white albedo so their reflections are kept).
+vec3 g_albedo, g_normal;
+
 vec3 trace_path(vec3 ro, vec3 rd, inout uint rng, out float alpha) {
     vec3 L = vec3(0.0), thr = vec3(1.0);
     alpha = 1.0;
+    g_albedo = vec3(0.0);
+    g_normal = vec3(0.0);
     int depth = 0;            // scattering events so far
     int passes = 0;           // loop guard
     float last_pdf = 0.0;
@@ -1236,12 +1245,18 @@ vec3 trace_path(vec3 ro, vec3 rd, inout uint rng, out float alpha) {
                 alpha = 0.0;
                 break;
             }
+            if (depth == 0) g_albedo = clamp(env_radiance(rd), 0.0, 1.0);
             float w = 1.0;
             if (depth > 0 && has_env()) w = power_heuristic(last_pdf, env_pdf(rd) * sel);
             L += clamp_indirect(thr * env_radiance(rd) * w, depth);
             break;
         }
         Surface s = surface(h, rd);
+        if (depth == 0) {
+            bool mirror = s.a < 0.01 && (s.metallic > 0.5 || s.transmission > 0.5);
+            g_albedo = mirror ? vec3(1.0) : clamp(mix(s.base, vec3(1.0), s.transmission * (1.0 - s.metallic)), 0.0, 1.0);
+            g_normal = s.n;
+        }
         L += clamp_indirect(thr * s.emission, depth);
         vec3 wo = -rd;
         bool last = depth >= maxb;
@@ -1368,6 +1383,7 @@ void main() {
     if (px.x >= size.x || px.y >= size.y) return;
     vec4 acc = imageLoad(accum, px);
     vec2 ax = imageLoad(aux, px).xy;
+    vec3 galb = vec3(0.0), gnrm = vec3(0.0);
     bool worked = false;
     for (int i = 0; i < u.frame.x; ++i) {
         float n = acc.a;
@@ -1384,16 +1400,24 @@ void main() {
         acc += vec4(c, 1.0);
         float l = luminance(c);
         ax += vec2(l * l, a);
+        galb += g_albedo;
+        gnrm += g_normal;
         worked = true;
     }
     if (worked) {
         imageStore(accum, px, acc);
         imageStore(aux, px, vec4(ax, 0.0, 0.0));
+        imageStore(aovAlbedo, px, imageLoad(aovAlbedo, px) + vec4(galb, 0.0));
+        imageStore(aovNormal, px, imageLoad(aovNormal, px) + vec4(gnrm, 0.0));
         atomicAdd(stats.active_pixels, 1u);
     }
 
     float n = max(acc.a, 1.0);
     vec3 col = acc.rgb / n;
+    if (u.adaptive.w > 0.5) {
+        uint k = uint(px.y * size.x + px.x) * 3u;
+        col = vec3(denoised[k], denoised[k + 1u], denoised[k + 2u]);
+    }
     float alpha = u.film.z > 0.5 ? ax.y / n : 1.0;
     if (u.film.z > 0.5 && alpha > 1e-4) col /= alpha;   // un-premultiply for a straight-alpha image
     col *= u.film.x;

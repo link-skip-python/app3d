@@ -97,6 +97,11 @@ struct PathTraceResult {
     uint32_t active_pixels = 0;       // pixels that still took samples in this call (0 = converged)
 };
 
+struct PathTraceAovs {
+    int width = 0, height = 0, samples = 0;
+    std::vector<float> color, albedo, normal;   // rgb per pixel, top row first
+};
+
 struct ViewportSettings {
     bool show_grid = true;
     bool show_overlays = true;
@@ -156,6 +161,10 @@ public:
                                const std::vector<DrawItem>& items, const std::vector<Light>& lights,
                                const PathTraceSettings& settings, bool reset,
                                const std::vector<PTMaterial>& materials = {});
+    // The accumulated image and the denoiser guides (first-hit albedo, world normal) as averaged
+    // float rgb, and showing a (denoised) float image through the last call's view transform.
+    PathTraceAovs read_aovs();
+    PathTraceResult display(const std::vector<float>& rgb, const PathTraceSettings& settings);
     // Image textures for node programs, by slot (0..4095). RGBA8, top row first; srgb = colour data.
     void set_texture(uint32_t slot, int width, int height, const std::vector<uint8_t>& rgba, bool srgb);
     void remove_texture(uint32_t slot);

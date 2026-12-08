@@ -26,6 +26,7 @@ Git LFS (see `.gitattributes`). They are loaded at runtime, only when the user p
 |---|---|---|---|---|
 | `streamline` | NVIDIA Streamline SDK (`streamline-sdk-v2.14.16.zip`) | 2.14.16 | Streamline: MIT (`license.txt`); DLSS DLLs: NVIDIA RTX SDKs license, redistributable (`bin/x64/*.license.txt`) | `include/`, `lib/x64/sl.interposer.lib`, the DLSS (`sl.dlss`, `nvngx_dlss`) and DLSS Ray Reconstruction (`sl.dlss_d`, `nvngx_dlssd`) runtime DLLs plus `sl.interposer` / `sl.common`, and the DLSS / DLSS-RR programming guides |
 | `fidelityfx` | AMD FidelityFX SDK (`FidelityFX-SDK-v1.1.4.zip`) | 1.1.4 | MIT (`LICENSE.md`) | FFX API headers (`include/ffx_api`) and the prebuilt signed Vulkan DLL (`bin/amd_fidelityfx_vk.dll` + `.lib`) |
+| `oidn` | Intel Open Image Denoise (`oidn-2.5.1.x64.windows.zip`, github.com/RenderKit/oidn releases) | 2.5.1 | Apache-2.0 (`LICENSE.txt`); oneTBB and others in `third-party-programs*.txt` | `include/OpenImageDenoise/`, `bin/` DLLs: core, CPU and CUDA devices, `tbb12.dll`. Loaded at runtime by `cpp/src/denoise.cpp`; nothing links against it |
 
 Not vendored yet: Intel XeSS SDK. NVIDIA's `ngx_dlss_demo` sample was reviewed but is not needed:
 Streamline already ships the DLSS runtime.

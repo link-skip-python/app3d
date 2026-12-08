@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "easy3d/denoise.hpp"
 #include "easy3d/math.hpp"
 #include "easy3d/vk_viewport.hpp"
 
@@ -203,4 +204,61 @@ TEST_CASE("materials: a program can cut out alpha", "[pathtracer][materials]") {
                             Mat4::perspective(30, 2.0, 0.1, 100), {it}, {}, s, true, {m});
     CHECK(r.rgba[(8 * W + 8) * 4 + 3] == 255);   // left: opaque
     CHECK(r.rgba[(8 * W + 24) * 4 + 3] == 0);    // right: cut away
+}
+
+TEST_CASE("denoiser: AOVs, Open Image Denoise and the display pass", "[pathtracer][denoise]") {
+    VulkanViewport* vp = rt_vp();
+    if (!vp) SKIP("no GPU with ray queries");
+    // a grey diffuse floor under a uniform sky, 2 samples: noisy
+    vp->upload_mesh(960, {{-10, -10, 0}, {10, -10, 0}, {10, 10, 0}, {-10, 10, 0}}, {{0, 1, 2, 3}}, 0.0);
+    PTMaterial grey;
+    for (int c = 0; c < 3; ++c) grey.closure[c] = 0.5f;
+    grey.closure[7] = 1.0f;
+    DrawItem it;
+    it.mesh_key = 960;
+    it.object_id = 1;
+    it.material = 0;
+    // a point light makes per-pixel noise (a uniform sky alone would converge too fast)
+    Light l;
+    l.type = static_cast<int>(LightType::Point);
+    l.position = {0, 0, 2};
+    l.power = 300;
+    l.radius = 1.5;
+    const int W = 64, H = 64;
+    PathTraceSettings st = furnace(2, 0.2);
+    st.max_bounces = 2;
+    vp->path_trace(W, H, top_view(), Mat4::perspective(30, 1.0, 0.1, 100), {it}, {l}, st, true, {grey});
+    PathTraceAovs a = vp->read_aovs();
+    REQUIRE(a.color.size() == static_cast<size_t>(W * H * 3));
+    CHECK(a.samples == 2);
+    const size_t mid = (H / 2 * W + W / 2) * 3;
+    CHECK(a.albedo[mid] == Approx(0.5).epsilon(0.01));   // first-hit albedo, linear
+    CHECK(a.normal[mid + 2] == Approx(1.0).epsilon(0.01));
+
+    std::unique_ptr<Denoiser> dn;
+    try {
+        dn = std::make_unique<Denoiser>(EASY3D_OIDN_DIR);
+    } catch (const std::exception& e) {
+        SKIP(std::string("Open Image Denoise unavailable: ") + e.what());
+    }
+    auto rough = [&](const std::vector<float>& img) {   // mean |pixel - right neighbour| in the centre
+        double d = 0;
+        int n = 0;
+        for (int y = 16; y < 48; ++y)
+            for (int x = 16; x < 47; ++x, ++n) d += std::abs(img[(y * W + x) * 3] - img[(y * W + x + 1) * 3]);
+        return d / n;
+    };
+    auto mean = [&](const std::vector<float>& img) {
+        double m = 0;
+        for (size_t i = 0; i < img.size(); i += 3) m += img[i];
+        return m / (img.size() / 3);
+    };
+    std::vector<float> out = dn->denoise(W, H, a.color, a.albedo, a.normal, 2);
+    CHECK(rough(out) < 0.3 * rough(a.color));
+    CHECK(mean(out) == Approx(mean(a.color)).epsilon(0.1));
+    PathTraceResult shown = vp->display(out, st);
+    CHECK(shown.rgba.size() == static_cast<size_t>(W * H * 4));
+    CHECK(shown.samples == 2);
+    CHECK_THROWS(vp->display({1.0f}, st));
+    WARN("denoiser device: " << dn->device());
 }

@@ -1089,7 +1089,10 @@ struct VulkanViewport::Impl {
     std::unordered_map<uint32_t, Image> textures;
     Accel tlas;
     uint32_t tlas_capacity = 0;
-    Image accum, aux, pt_out, env_img, dummy_id;
+    Image accum, aux, pt_out, env_img, dummy_id, aov_alb, aov_nrm;
+    Buffer denoise_buf;
+    PTParams last_pp{};
+    bool last_ids = false;
     int pt_w = 0, pt_h = 0;
     int env_w = 1, env_h = 1;
     bool env_loaded = false;
@@ -1183,6 +1186,9 @@ struct VulkanViewport::Impl {
             {11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, C, nullptr},
             {12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, C, nullptr},
             {13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VulkanViewport::MAX_TEXTURES, C, nullptr},
+            {14, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, C, nullptr},
+            {15, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, C, nullptr},
+            {16, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, C, nullptr},
         }, true);
         pt_layout = make_layout(pt_set_layout, 0, 0);
         VkShaderModule cs = module(pathtrace_comp, sizeof(pathtrace_comp));
@@ -1197,8 +1203,8 @@ struct VulkanViewport::Impl {
         check(r, "vkCreateComputePipelines (path tracer)");
 
         VkDescriptorPoolSize ps[] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1},
-                                     {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3},
-                                     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6},
+                                     {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 5},
+                                     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 7},
                                      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 + VulkanViewport::MAX_TEXTURES},
                                      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}};
         VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -1251,7 +1257,8 @@ struct VulkanViewport::Impl {
         textures.clear();
         vkDestroySampler(device, tex_sampler, nullptr);
         tex_sampler = VK_NULL_HANDLE;
-        for (Image* img : {&accum, &aux, &pt_out, &env_img, &dummy_id}) destroy_image(*img);
+        for (Image* img : {&accum, &aux, &pt_out, &env_img, &dummy_id, &aov_alb, &aov_nrm}) destroy_image(*img);
+        destroy_buffer(denoise_buf);
         vkDestroyPipeline(device, pt_pipeline, nullptr);
         vkDestroyPipelineLayout(device, pt_layout, nullptr);
         vkDestroyDescriptorPool(device, pt_pool, nullptr);
@@ -1393,12 +1400,18 @@ struct VulkanViewport::Impl {
     void ensure_pt_targets(int w, int h) {
         if (w == pt_w && h == pt_h && accum.image) return;
         vkDeviceWaitIdle(device);
-        for (Image* img : {&accum, &aux, &pt_out}) destroy_image(*img);
+        for (Image* img : {&accum, &aux, &pt_out, &aov_alb, &aov_nrm}) destroy_image(*img);
         destroy_buffer(pt_readback);
         const auto storage = VK_IMAGE_USAGE_STORAGE_BIT;
         const auto color = VK_IMAGE_ASPECT_COLOR_BIT;
-        accum = create_image(VK_FORMAT_R32G32B32A32_SFLOAT, storage | VK_IMAGE_USAGE_TRANSFER_DST_BIT, color, w, h);
+        accum = create_image(VK_FORMAT_R32G32B32A32_SFLOAT,
+                             storage | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, color, w, h);
         aux = create_image(VK_FORMAT_R32G32_SFLOAT, storage | VK_IMAGE_USAGE_TRANSFER_DST_BIT, color, w, h);
+        const auto rw = storage | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        aov_alb = create_image(VK_FORMAT_R32G32B32A32_SFLOAT, rw, color, w, h);
+        aov_nrm = create_image(VK_FORMAT_R32G32B32A32_SFLOAT, rw, color, w, h);
+        destroy_buffer(denoise_buf);
+        ensure_host_buffer(denoise_buf, static_cast<VkDeviceSize>(w) * h * 12, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         pt_out = create_image(FMT_OUT, storage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, color, w, h);
         pt_readback = create_buffer(static_cast<VkDeviceSize>(w) * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                     VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT);
@@ -1644,8 +1657,11 @@ struct VulkanViewport::Impl {
         VkDescriptorImageInfo idi{sampler, ids ? id.view : dummy_id.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkDescriptorBufferInfo mb{mat_buf.buffer, 0, VK_WHOLE_SIZE};
         VkDescriptorBufferInfo pb{prog_buf.buffer, 0, VK_WHOLE_SIZE};
+        VkDescriptorImageInfo aa{VK_NULL_HANDLE, aov_alb.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo an{VK_NULL_HANDLE, aov_nrm.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorBufferInfo db{denoise_buf.buffer, 0, VK_WHOLE_SIZE};
 
-        std::array<VkWriteDescriptorSet, 13> w{};
+        std::array<VkWriteDescriptorSet, 16> w{};
         for (uint32_t i = 0; i < w.size(); ++i) {
             w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             w[i].dstSet = pt_set;
@@ -1667,6 +1683,14 @@ struct VulkanViewport::Impl {
         w[11].descriptorType = w[12].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         w[11].pBufferInfo = &mb;
         w[12].pBufferInfo = &pb;
+        w[13].descriptorType = w[14].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;   // bindings 14, 15
+        w[13].dstBinding = 14;
+        w[13].pImageInfo = &aa;
+        w[14].dstBinding = 15;
+        w[14].pImageInfo = &an;
+        w[15].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;                       // binding 16
+        w[15].dstBinding = 16;
+        w[15].pBufferInfo = &db;
         w[6].descriptorType = w[10].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         w[6].pImageInfo = &env;
         w[10].pImageInfo = &idi;
@@ -1718,6 +1742,18 @@ struct VulkanViewport::Impl {
         pp.adaptive[0] = static_cast<float>(std::max(st.adaptive_threshold, 0.0));
         pp.adaptive[1] = static_cast<float>(std::max(st.adaptive_min_samples, 1));
         pp.adaptive[2] = static_cast<float>(max_samples);
+        last_pp = pp;
+        last_ids = ids;
+        PathTraceResult res = dispatch(w, h, pp, ids, reset, instance_count, new_blas);
+        pt_samples += add;
+        res.samples = pt_samples;
+        return res;
+    }
+
+    // Runs the path tracing shader once with `pp` (samples, or only the display when pp.frame[0]
+    // is 0) and reads the RGBA8 image back.
+    PathTraceResult dispatch(int w, int h, const PTParams& pp, bool ids, bool reset, uint32_t instance_count,
+                             const std::vector<GpuMesh*>& new_blas) {
         std::memcpy(pt_ubo.mapped, &pp, sizeof(pp));
         vmaFlushAllocation(allocator, pt_ubo.alloc, 0, VK_WHOLE_SIZE);
         write_pt_descriptors(ids);
@@ -1731,14 +1767,14 @@ struct VulkanViewport::Impl {
         begin();
         if (reset) {
             record_acceleration(instance_count, new_blas);
-            barriers({barrier(accum.image, COLOR, VK_IMAGE_LAYOUT_UNDEFINED, GENERAL, CS, RW, CLEAR, TW),
-                      barrier(aux.image, COLOR, VK_IMAGE_LAYOUT_UNDEFINED, GENERAL, CS, RW, CLEAR, TW)});
             VkClearColorValue zero{};
             VkImageSubresourceRange range{COLOR, 0, 1, 0, 1};
-            vkCmdClearColorImage(cmd, accum.image, GENERAL, &zero, 1, &range);
-            vkCmdClearColorImage(cmd, aux.image, GENERAL, &zero, 1, &range);
-            barriers({barrier(accum.image, COLOR, GENERAL, GENERAL, CLEAR, TW, CS, RW),
-                      barrier(aux.image, COLOR, GENERAL, GENERAL, CLEAR, TW, CS, RW)});
+            for (Image* img : {&accum, &aux, &aov_alb, &aov_nrm})
+                barriers({barrier(img->image, COLOR, VK_IMAGE_LAYOUT_UNDEFINED, GENERAL, CS, RW, CLEAR, TW)});
+            for (Image* img : {&accum, &aux, &aov_alb, &aov_nrm})
+                vkCmdClearColorImage(cmd, img->image, GENERAL, &zero, 1, &range);
+            for (Image* img : {&accum, &aux, &aov_alb, &aov_nrm})
+                barriers({barrier(img->image, COLOR, GENERAL, GENERAL, CLEAR, TW, CS, RW)});
         } else {
             memory_barrier(CS, RW, CS, RW);   // the last call's accumulation is visible to this one
         }
@@ -1761,7 +1797,6 @@ struct VulkanViewport::Impl {
         host_read_barrier(pt_readback.buffer);
         submit_and_wait();
         pt_ready = true;
-        pt_samples += add;
 
         PathTraceResult res;
         vmaInvalidateAllocation(allocator, pt_readback.alloc, 0, VK_WHOLE_SIZE);
@@ -1771,6 +1806,74 @@ struct VulkanViewport::Impl {
         std::memcpy(&res.active_pixels, pt_stats.mapped, 4);
         res.samples = pt_samples;
         return res;
+    }
+
+    // The accumulation so far as float images (rgb per pixel): colour, and the denoiser's
+    // albedo / normal guides, each averaged over the samples.
+    PathTraceAovs read_aovs() {
+        if (!pt_ready || pt_samples <= 0) throw std::runtime_error("nothing path traced yet");
+        const int w = pt_w, h = pt_h;
+        const size_t px = static_cast<size_t>(w) * h;
+        const VkDeviceSize one = px * 16;
+        Buffer staging = create_buffer(one * 3, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                       VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT);
+        constexpr auto COLOR = VK_IMAGE_ASPECT_COLOR_BIT;
+        constexpr auto GENERAL = VK_IMAGE_LAYOUT_GENERAL;
+        constexpr auto CS = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        constexpr auto RW = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        begin();
+        int k = 0;
+        for (Image* img : {&accum, &aov_alb, &aov_nrm}) {
+            barriers({barrier(img->image, COLOR, GENERAL, GENERAL, CS, RW, VK_PIPELINE_STAGE_2_COPY_BIT,
+                              VK_ACCESS_2_TRANSFER_READ_BIT)});
+            VkBufferImageCopy region{};
+            region.bufferOffset = one * k++;
+            region.imageSubresource = {COLOR, 0, 0, 1};
+            region.imageExtent = {static_cast<uint32_t>(w), static_cast<uint32_t>(h), 1};
+            vkCmdCopyImageToBuffer(cmd, img->image, GENERAL, staging.buffer, 1, &region);
+            barriers({barrier(img->image, COLOR, GENERAL, GENERAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                              VK_ACCESS_2_TRANSFER_READ_BIT, CS, RW)});
+        }
+        host_read_barrier(staging.buffer);
+        submit_and_wait();
+        vmaInvalidateAllocation(allocator, staging.alloc, 0, VK_WHOLE_SIZE);
+        const float* src = static_cast<const float*>(staging.mapped);
+        PathTraceAovs out;
+        out.width = w;
+        out.height = h;
+        out.samples = pt_samples;
+        out.color.resize(px * 3);
+        out.albedo.resize(px * 3);
+        out.normal.resize(px * 3);
+        for (size_t i = 0; i < px; ++i) {
+            const float n = std::max(src[i * 4 + 3], 1.0f);
+            for (int c = 0; c < 3; ++c) {
+                out.color[i * 3 + c] = src[i * 4 + c] / n;
+                out.albedo[i * 3 + c] = src[px * 4 + i * 4 + c] / n;
+                out.normal[i * 3 + c] = src[px * 8 + i * 4 + c] / n;
+            }
+        }
+        destroy_buffer(staging);
+        return out;
+    }
+
+    // Shows `rgb` (e.g. denoised read_aovs().color) through the view transform, film settings
+    // and selection outline of the last path_trace call. Adds no samples.
+    PathTraceResult display(const std::vector<float>& rgb, const PathTraceSettings& st) {
+        if (!pt_ready) throw std::runtime_error("nothing path traced yet");
+        const size_t n = static_cast<size_t>(pt_w) * pt_h * 3;
+        if (rgb.size() != n) throw std::invalid_argument("display needs width*height*3 floats");
+        std::memcpy(denoise_buf.mapped, rgb.data(), n * 4);
+        vmaFlushAllocation(allocator, denoise_buf.alloc, 0, VK_WHOLE_SIZE);
+        PTParams pp = last_pp;
+        pp.frame[0] = 0;
+        pp.adaptive[3] = 1.0f;
+        pp.film[0] = static_cast<float>(std::exp2(st.exposure));
+        pp.film[1] = st.view_transform == 1 ? 1.0f : 0.0f;
+        pp.film[2] = st.transparent ? 1.0f : 0.0f;
+        const bool ids = last_ids && st.outline;
+        if (!ids) pp.frame[3] = 0;
+        return dispatch(pt_w, pt_h, pp, ids, false, 0, {});
     }
 
     // -- meshes ------------------------------------------------------------------------------------
@@ -1934,6 +2037,16 @@ PathTraceResult VulkanViewport::path_trace(int width, int height, const Mat4& vi
                                            const std::vector<PTMaterial>& materials) {
     std::lock_guard lock(impl_->mutex);
     return impl_->path_trace(width, height, view, proj, items, lights, settings, reset, materials);
+}
+
+PathTraceAovs VulkanViewport::read_aovs() {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->read_aovs();
+}
+
+PathTraceResult VulkanViewport::display(const std::vector<float>& rgb, const PathTraceSettings& settings) {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->display(rgb, settings);
 }
 
 void VulkanViewport::set_texture(uint32_t slot, int width, int height, const std::vector<uint8_t>& rgba, bool srgb) {

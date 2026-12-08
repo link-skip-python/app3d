@@ -65,6 +65,7 @@ endif()
 
 # --- Engine code shared by the module and the tests ------------------------------------------------
 add_library(easy3d_engine STATIC
+    cpp/src/denoise.cpp
     cpp/src/hdr.cpp
     cpp/src/ktx2.cpp
     cpp/src/math.cpp
@@ -75,6 +76,7 @@ add_library(easy3d_engine STATIC
 add_dependencies(easy3d_engine easy3d_shaders)
 target_include_directories(easy3d_engine PUBLIC cpp/include PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_link_libraries(easy3d_engine PUBLIC easy3d_vk PRIVATE easy3d_basisu)
+target_include_directories(easy3d_engine SYSTEM PRIVATE ${TP}/oidn/include)   # header only: the DLL loads at runtime
 set_target_properties(easy3d_engine PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 if(MSVC)
@@ -103,6 +105,7 @@ if(EASY3D_BUILD_TESTS)
         ${TP}/catch2/catch_amalgamated.cpp)
     target_include_directories(easy3d_tests SYSTEM PRIVATE ${TP}/catch2)
     target_link_libraries(easy3d_tests PRIVATE easy3d_engine)
+    target_compile_definitions(easy3d_tests PRIVATE EASY3D_OIDN_DIR="${TP}/oidn/bin")
     add_test(NAME easy3d_tests COMMAND easy3d_tests --reporter console)
     set_tests_properties(easy3d_tests PROPERTIES SKIP_RETURN_CODE 4)
 endif()

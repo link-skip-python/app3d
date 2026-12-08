@@ -7,6 +7,7 @@
 #include <tuple>
 #include <vector>
 
+#include "easy3d/denoise.hpp"
 #include "easy3d/ktx2.hpp"
 #include "easy3d/math.hpp"
 #include "easy3d/mesh.hpp"
@@ -213,6 +214,38 @@ PYBIND11_MODULE(_core, m) {
         },
         py::arg("data"), "Decode a KTX2 (Basis Universal) texture to RGBA8: {width, height, srgb, rgba}.");
 
+    auto floats = [](const py::object& o, size_t n, const char* what) {
+        std::string s = o.cast<std::string>();
+        if (s.size() != n * 4) throw py::value_error(std::string(what) + " needs width*height*3 float32 values");
+        std::vector<float> v(n);
+        std::memcpy(v.data(), s.data(), s.size());
+        return v;
+    };
+    auto float_bytes = [](const std::vector<float>& v) {
+        return py::bytes(reinterpret_cast<const char*>(v.data()), v.size() * sizeof(float));
+    };
+
+    py::class_<Denoiser>(m, "Denoiser", "Intel Open Image Denoise, loaded from a folder at runtime.")
+        .def(py::init<const std::string&>(), py::arg("folder"))
+        .def_property_readonly("device", &Denoiser::device)
+        .def("denoise",
+             [floats, float_bytes](const Denoiser& d, int w, int h, const py::bytes& color, const py::object& albedo,
+                                   const py::object& normal, int quality) {
+                 const size_t n = static_cast<size_t>(w) * h * 3;
+                 std::vector<float> c = floats(color, n, "color"), a, nr;
+                 if (!albedo.is_none()) a = floats(albedo, n, "albedo");
+                 if (!normal.is_none()) nr = floats(normal, n, "normal");
+                 std::vector<float> out;
+                 {
+                     py::gil_scoped_release release;
+                     out = d.denoise(w, h, c, a, nr, quality);
+                 }
+                 return float_bytes(out);
+             },
+             py::arg("width"), py::arg("height"), py::arg("color"), py::arg("albedo") = py::none(),
+             py::arg("normal") = py::none(), py::arg("quality") = 2,
+             "float32 rgb bytes in and out. quality: 0 fast, 1 balanced, 2 high.");
+
     py::class_<Light>(m, "Light", "A light for the path tracer, in Blender's units.")
         .def(py::init<>())
         .def_readwrite("type", &Light::type, "0 point, 1 sun, 2 spot, 3 area")
@@ -356,6 +389,37 @@ PYBIND11_MODULE(_core, m) {
                  vp.set_environment(w, h, rgb);
              },
              py::arg("width"), py::arg("height"), py::arg("rgb"))
+        .def("read_aovs",
+             [float_bytes](VulkanViewport& vp) {
+                 PathTraceAovs a;
+                 {
+                     py::gil_scoped_release release;
+                     a = vp.read_aovs();
+                 }
+                 py::dict d;
+                 d["width"] = a.width;
+                 d["height"] = a.height;
+                 d["samples"] = a.samples;
+                 d["color"] = float_bytes(a.color);
+                 d["albedo"] = float_bytes(a.albedo);
+                 d["normal"] = float_bytes(a.normal);
+                 return d;
+             },
+             "The path tracer's accumulation as float32 rgb bytes: {width, height, samples, color, albedo, normal}.")
+        .def("display",
+             [](VulkanViewport& vp, const py::bytes& rgb, const PathTraceSettings& settings) {
+                 std::string s = rgb;
+                 std::vector<float> v(s.size() / 4);
+                 std::memcpy(v.data(), s.data(), v.size() * 4);
+                 PathTraceResult r;
+                 {
+                     py::gil_scoped_release release;
+                     r = vp.display(v, settings);
+                 }
+                 return py::bytes(reinterpret_cast<const char*>(r.rgba.data()), r.rgba.size());
+             },
+             py::arg("rgb"), py::arg("settings"),
+             "RGBA8 bytes of a float32 rgb image (e.g. denoised) through the view transform and film settings.")
         .def("set_texture",
              [](VulkanViewport& vp, uint32_t slot, int w, int h, const py::bytes& rgba, bool srgb) {
                  std::string s = rgba;

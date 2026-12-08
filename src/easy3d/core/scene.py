@@ -86,6 +86,8 @@ class RenderSettings:
         self.preview_samples = 512       # Rendered viewport shading
         self.use_adaptive = True         # stop pixels whose noise is below the threshold
         self.adaptive_threshold = 0.01
+        self.use_denoising = True        # final render: Open Image Denoise when available
+        self.use_denoising_viewport = True   # Rendered viewport, once it has converged
         self.max_bounces = 8
         self.clamp_indirect = 10.0       # 0 = off; tames fireflies
         self.film_transparent = False

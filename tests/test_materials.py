@@ -338,3 +338,39 @@ def test_checker_material_renders_both_colours(ctx):
     reds = sum(1 for p in px if p[0] > 200 and p[2] < 40)
     blues = sum(1 for p in px if p[2] > 200 and p[0] < 40)
     assert reds > 200 and blues > 200
+
+
+def _roughness(rgba, w):
+    g = rgba[1::4]
+    return sum(abs(g[i] - g[i + 1]) for i in range(len(g) - 1) if (i + 1) % w) / len(g)
+
+
+@rt
+@pytest.mark.skipif(not __import__("easy3d.render.denoise", fromlist=["x"]).available(),
+                    reason="Open Image Denoise not available")
+def test_final_render_is_denoised(ctx):
+    for o in list(ctx.scene.objects):
+        if o.type in ("MESH", "LIGHT"):
+            ctx.scene.unlink(o)
+    operators.call("object.add", kind="PLANE")
+    ctx.scene.active.scale = Vec3(4, 4, 1)
+    operators.call("object.add", kind="UV_SPHERE", location=[0, 0, 1])
+    operators.call("object.add", kind="LIGHT_AREA", location=[1, -1, 3])
+    ctx.scene.world.color = (0.05, 0.05, 0.05)
+    ctx.scene.render.view_transform = "Standard"
+    ctx.scene.render.exposure = -2.0
+    ctx.scene.render.samples = 2
+    ctx.scene.render.use_adaptive = False
+    view = Mat4.look_at(Vec3(0, -4, 2), Vec3(0, 0, 0.5), Vec3(0, 0, 1))
+    proj = Mat4.perspective(40, 1.0, 0.1, 100)
+    eng = pathtracer.PathTracerEngine()
+    ctx.scene.render.use_denoising = False
+    noisy = eng.render(ctx.scene, view, proj, 96, 96)
+    ctx.scene.render.use_denoising = True
+    clean = eng.render(ctx.scene, view, proj, 96, 96)
+    assert "denoised" in clean.message and "denoised" not in noisy.message
+    assert _roughness(clean.rgba, 96) < 0.6 * _roughness(noisy.rgba, 96)
+    ctx.scene.render.samples = 256
+    reference = eng.render(ctx.scene, view, proj, 96, 96)
+    mean = lambda b: sum(b[1::4]) / (len(b) / 4)
+    assert abs(mean(clean.rgba) - mean(reference.rgba)) < 0.05 * mean(reference.rgba)   # 2 spp + OIDN ~ converged
