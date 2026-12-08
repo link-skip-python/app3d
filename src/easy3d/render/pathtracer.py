@@ -24,7 +24,7 @@ from ..core.mathutils import Mat4, Vec3
 from ..core.native import core
 from ..core.scene import Mesh
 from ..materials import compiler
-from . import device, textures
+from . import device, textures, volumes
 from .engine import RenderEngine, RenderResult, register
 
 HELPERS = {"CAMERA", "LIGHT", "EMPTY", "FORCE_FIELD", "SPEAKER"}
@@ -78,7 +78,7 @@ def compiled_material(mat, mesh=None):
     sig = repr(mat.to_dict())
     entry = _compiled.get(id(mat))
     if entry is None or entry[0] != sig or entry[1] is not mat:
-        comp = compiler.compile_material(mat, textures.slot)
+        comp = compiler.compile_material(mat, textures.slot, grid_slot=volumes.slot)
         if comp.error:
             log.warn(f"Material {mat.name}: {comp.error}; rendering its flat values")
         entry = (sig, mat, comp)
@@ -90,7 +90,7 @@ def compiled_material(mat, mesh=None):
         key = (id(mat), bounds)
         entry = _compiled.get(key)
         if entry is None or entry[0] != sig:
-            entry = (sig, mat, compiler.compile_material(mat, textures.slot, bounds))
+            entry = (sig, mat, compiler.compile_material(mat, textures.slot, bounds, grid_slot=volumes.slot))
             _compiled[key] = entry
         comp = entry[2]
     return comp

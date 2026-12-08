@@ -15,6 +15,7 @@ from easy3d.core.undo import stack
 from easy3d.materials import compiler, library
 from easy3d.materials.material import Material
 from easy3d.render import pathtracer, textures
+from easy3d.render.volumes import available as volumes_available
 
 
 def _decode(program):
@@ -437,3 +438,84 @@ def test_fog_scatters_light(ctx):
     centre = res.rgba[(24 * 48 + 24) * 4]
     corner = res.rgba[(2 * 48 + 2) * 4]
     assert centre > 40 and corner < 5   # lit fog in the middle, black sky around
+
+
+# -- OpenVDB volumes -----------------------------------------------------------------------------
+SMOKE_VDB = os.path.join(os.path.dirname(__file__), "..", "assets", "volumes", "openvdb", "fire.vdb")
+vdb_sample = pytest.mark.skipif(not os.path.isfile(SMOKE_VDB) or not volumes_available(),
+                                reason="OpenVDB samples or the native core missing")
+
+
+def test_grids_fill_the_volume_layout():
+    mat = Material("v")
+    t = mat.node_tree
+    out = next(n for n in t.nodes if n.type.idname == "material_output")
+    for link in [l for l in t.links if l.to_node is out]:
+        t.links.remove(link)
+    vol = t.add_node("principled_volume")
+    vol.values.update({"density_grid": "a.vdb#density", "emission_grid": "a.vdb#temperature", "Density": 2.0})
+    t.link(vol, 0, out, 1)
+
+    class G:
+        def __init__(self, slot, mx):
+            self.slot, self.max_value = slot, mx
+            self.box_min, self.box_max = (-0.5, -0.5, -0.5), (15.5, 31.5, 7.5)
+
+    calls = []
+
+    def grid_slot(ref, like=None):
+        calls.append((ref, like))
+        return G(3, 4.0) if ref.endswith("density") else G(5, 2000.0)
+
+    v = compiler.volume_of(mat, grid_slot)
+    assert len(v) == 24 and v[7] == 3.0
+    assert v[12:15] == [-0.5, -0.5, -0.5] and v[16:19] == [15.5, 31.5, 7.5]
+    assert v[15] == 3.0 and v[19] == 5.0 and v[20] == 4.0 and v[21] == pytest.approx(1 / 2000)
+    assert calls[1][1] is not None   # the emission grid is resampled onto the density block
+    # without a GPU (no slots) the volume stays homogeneous
+    v = compiler.volume_of(mat, lambda ref, like=None: None)
+    assert v[15] == -1.0 and v[19] == -1.0
+
+
+def test_vdb_transform_decomposition():
+    from easy3d.io.vdb_io import _decompose
+    from easy3d.core.mathutils import Mat4
+    m = Mat4.compose(Vec3(1, 2, 3), Vec3(30, -20, 45), Vec3(0.1, 0.1, 0.1)).m
+    loc, rot, scale = _decompose(m)
+    assert tuple(loc) == pytest.approx((1, 2, 3))
+    assert tuple(rot) == pytest.approx((30, -20, 45))
+    assert tuple(scale) == pytest.approx((0.1, 0.1, 0.1))
+
+
+@vdb_sample
+def test_import_vdb(ctx):
+    name = operators.call("wm.import_vdb", filepath=SMOKE_VDB, raise_errors=True)
+    obj = ctx.scene.active
+    assert obj.name == name and len(obj.data.faces) == 6
+    assert obj.rotation.x == pytest.approx(90)              # Y up -> Z up
+    vol = next(n for n in obj.material().node_tree.nodes if n.type.idname == "principled_volume")
+    assert vol.values["density_grid"].endswith("#density")
+    assert vol.values["emission_grid"].endswith("#temperature")   # fire.vdb has one: it glows
+    with pytest.raises(ValueError):
+        operators.call("wm.import_vdb", filepath=SMOKE_VDB, grid="nope", raise_errors=True)
+
+
+@rt
+@vdb_sample
+def test_vdb_renders(ctx):
+    for o in list(ctx.scene.objects):
+        if o.type in ("MESH", "LIGHT"):
+            ctx.scene.unlink(o)
+    operators.call("wm.import_vdb", filepath=SMOKE_VDB, raise_errors=True)
+    obj = ctx.scene.active
+    comp = pathtracer.compiled_material(obj.material())
+    assert comp.volume[15] >= 0 and comp.volume[19] >= 0       # density + emission grids on the GPU
+    m = obj.matrix_world().m
+    c = [sum(m[r * 4 + k] * x for k, x in enumerate((7.0, 60.0, 27.0, 1.0))) for r in range(3)]   # mid-grid
+    ctx.scene.world.color = (0, 0, 0)
+    r = ctx.scene.render
+    r.view_transform, r.samples, r.use_denoising = "Standard", 16, False
+    view = Mat4.look_at(Vec3(c[0], c[1] - 150, c[2]), Vec3(*c), Vec3(0, 0, 1))
+    res = pathtracer.PathTracerEngine().render(ctx.scene, view, Mat4.perspective(40, 1.0, 0.1, 1000), 48, 48)
+    lit = sum(1 for i in range(0, len(res.rgba), 4) if res.rgba[i] > 30)
+    assert lit > 48 * 48 // 20   # the flames glow against the black sky

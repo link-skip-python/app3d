@@ -68,6 +68,7 @@ add_library(easy3d_engine STATIC
     cpp/src/denoise.cpp
     cpp/src/hdr.cpp
     cpp/src/ktx2.cpp
+    cpp/src/vdb.cpp
     cpp/src/math.cpp
     cpp/src/mesh.cpp
     cpp/src/render_engine.cpp
@@ -101,11 +102,12 @@ if(EASY3D_BUILD_TESTS)
     add_executable(easy3d_tests
         cpp/tests/test_math.cpp
         cpp/tests/test_vk_viewport.cpp
-        cpp/tests/test_pathtracer.cpp cpp/tests/test_materials.cpp
+        cpp/tests/test_pathtracer.cpp cpp/tests/test_materials.cpp cpp/tests/test_vdb.cpp
         ${TP}/catch2/catch_amalgamated.cpp)
     target_include_directories(easy3d_tests SYSTEM PRIVATE ${TP}/catch2)
     target_link_libraries(easy3d_tests PRIVATE easy3d_engine)
-    target_compile_definitions(easy3d_tests PRIVATE EASY3D_OIDN_DIR="${TP}/oidn/bin")
+    target_compile_definitions(easy3d_tests PRIVATE EASY3D_OIDN_DIR="${TP}/oidn/bin"
+                                                    EASY3D_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME easy3d_tests COMMAND easy3d_tests --reporter console)
     set_tests_properties(easy3d_tests PROPERTIES SKIP_RETURN_CODE 4)
 endif()

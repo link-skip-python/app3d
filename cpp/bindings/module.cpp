@@ -9,6 +9,7 @@
 
 #include "easy3d/denoise.hpp"
 #include "easy3d/ktx2.hpp"
+#include "easy3d/vdb.hpp"
 #include "easy3d/math.hpp"
 #include "easy3d/mesh.hpp"
 #include "easy3d/render_engine.hpp"
@@ -214,6 +215,63 @@ PYBIND11_MODULE(_core, m) {
         },
         py::arg("data"), "Decode a KTX2 (Basis Universal) texture to RGBA8: {width, height, srgb, rgba}.");
 
+    m.def(
+        "vdb_grids",
+        [](const std::string& path) {
+            std::vector<VdbGridInfo> grids;
+            {
+                py::gil_scoped_release release;
+                grids = vdb_grids(path);
+            }
+            py::list out;
+            for (const auto& g : grids) {
+                py::dict d;
+                d["name"] = g.name;
+                d["type"] = g.type;
+                d["readable"] = g.readable;
+                out.append(d);
+            }
+            return out;
+        },
+        py::arg("path"), "Grids of an OpenVDB file: [{name, type, readable}].");
+    m.def(
+        "read_vdb",
+        [](const std::string& path, const std::string& grid, int max_resolution, const py::object& like) {
+            VdbVolume v, box;
+            if (!like.is_none()) {   // resample onto another grid's block
+                auto d = like.cast<py::dict>();
+                auto mn = d["index_min"].cast<std::vector<int>>(), mx = d["index_max"].cast<std::vector<int>>();
+                if (mn.size() != 3 || mx.size() != 3) throw py::value_error("like needs index_min / index_max");
+                std::copy(mn.begin(), mn.end(), box.index_min.begin());
+                std::copy(mx.begin(), mx.end(), box.index_max.begin());
+                box.step = d["step"].cast<int>();
+            }
+            {
+                py::gil_scoped_release release;
+                v = like.is_none() ? read_vdb(path, grid, max_resolution) : read_vdb_like(path, grid, box);
+            }
+            py::dict d;
+            d["name"] = v.name;
+            d["nx"] = v.nx;
+            d["ny"] = v.ny;
+            d["nz"] = v.nz;
+            d["index_min"] = py::make_tuple(v.index_min[0], v.index_min[1], v.index_min[2]);
+            d["index_max"] = py::make_tuple(v.index_max[0], v.index_max[1], v.index_max[2]);
+            d["step"] = v.step;
+            d["index_to_world"] = std::vector<double>(v.index_to_world.begin(), v.index_to_world.end());
+            d["max_value"] = v.max_value;
+            d["background"] = v.background;
+            d["leaf_count"] = v.leaf_count;
+            d["tile_count"] = v.tile_count;
+            d["values"] = py::bytes(reinterpret_cast<const char*>(v.values.data()), v.values.size() * sizeof(float));
+            return d;
+        },
+        py::arg("path"), py::arg("grid") = "", py::arg("max_resolution") = 256, py::arg("like") = py::none(),
+        "Load a float grid of an OpenVDB file as a dense block (x fastest), downsampled by an integer step so no "
+        "axis exceeds max_resolution: {name, nx, ny, nz, index_min, index_max, step, index_to_world (row-major), "
+        "max_value, background, leaf_count, tile_count, values (float32 bytes)}. like: the result of another read: "
+        "resample onto its block (index_min, index_max, step).");
+
     auto floats = [](const py::object& o, size_t n, const char* what) {
         std::string s = o.cast<std::string>();
         if (s.size() != n * 4) throw py::value_error(std::string(what) + " needs width*height*3 float32 values");
@@ -363,8 +421,8 @@ PYBIND11_MODULE(_core, m) {
                      m.alpha_program = t[2].cast<bool>();
                      if (t.size() == 4 && !t[3].is_none()) {
                          auto vol = t[3].cast<std::vector<float>>();
-                         if (vol.size() != 12) throw py::value_error("volume needs 12 floats");
-                         std::copy(vol.begin(), vol.end(), m.volume.begin());
+                         if (vol.size() != 12 && vol.size() != 24) throw py::value_error("volume needs 24 floats");
+                         std::copy(vol.begin(), vol.end(), m.volume.begin());   // 12: homogeneous only
                      }
                      mats.push_back(std::move(m));
                  }
@@ -437,6 +495,18 @@ PYBIND11_MODULE(_core, m) {
              py::arg("slot"), py::arg("width"), py::arg("height"), py::arg("rgba"), py::arg("srgb") = true,
              "Image texture for material programs: RGBA8 bytes, top row first. srgb = colour data.")
         .def("remove_texture", &VulkanViewport::remove_texture, py::arg("slot"))
+        .def("set_volume_grid",
+             [](VulkanViewport& vp, uint32_t slot, int nx, int ny, int nz, const py::bytes& values) {
+                 std::string s = values;
+                 std::vector<float> v(s.size() / 4);
+                 std::memcpy(v.data(), s.data(), v.size() * 4);
+                 py::gil_scoped_release release;
+                 vp.set_volume_grid(slot, nx, ny, nz, v);
+             },
+             py::arg("slot"), py::arg("nx"), py::arg("ny"), py::arg("nz"), py::arg("values"),
+             "Volume grid for volume materials: float32 bytes, x fastest.")
+        .def("remove_volume_grid", &VulkanViewport::remove_volume_grid, py::arg("slot"))
+        .def_property_readonly_static("max_grids", [](py::object) { return VulkanViewport::MAX_GRIDS; })
         .def_property_readonly_static("max_textures", [](py::object) { return VulkanViewport::MAX_TEXTURES; })
         .def("clear_environment", &VulkanViewport::clear_environment)
         .def_property_readonly("has_environment", &VulkanViewport::has_environment);

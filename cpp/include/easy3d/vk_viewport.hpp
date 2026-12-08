@@ -52,9 +52,12 @@ struct PTMaterial {
                                   1.0f, 0.2f, 0.1f, 0.05f, 0, 0.03f, 0, 0, 0, 0, 0, 0};
     std::vector<uint32_t> program;   // 8 words per instruction; empty = flat closure
     bool alpha_program = false;      // the program computes alpha (textured cut-outs)
-    // Homogeneous volume inside the mesh: scattering rgb (1/m), anisotropy g, absorption rgb (1/m),
-    // flags (1 = has a volume, 2 = no surface: the mesh only bounds the volume), emission rgb, -.
-    std::array<float, 12> volume{};
+    // Volume inside the mesh: scattering rgb (1/m), anisotropy g | absorption rgb (1/m), flags (1 = has
+    // a volume, 2 = no surface: the mesh only bounds it) | emission rgb, - | grid box min (object
+    // space), density grid slot (-1 = homogeneous) | grid box max, emission grid slot (-1 = none) |
+    // density majorant (the grid's max value), emission grid scale, -, -. Coefficients are per unit
+    // density; grids (set_volume_grid) multiply them.
+    std::array<float, 24> volume{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 1, 1, 1, -1, 1, 1, 0, 0};
 };
 
 enum class LightType : int { Point = 0, Sun = 1, Spot = 2, Area = 3 };
@@ -173,6 +176,11 @@ public:
     void set_texture(uint32_t slot, int width, int height, const std::vector<uint8_t>& rgba, bool srgb);
     void remove_texture(uint32_t slot);
     static constexpr uint32_t MAX_TEXTURES = 4096;
+    // Volume grids (OpenVDB density, temperature...): a dense nx*ny*nz block, x fastest, sampled
+    // trilinearly inside the material's grid box.
+    void set_volume_grid(uint32_t slot, int nx, int ny, int nz, const std::vector<float>& values);
+    void remove_volume_grid(uint32_t slot);
+    static constexpr uint32_t MAX_GRIDS = 64;
     // Equirectangular HDRI (linear RGB, width*height*3 floats, top row first), importance sampled.
     void set_environment(int width, int height, const std::vector<float>& rgb);
     void load_environment(const std::string& hdr_path);   // Radiance .hdr

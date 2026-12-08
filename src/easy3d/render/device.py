@@ -43,8 +43,9 @@ def lost():
     global _vp
     _vp = None
     _meshes.clear()
-    from . import textures
+    from . import textures, volumes
     textures.forget()
+    volumes.forget()
 
 
 def mesh_key(mesh):

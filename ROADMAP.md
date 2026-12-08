@@ -178,7 +178,7 @@ F3 search, presets and agents all go through the same path.
 - [x] Volumes: OpenVDB explosion / fire / smoke / cloud samples, CC-BY-4.0 (`assets/volumes`)
 - [ ] Particles: Kenney Particle Pack (CC0); the zip must be downloaded by hand, then `fetch_vfx.py particles`
 - [x] glTF with EXT_meshopt_compression + KHR_mesh_quantization (via gltfpack) + KHR_texture_basisu (vendored Basis Universal transcoder, `cpp/src/ktx2.cpp`) + EXT_texture_webp; Radiance `.hdr`
-- [ ] Importers still to do: ASF/AMC → rig, OpenVDB → volume rendering (Phase 4)
+- [ ] Importers still to do: ASF/AMC → rig
 - [ ] Asset browser panel (thumbnails, search over the manifests, drag into the scene, CREDITS for CC-BY)
 
 ### Phase 3: Usable tool
@@ -211,7 +211,8 @@ F3 search, presets and agents all go through the same path.
 - [x] Layered Principled BSDF: clear coat, metal, rough glass (pbrt-v4 microfacet dielectric, TIR), dielectric specular with F0 from the IOR, Lambert or random-walk subsurface scattering (Chiang albedo inversion, chromatic σt with throughput-weighted channel sampling, as in Cycles). Furnace tests: clear glass and white SSS return the sky within 5%
 - [x] Material operators for agents: `material.set_surface`, `material.nodes` / `node_add` / `node_set` / `node_link` / `node_remove`, `material.image`, `material.library_search` / `library_apply` (2,600+ CC0 texture sets). Properties panel: transmission / subsurface / coat / emission panels, Image… and Library… buttons
 - [x] Homogeneous volumes: Principled Volume / Volume Scatter / Volume Absorption (+ Add / Mix, Emission) on the Material Output's Volume socket, Cycles' coefficients. Fog bounds (no surface) or glass with absorption; distance sampling with throughput-weighted channels, Henyey-Greenstein phase + NEE, shadow-ray transmittance summed over boundary crossings, volume emission. Tests: Beer-Lambert slab (camera + shadow rays, chromatic), scattering furnace. `material.set_volume` for agents
-- [ ] Heterogeneous volumes from OpenVDB files (density grids), nested media; motion blur
+- [x] Heterogeneous volumes from OpenVDB: own reader (`cpp/src/vdb.cpp`, format 222+, float / half trees, Blosc-LZ4, mask compression; no OpenVDB dependency), dense blocks box-filtered to ≤256³ as R16F 3D textures (64 slots). Delta tracking against a majorant with chromatic null collisions, ratio-tracked shadow rays, emission grids (flame / temperature) resampled onto the density block. `wm.import_vdb` makes a box-bounded volume object with the file's index→world transform (Y up → Z up)
+- [ ] Nested media (priorities), ZIP-compressed VDBs; motion blur
 - [x] Many-light sampling: NEE picks a light per vertex by its estimated contribution there (power / d², spot cone, area side, receiver orientation; the HDRI by its mean irradiance), MIS uses the same probabilities. Test: 1 near + 40 far lamps exact at 4 spp
 - [ ] ReSTIR (spatiotemporal reservoir reuse) and a light BVH for thousands of lights (past 64 lights the pick is uniform); solid-angle sampling for big area lights
 - [x] Golden-image tests (decision #89): `tests/golden/*.png` (glass / metal / SSS, checker texture, diffuse + area light), mean and outlier tolerances; `EASY3D_UPDATE_GOLDEN=1` rewrites them

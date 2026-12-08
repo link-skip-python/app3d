@@ -97,6 +97,23 @@ def import_usd(ctx, filepath=None):
     return _import(ctx, filepath, "usd", "Import USD")
 
 
+@operator("wm.import_vdb", "Import OpenVDB (.vdb)",
+          "Add a volume object (smoke, fire, clouds) from an OpenVDB file: a box bounding the grid with a "
+          "Principled Volume material reading its density grid; a flame / temperature grid (emission_grid "
+          "'auto') makes it glow. Rendered by the path tracer. Simulation files are usually Y up.",
+          params=schema(["filepath"], filepath=PATH,
+                        grid=described(STRING, "density grid name (default 'density', else the first float grid)"),
+                        emission_grid=described(STRING, "'auto', a grid name, or '' for none"),
+                        density=described({"type": "number"}, "density multiplier (default 1)"),
+                        emission_strength={"type": "number"},
+                        y_up=described(BOOL, "convert Y-up files to Z-up (default true)")))
+def import_vdb(ctx, filepath, grid="density", emission_grid="auto", density=1.0, emission_strength=None, y_up=True):
+    from . import vdb_io
+    obj = vdb_io.load(ctx, filepath, grid, emission_grid or None, density, emission_strength, y_up)
+    log.info(f"Imported {obj.name} from {os.path.basename(filepath)}")
+    return obj.name
+
+
 @operator("wm.export_obj", "Export Wavefront (.obj)", "Write mesh objects to OBJ (+ .mtl), Y up.",
           undo=False, params=schema(filepath=PATH, selected_only=SEL))
 def export_obj(ctx, filepath=None, selected_only=False):

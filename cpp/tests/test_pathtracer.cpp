@@ -320,10 +320,24 @@ void upload_box(VulkanViewport& vp, uint64_t key, Vec3 lo, Vec3 hi) {
 }
 
 PTMaterial fog(Vec3 scatter, Vec3 absorb, double g = 0.0) {
-    PTMaterial m;
-    m.volume = {static_cast<float>(scatter.x), static_cast<float>(scatter.y), static_cast<float>(scatter.z),
-                static_cast<float>(g), static_cast<float>(absorb.x), static_cast<float>(absorb.y),
-                static_cast<float>(absorb.z), 3.0f, 0, 0, 0, 0};
+    PTMaterial m;   // the grid fields keep their defaults: homogeneous
+    const float v[8] = {static_cast<float>(scatter.x), static_cast<float>(scatter.y), static_cast<float>(scatter.z),
+                        static_cast<float>(g), static_cast<float>(absorb.x), static_cast<float>(absorb.y),
+                        static_cast<float>(absorb.z), 3.0f};
+    std::copy(v, v + 8, m.volume.begin());
+    return m;
+}
+
+// The same medium scaled by density grid `slot` covering the object-space box lo..hi.
+PTMaterial gridded(PTMaterial m, uint32_t slot, Vec3 lo, Vec3 hi, float majorant) {
+    m.volume[12] = static_cast<float>(lo.x);
+    m.volume[13] = static_cast<float>(lo.y);
+    m.volume[14] = static_cast<float>(lo.z);
+    m.volume[15] = static_cast<float>(slot);
+    m.volume[16] = static_cast<float>(hi.x);
+    m.volume[17] = static_cast<float>(hi.y);
+    m.volume[18] = static_cast<float>(hi.z);
+    m.volume[20] = majorant;
     return m;
 }
 }  // namespace
@@ -385,4 +399,50 @@ TEST_CASE("path tracer: a scattering-only medium under a uniform sky is invisibl
     // with absorption the box goes dark
     auto r = vp->path_trace(32, 32, view, proj, {box}, {}, s, true, {fog({1, 1, 1}, {2, 2, 2})});
     CHECK(centre_linear(r, 32, 32, 3) < 0.25);
+}
+
+TEST_CASE("path tracer: density grids (delta and ratio tracking)", "[pathtracer][volume]") {
+    VulkanViewport* vp = rt_viewport();
+    if (!vp) SKIP("no Vulkan device with ray queries");
+    vp->clear_environment();
+    std::vector<DrawItem> items;
+    Mat4 view, proj;
+    floor_scene(*vp, items, view, proj, {0.5, 0.5, 0.5});
+    upload_box(*vp, 903, {-10, -10, 1}, {10, 10, 2});
+    DrawItem slab;
+    slab.mesh_key = 903;
+    slab.object_id = 2;
+    slab.material = 0;
+    items.push_back(slab);
+    Light sun;
+    sun.type = static_cast<int>(LightType::Sun);
+    sun.direction = {0, 0, -1};
+    sun.power = 2.0;
+    PathTraceSettings s = standard(512);
+    s.max_bounces = 0;
+    const double kPi = 3.14159265358979;
+    const double base = srgb_to_linear(0.5) / kPi * 2.0;
+
+    // a constant 0.5 grid with coefficient 1.4 = the homogeneous 0.7 slab
+    vp->set_volume_grid(0, 4, 4, 4, std::vector<float>(64, 0.5f));
+    auto r = vp->path_trace(48, 48, view, proj, items, {sun}, s, true,
+                            {gridded(fog({0, 0, 0}, {1.4, 1.4, 1.4}), 0, {-10, -10, 1}, {10, 10, 2}, 0.5f)});
+    CHECK(centre_linear(r, 48, 48, 3) == Approx(base * std::exp(-1.4)).epsilon(0.08));
+
+    // left half empty, right half dense: the floor is lit and visible only on the left
+    std::vector<float> half(64 * 4 * 4);
+    for (size_t i = 0; i < half.size(); ++i) half[i] = (i % 64) >= 32 ? 3.0f : 0.0f;   // x >= 0 dense
+    vp->set_volume_grid(1, 64, 4, 4, half);
+    r = vp->path_trace(48, 48, view, proj, items, {sun}, s, true,
+                       {gridded(fog({0, 0, 0}, {2, 2, 2}), 1, {-10, -10, 1}, {10, 10, 2}, 3.0f)});
+    // the camera looks down with +x to the right: columns left of the centre see the empty half
+    double left = 0, right = 0;
+    for (int y = 20; y < 28; ++y) {
+        left += pixel_linear(r, 48, 6, y);    // x ~ -0.7 m in the slab: 2+ texels from the split
+        right += pixel_linear(r, 48, 42, y);
+    }
+    CHECK(left / 8 == Approx(base).epsilon(0.08));
+    CHECK(right / 8 < base * 0.01);
+    vp->remove_volume_grid(0);
+    vp->remove_volume_grid(1);
 }

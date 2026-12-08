@@ -772,8 +772,25 @@ def _volume_terms(node, links, depth=0):
     raise CompileError(f"{node.type.label} is not a volume shader")
 
 
-def volume_of(mat):
-    """The 12 floats of a material's homogeneous volume (see PTMaterial::volume), or None.
+def _find_grid_node(node, links, depth=0):
+    """The Principled Volume node of a volume sub-tree that names grids, if any."""
+    if depth > 16:
+        return None
+    if node.type.idname == "principled_volume":
+        return node if node.values.get("density_grid") or node.values.get("emission_grid") else None
+    for k in range(len(node.type.inputs)):
+        src = links.get((node.id, k))
+        if src is not None and src[0].type.outputs and src[0].type.outputs[0][1] == "shader":
+            found = _find_grid_node(src[0], links, depth + 1)
+            if found is not None:
+                return found
+    return None
+
+
+def volume_of(mat, grid_slot=None):
+    """The 24 floats of a material's volume (see PTMaterial::volume), or None. Grids named on a
+    Principled Volume node (``density_grid`` / ``emission_grid``: "file.vdb#name") are looked up with
+    `grid_slot(ref)` -> render.volumes.Grid or None; without one the volume is homogeneous.
     Raises CompileError for trees the path tracer cannot represent."""
     tree = getattr(mat, "node_tree", None) if mat is not None and getattr(mat, "use_nodes", True) else None
     if tree is None:
@@ -787,10 +804,27 @@ def volume_of(mat):
         return None
     ss, sa, em, g = _volume_terms(src[0], links)
     flags = 1.0 + (2.0 if (out.id, 0) not in links else 0.0)
-    return [*ss, max(-0.99, min(0.99, g)), *sa, flags, *em, 0.0]
+    vol = [*ss, max(-0.99, min(0.99, g)), *sa, flags, *em, 0.0,
+           0.0, 0.0, 0.0, -1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 0.0, 0.0]
+    node = _find_grid_node(src[0], links)
+    if node is not None and grid_slot is not None:
+        dens = grid_slot(node.values["density_grid"]) if node.values.get("density_grid") else None
+        emis = None
+        if dens is not None and node.values.get("emission_grid"):
+            emis = grid_slot(node.values["emission_grid"], like=dens)   # resampled onto the density block
+        # Grids need a density grid (it bounds the medium) and a mesh that is only their bounds.
+        if dens is not None and flags >= 3.0:
+            vol[12:15] = dens.box_min
+            vol[16:19] = dens.box_max
+            vol[15] = float(dens.slot)
+            vol[20] = max(dens.max_value, 1e-6)
+            if emis is not None:
+                vol[19] = float(emis.slot)
+                vol[21] = 1.0 / emis.max_value if emis.max_value > 0 else 1.0
+    return vol
 
 
-def compile_material(mat, texture_slot=None, bounds=None):
+def compile_material(mat, texture_slot=None, bounds=None, grid_slot=None):
     """Compile `mat` for the path tracer. Never raises: a tree that cannot be compiled falls back
     to the flat values (``error`` says why). `texture_slot(path, srgb)` -> slot or None loads
     images; `bounds` = (min xyz, size xyz) of the mesh for Generated coordinates."""
@@ -798,7 +832,7 @@ def compile_material(mat, texture_slot=None, bounds=None):
     if mat is None or not getattr(mat, "use_nodes", True) or mat.node_tree is None:
         return Compiled(flat)
     try:
-        volume = volume_of(mat)
+        volume = volume_of(mat, grid_slot)
         vol_error = None
     except CompileError as exc:
         volume, vol_error = None, str(exc)

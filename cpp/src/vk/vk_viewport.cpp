@@ -171,9 +171,9 @@ static_assert(sizeof(PTInst) == 16);
 struct PTMat {   // std430
     float closure[24];
     uint32_t prog[4];   // x: first instruction, y: count, z: 1 = program computes alpha
-    float volume[12];   // see PTMaterial::volume
+    float volume[24];   // see PTMaterial::volume
 };
-static_assert(sizeof(PTMat) == 160);
+static_assert(sizeof(PTMat) == 208);
 
 struct PTLight {   // std430
     float pos_type[4];
@@ -1089,6 +1089,8 @@ struct VulkanViewport::Impl {
     Buffer pt_ubo, pt_stats, inst_buf, light_buf, env_data, tlas_instances, scratch, pt_readback, mat_buf, prog_buf;
     VkSampler tex_sampler = VK_NULL_HANDLE;
     std::unordered_map<uint32_t, Image> textures;
+    std::unordered_map<uint32_t, Image> grids;   // volume grids, binding 17
+    VkSampler grid_sampler = VK_NULL_HANDLE;
     Accel tlas;
     uint32_t tlas_capacity = 0;
     Image accum, aux, pt_out, env_img, dummy_id, aov_alb, aov_nrm;
@@ -1192,6 +1194,7 @@ struct VulkanViewport::Impl {
             {14, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, C, nullptr},
             {15, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, C, nullptr},
             {16, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, C, nullptr},
+            {17, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VulkanViewport::MAX_GRIDS, C, nullptr},
         }, true);
         pt_layout = make_layout(pt_set_layout, 0, 0);
         VkShaderModule cs = module(pathtrace_comp, sizeof(pathtrace_comp));
@@ -1208,7 +1211,8 @@ struct VulkanViewport::Impl {
         VkDescriptorPoolSize ps[] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1},
                                      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 5},
                                      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 7},
-                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 + VulkanViewport::MAX_TEXTURES},
+                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                      2 + VulkanViewport::MAX_TEXTURES + VulkanViewport::MAX_GRIDS},
                                      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}};
         VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         pci.maxSets = 1;
@@ -1228,6 +1232,10 @@ struct VulkanViewport::Impl {
         check(vkCreateSampler(device, &sci, nullptr, &env_sampler), "vkCreateSampler (environment)");
         sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;   // image textures tile
         check(vkCreateSampler(device, &sci, nullptr, &tex_sampler), "vkCreateSampler (textures)");
+        // Grids are only sampled inside their box (delta / ratio tracking are clipped to it); clamping
+        // to the edge keeps the outer half-texel from fading towards a border value.
+        sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        check(vkCreateSampler(device, &sci, nullptr, &grid_sampler), "vkCreateSampler (volume grids)");
 
         const auto host = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
         pt_ubo = create_buffer(sizeof(PTParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host);
@@ -1258,8 +1266,12 @@ struct VulkanViewport::Impl {
             destroy_buffer(*b);
         for (auto& [slot, img] : textures) destroy_image(img);
         textures.clear();
+        for (auto& [slot, img] : grids) destroy_image(img);
+        grids.clear();
         vkDestroySampler(device, tex_sampler, nullptr);
         tex_sampler = VK_NULL_HANDLE;
+        vkDestroySampler(device, grid_sampler, nullptr);
+        grid_sampler = VK_NULL_HANDLE;
         for (Image* img : {&accum, &aux, &pt_out, &env_img, &dummy_id, &aov_alb, &aov_nrm}) destroy_image(*img);
         destroy_buffer(denoise_buf);
         vkDestroyPipeline(device, pt_pipeline, nullptr);
@@ -1328,6 +1340,81 @@ struct VulkanViewport::Impl {
         // The descriptor stays stale: partially bound, and no material refers to the slot any more.
         destroy_image(found->second);
         textures.erase(found);
+        pt_ready = false;
+    }
+
+    // -- volume grids ----------------------------------------------------------------------------
+    void set_volume_grid(uint32_t slot, int nx, int ny, int nz, const std::vector<float>& values) {
+        if (!rt) throw std::runtime_error("the path tracer needs hardware ray tracing");
+        if (slot >= VulkanViewport::MAX_GRIDS) throw std::invalid_argument("volume grid slot out of range");
+        if (nx <= 0 || ny <= 0 || nz <= 0 || nx > 2048 || ny > 2048 || nz > 2048)
+            throw std::invalid_argument("bad volume grid size");
+        const size_t count = static_cast<size_t>(nx) * ny * nz;
+        if (values.size() != count) throw std::invalid_argument("volume grid needs nx*ny*nz floats");
+        // Half floats: linear filtering of R16F is guaranteed, R32F's is not.
+        Buffer staging = create_buffer(count * 2, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                       VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                                           VMA_ALLOCATION_CREATE_MAPPED_BIT);
+        auto* dst = static_cast<uint16_t*>(staging.mapped);
+        for (size_t i = 0; i < count; ++i) dst[i] = float_to_half(values[i]);
+        vmaFlushAllocation(allocator, staging.alloc, 0, VK_WHOLE_SIZE);
+        vkDeviceWaitIdle(device);
+        auto found = grids.find(slot);
+        if (found != grids.end()) destroy_image(found->second);
+        Image img;
+        VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ici.imageType = VK_IMAGE_TYPE_3D;
+        ici.format = VK_FORMAT_R16_SFLOAT;
+        ici.extent = {static_cast<uint32_t>(nx), static_cast<uint32_t>(ny), static_cast<uint32_t>(nz)};
+        ici.mipLevels = 1;
+        ici.arrayLayers = 1;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VmaAllocationCreateInfo aci{};
+        aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        check(vmaCreateImage(allocator, &ici, &aci, &img.image, &img.alloc, nullptr), "vmaCreateImage (volume grid)");
+        VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vci.image = img.image;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_3D;
+        vci.format = VK_FORMAT_R16_SFLOAT;
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        check(vkCreateImageView(device, &vci, nullptr, &img.view), "vkCreateImageView (volume grid)");
+        constexpr auto COLOR = VK_IMAGE_ASPECT_COLOR_BIT;
+        begin();
+        barriers({barrier(img.image, COLOR, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                          VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_2_COPY_BIT,
+                          VK_ACCESS_2_TRANSFER_WRITE_BIT)});
+        VkBufferImageCopy region{};
+        region.imageSubresource = {COLOR, 0, 0, 1};
+        region.imageExtent = ici.extent;
+        vkCmdCopyBufferToImage(cmd, staging.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        barriers({barrier(img.image, COLOR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                          VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                          VK_ACCESS_2_SHADER_SAMPLED_READ_BIT)});
+        submit_and_wait();
+        destroy_buffer(staging);
+        grids[slot] = img;
+        VkDescriptorImageInfo ii{grid_sampler, img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet wd{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        wd.dstSet = pt_set;
+        wd.dstBinding = 17;
+        wd.dstArrayElement = slot;
+        wd.descriptorCount = 1;
+        wd.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        wd.pImageInfo = &ii;
+        vkUpdateDescriptorSets(device, 1, &wd, 0, nullptr);
+        pt_ready = false;
+    }
+
+    void remove_volume_grid(uint32_t slot) {
+        auto found = grids.find(slot);
+        if (found == grids.end()) return;
+        vkDeviceWaitIdle(device);
+        destroy_image(found->second);
+        grids.erase(found);
         pt_ready = false;
     }
 
@@ -2079,6 +2166,16 @@ void VulkanViewport::set_texture(uint32_t slot, int width, int height, const std
 void VulkanViewport::remove_texture(uint32_t slot) {
     std::lock_guard lock(impl_->mutex);
     impl_->remove_texture(slot);
+}
+
+void VulkanViewport::set_volume_grid(uint32_t slot, int nx, int ny, int nz, const std::vector<float>& values) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->set_volume_grid(slot, nx, ny, nz, values);
+}
+
+void VulkanViewport::remove_volume_grid(uint32_t slot) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->remove_volume_grid(slot);
 }
 
 void VulkanViewport::set_environment(int width, int height, const std::vector<float>& rgb) {
