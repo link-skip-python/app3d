@@ -101,11 +101,21 @@ def add(ctx, kind="CUBE", name=None, location=None):
         obj = Object(label.replace(" ", ""), "MESH", primitives.make_placeholder(label))
     elif kind == "CAMERA":
         obj = Object("Camera", "CAMERA")
-        obj.props.update(lens=50.0, sensor=36.0, clip_start=0.1, clip_end=1000.0)
+        obj.props.update(lens=50.0, sensor=36.0, clip_start=0.1, clip_end=1000.0,
+                         dof=False, fstop=2.8, focus_distance=10.0)
     elif kind in lights:
         obj = Object(lights[kind], "LIGHT")
         obj.props.update(light_type=lights[kind], power=1000.0 if kind != "LIGHT_SUN" else 3.0,
                          color=(1.0, 1.0, 1.0))
+        # Path tracer shape (Blender defaults): soft-shadow radius, sun angle, spot cone, area size
+        if kind == "LIGHT_SUN":
+            obj.props.update(angle=0.526)
+        elif kind == "LIGHT_AREA":
+            obj.props.update(size=1.0, size_y=1.0)
+        else:
+            obj.props.update(radius=0.1)
+        if kind == "LIGHT_SPOT":
+            obj.props.update(spot_size=45.0, spot_blend=0.15)
     elif kind == "EMPTY":
         obj = Object("Empty", "EMPTY")
     elif kind == "FORCE_FIELD":

@@ -160,7 +160,7 @@ F3 search, presets and agents all go through the same path.
 - [ ] Render thread (rendering is synchronous on the UI thread for now, GIL released)
 - [ ] C++ half-edge mesh
 - [x] Material Preview: GGX/Lambert PBR (metallic, roughness, emission) with a procedural studio sky and ACES tone mapping
-- [ ] HDRI files for Material Preview (needs EXR/HDR loading), matcap option for Solid
+- [ ] HDRI files for Material Preview (the `.hdr` loader exists now, Phase 4), matcap option for Solid
 - [ ] Gizmo / edit wire drawn on the GPU (still QPainter)
 - [x] Anti-aliasing: supersampling (3x3, 2x2 on 4K viewports) with a box-filter resolve pass; `EASY3D_SSAA` overrides
 - [ ] TAA (cheaper AA once there is motion-vector output)
@@ -187,16 +187,27 @@ F3 search, presets and agents all go through the same path.
 - [x] Import / export: OBJ (+MTL), glTF 2.0 (.glb/.gltf; reads the gltfpack-compressed library), USD. Y-up ↔ Z-up, transforms kept, seams welded
 - [x] Autosave (Preferences, default 2 min) + crash recovery prompt at the next start
 - [x] Crash logs: Python errors and native crashes (faulthandler) → redacted reports; dev builds offer to file them as GitHub issues with your `gh` login
-- [x] Tests: pytest (43: undo, files, formats, autosave, crash, offscreen UI flows), Catch2 (math, mesh, headless Vulkan render / pick / depth)
+- [x] Tests: pytest (43 at the time: undo, files, formats, autosave, crash, offscreen UI flows), Catch2 (math, mesh, headless Vulkan render / pick / depth)
 - [x] GitHub Actions: Windows, Python tests + C++ build + Catch2 on lavapipe + module build
 - [ ] FBX and STL import / export (still stubs)
 - [ ] Textures on import (glTF / USD image maps) once materials have image textures
 - [ ] Golden-image render tests (decision #89, with the path tracer in Phase 4)
 
 ### Phase 4: Path tracer
-Hardware RT pipeline · Principled BSDF · node→GLSL compiler · lights + HDRI + ReSTIR · progressive
-adaptive sampling · OIDN/NRD · DLSS/RR/FSR/XeSS options · volumes, SSS, motion blur, DoF ·
-golden-image tests.
+- [x] Hardware ray tracing via `VK_KHR_ray_query` in one compute shader (`cpp/shaders/pathtrace.comp`): a BLAS per uploaded mesh (built lazily, shared with the viewport's vertex buffers), TLAS rebuilt on change. Chosen over a raygen/hit/miss pipeline: no shader binding table, same hardware traversal; SER-style reordering can come later if profiling asks for it
+- [x] Principled BSDF subset: Lambert + GGX (metallic / roughness, Schlick Fresnel, height-correlated Smith, visible-normal sampling), emission, alpha as stochastic transparency (shadow rays too)
+- [x] Lights in Blender units: point / spot (soft radius, cone + blend), sun (angle), area (rectangle). NEE + BSDF sampling with MIS
+- [x] HDRI world from Radiance `.hdr` (`cpp/src/hdr.cpp`), Blender's equirect mapping + rotation, importance sampled (CDF over a 3x3-dilated luminance so the bilinear fringe of the sun is sampled too: 472 → 1 fireflies on a test scene)
+- [x] Progressive + adaptive sampling; Rendered viewport refines while idle and restarts on any change (raster pass keeps picking and the selection outline); F12 renders progressively in a window (Stop, Save Image) from the scene camera
+- [x] Thin-lens depth of field from camera props (`dof`, `fstop`, `focus_distance`); tent pixel filter; Russian roulette; indirect clamp
+- [x] AgX (default) / Standard view transforms, exposure, transparent film
+- [x] Tests: radiometry against closed forms (uniform sky, Lambert albedo, inverse square, sun, area form factor, HDRI), HDR decode, sampling tables; skipped without ray queries. Python: lights / settings / camera / engine / HDRI
+- [ ] Denoising: OIDN (CPU/GPU) and NRD; DLSS-RR / FSR / XeSS upscaling options
+- [ ] Shader node → GLSL compiler (image textures, node graphs); currently the flat Principled values
+- [ ] Transmission / glass, SSS, volumes (the OpenVDB library), motion blur
+- [ ] ReSTIR / many-light sampling (lights are picked uniformly); solid-angle sampling for big area lights
+- [ ] Golden-image tests (decision #89)
+- [ ] Render passes / EXR output from the path tracer; render on a worker thread
 
 ### Phase 5: Modeling
 Extrude/inset/bevel, subdivide/merge/fill, booleans (manifold) · modifier stack · geometry nodes

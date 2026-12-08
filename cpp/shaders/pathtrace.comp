@@ -1,0 +1,673 @@
+#version 460
+// Progressive path tracer (Phase 4): a compute shader that traces with ray queries
+// (VK_KHR_ray_query) against a TLAS of per-mesh BLASes.
+//
+// * Principled BSDF subset: Lambert diffuse + GGX specular (metallic / roughness workflow,
+//   Schlick Fresnel, height-correlated Smith, visible-normal sampling), emission, alpha
+//   (stochastic, also in shadow rays).
+// * Lights: point / spot (spheres with a radius), sun (cone with an angle), area (rectangle),
+//   HDRI environment with importance sampling. Next-event estimation and BSDF sampling are
+//   combined with multiple importance sampling (power heuristic).
+// * Thin-lens depth of field, tent pixel filter, Russian roulette, indirect clamping,
+//   adaptive sampling (pixels stop once their noise estimate is below the threshold).
+// * Output: running sum in an RGBA32F image (a = sample count) plus AgX or Standard view
+//   transform, dithering and the selection outline into an RGBA8 image.
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+const float PI = 3.14159265358979;
+const float INF = 1e30;
+
+struct Inst {
+    uvec2 vaddr;       // device address of the mesh's vertices (pos3 normal3, 3 per triangle)
+    uint id_bits;      // object id | flags << 24
+    float alpha;
+    vec4 color_metal;  // linear base colour, metallic
+    vec4 emis_rough;   // linear emission (already * strength), roughness
+};
+
+struct Light {
+    vec4 pos_type;     // xyz position, w: 0 point, 1 sun, 2 spot, 3 area
+    vec4 dir;          // xyz unit direction the light points to
+    vec4 color;        // point/spot: intensity, sun: irradiance, area: radiance
+    vec4 params;       // point/spot: x radius; spot: y cos(half angle), z blend width; sun: x cos, y 1 - cos; area: x area
+    vec4 axis_u;       // area: half extents
+    vec4 axis_v;
+};
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+layout(set = 0, binding = 1, rgba32f) uniform image2D accum;    // rgb: radiance sum, a: samples
+layout(set = 0, binding = 2, rg32f) uniform image2D aux;        // x: luminance^2 sum, y: alpha sum
+layout(set = 0, binding = 3, rgba8) uniform writeonly image2D outImg;
+layout(set = 0, binding = 4, std430) readonly buffer Insts { Inst insts[]; };
+layout(set = 0, binding = 5, std430) readonly buffer Lights { Light lights[]; };
+layout(set = 0, binding = 6) uniform sampler2D envTex;
+layout(set = 0, binding = 7, std430) readonly buffer EnvData { float envData[]; };   // marginal, conditional, pdf
+layout(set = 0, binding = 8, std140) uniform Params {
+    mat4 inv_view_proj;   // OpenGL clip space -> world
+    mat4 cam_to_world;
+    vec4 world;           // rgb: uniform world radiance (no HDRI), w: HDRI strength
+    vec4 env;             // x: has HDRI, y: rotation (rad), z: width, w: height
+    vec4 dof;             // x: aperture radius (m), y: focus distance, z: orthographic, w: light count
+    ivec4 frame;          // x: samples this call, y: max bounces, z: seed, w: outline scale (0 = none)
+    vec4 film;            // x: exposure multiplier, y: 1 = AgX, z: transparent, w: indirect clamp (0 = off)
+    vec4 adaptive;        // x: noise threshold (0 = off), y: min samples, z: max samples
+} u;
+layout(set = 0, binding = 9, std430) buffer Stats { uint active_pixels; } stats;
+layout(set = 0, binding = 10) uniform usampler2D idTex;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Verts { float v[]; };
+
+// -- random numbers -----------------------------------------------------------------------------
+uint pcg(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+float rnd(inout uint s) {
+    s = pcg(s);
+    return float(s >> 8) * (1.0 / 16777216.0);
+}
+vec2 rnd2(inout uint s) { return vec2(rnd(s), rnd(s)); }
+
+float luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+// -- geometry helpers ---------------------------------------------------------------------------
+// Robust ray origin offset (Waechter & Binder, Ray Tracing Gems ch. 6).
+vec3 offset_ray(vec3 p, vec3 n) {
+    const float origin = 1.0 / 32.0, float_scale = 1.0 / 65536.0, int_scale = 256.0;
+    ivec3 of = ivec3(int_scale * n);
+    vec3 pi = vec3(intBitsToFloat(floatBitsToInt(p.x) + (p.x < 0.0 ? -of.x : of.x)),
+                   intBitsToFloat(floatBitsToInt(p.y) + (p.y < 0.0 ? -of.y : of.y)),
+                   intBitsToFloat(floatBitsToInt(p.z) + (p.z < 0.0 ? -of.z : of.z)));
+    return vec3(abs(p.x) < origin ? p.x + float_scale * n.x : pi.x,
+                abs(p.y) < origin ? p.y + float_scale * n.y : pi.y,
+                abs(p.z) < origin ? p.z + float_scale * n.z : pi.z);
+}
+
+void onb(vec3 n, out vec3 t, out vec3 b) {   // Duff et al. 2017
+    float s = n.z >= 0.0 ? 1.0 : -1.0;
+    float a = -1.0 / (s + n.z);
+    float c = n.x * n.y * a;
+    t = vec3(1.0 + s * n.x * n.x * a, s * c, -s * n.x);
+    b = vec3(c, s + n.y * n.y * a, -n.y);
+}
+
+vec3 sample_cone(vec3 axis, float one_minus_cosmax, vec2 r) {
+    float om = r.x * one_minus_cosmax;            // 1 - cos(theta), precise for tiny cones
+    float cos_t = 1.0 - om;
+    float sin_t = sqrt(max(0.0, om * (2.0 - om)));
+    float phi = 2.0 * PI * r.y;
+    vec3 t, b;
+    onb(axis, t, b);
+    return normalize(t * (cos(phi) * sin_t) + b * (sin(phi) * sin_t) + axis * cos_t);
+}
+
+vec2 concentric_disk(vec2 r) {
+    vec2 o = 2.0 * r - 1.0;
+    if (o.x == 0.0 && o.y == 0.0) return vec2(0.0);
+    float rad, th;
+    if (abs(o.x) > abs(o.y)) {
+        rad = o.x;
+        th = (PI / 4.0) * (o.y / o.x);
+    } else {
+        rad = o.y;
+        th = (PI / 2.0) - (PI / 4.0) * (o.x / o.y);
+    }
+    return rad * vec2(cos(th), sin(th));
+}
+
+float tent(float x) {   // [0,1) -> [-1,1], triangle filter 2 px wide
+    return x < 0.5 ? sqrt(2.0 * x) - 1.0 : 1.0 - sqrt(2.0 - 2.0 * x);
+}
+
+float power_heuristic(float a, float b) {
+    float a2 = a * a;
+    return a2 / max(a2 + b * b, 1e-30);
+}
+
+// -- tracing ------------------------------------------------------------------------------------
+struct Hit {
+    float t;
+    uint inst;
+    uint prim;
+    vec2 bary;
+    mat4x3 o2w;
+    mat4x3 w2o;
+};
+
+bool alpha_pass(uint ii, inout uint rng) {
+    float a = insts[ii].alpha;
+    return a >= 1.0 || rnd(rng) < a;
+}
+
+bool trace(vec3 o, vec3 d, inout uint rng, out Hit h) {
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, tlas, gl_RayFlagsNoneEXT, 0xFF, o, 0.0, d, INF);
+    while (rayQueryProceedEXT(q)) {
+        if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
+            alpha_pass(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false)), rng))
+            rayQueryConfirmIntersectionEXT(q);
+    }
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) return false;
+    h.t = rayQueryGetIntersectionTEXT(q, true);
+    h.inst = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
+    h.prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
+    h.bary = rayQueryGetIntersectionBarycentricsEXT(q, true);
+    h.o2w = rayQueryGetIntersectionObjectToWorldEXT(q, true);
+    h.w2o = rayQueryGetIntersectionWorldToObjectEXT(q, true);
+    return true;
+}
+
+bool occluded(vec3 o, vec3 d, float tmax, inout uint rng) {
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, tlas, gl_RayFlagsTerminateOnFirstHitEXT, 0xFF, o, 0.0, d, tmax);
+    while (rayQueryProceedEXT(q)) {
+        if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
+            alpha_pass(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false)), rng))
+            rayQueryConfirmIntersectionEXT(q);
+    }
+    return rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+// -- surfaces -----------------------------------------------------------------------------------
+struct Surface {
+    vec3 p;
+    vec3 ng;          // geometric normal, facing the incoming ray
+    vec3 n;           // shading normal, same side as ng
+    vec3 base;
+    float metallic;
+    float a;          // GGX alpha
+    vec3 emission;
+};
+
+vec3 vtx(Verts vs, uint i) { return vec3(vs.v[i], vs.v[i + 1u], vs.v[i + 2u]); }
+
+Surface surface(Hit h, vec3 rd) {
+    Inst I = insts[h.inst];
+    Verts vs = Verts(I.vaddr);
+    uint b = h.prim * 18u;
+    vec3 p0 = vtx(vs, b), n0 = vtx(vs, b + 3u);
+    vec3 p1 = vtx(vs, b + 6u), n1 = vtx(vs, b + 9u);
+    vec3 p2 = vtx(vs, b + 12u), n2 = vtx(vs, b + 15u);
+    float w0 = 1.0 - h.bary.x - h.bary.y;
+    Surface s;
+    s.p = h.o2w * vec4(p0 * w0 + p1 * h.bary.x + p2 * h.bary.y, 1.0);
+    mat3 nm = transpose(mat3(h.w2o));
+    vec3 ng = nm * cross(p1 - p0, p2 - p0);
+    vec3 n = nm * (n0 * w0 + n1 * h.bary.x + n2 * h.bary.y);
+    n = dot(n, n) > 1e-20 ? normalize(n) : vec3(0.0, 0.0, 1.0);
+    ng = dot(ng, ng) > 1e-30 ? normalize(ng) : n;
+    if (dot(ng, rd) > 0.0) ng = -ng;   // two-sided
+    if (dot(n, ng) < 0.0) n = -n;
+    // Keep the shading normal visible from the viewer, or smooth low-poly meshes get black spots.
+    vec3 wo = -rd;
+    float nv = dot(n, wo);
+    if (nv < 0.01) n = normalize(n + wo * (0.01 - nv));
+    s.ng = ng;
+    s.n = n;
+    s.base = I.color_metal.rgb;
+    s.metallic = clamp(I.color_metal.a, 0.0, 1.0);
+    float r = clamp(I.emis_rough.a, 0.0, 1.0);
+    s.a = max(r * r, 0.0016);
+    s.emission = I.emis_rough.rgb;
+    return s;
+}
+
+// -- BSDF ---------------------------------------------------------------------------------------
+vec3 fresnel(vec3 f0, float c) {
+    float m = clamp(1.0 - c, 0.0, 1.0);
+    float m2 = m * m;
+    return f0 + (1.0 - f0) * (m2 * m2 * m);
+}
+float ggx_d(float noh, float a2) {
+    float d = noh * noh * (a2 - 1.0) + 1.0;
+    return a2 / (PI * d * d);
+}
+float smith_g1(float c, float a2) { return 2.0 * c / (c + sqrt(a2 + (1.0 - a2) * c * c)); }
+float smith_vis(float nov, float nol, float a2) {   // G2 / (4 nov nol), height correlated
+    float gv = nol * sqrt(nov * nov * (1.0 - a2) + a2);
+    float gl = nov * sqrt(nol * nol * (1.0 - a2) + a2);
+    return 0.5 / max(gv + gl, 1e-12);
+}
+
+float spec_prob(Surface s, float nov) {
+    vec3 f0 = mix(vec3(0.04), s.base, s.metallic);
+    float ws = luminance(fresnel(f0, nov));
+    float wd = luminance(s.base) * (1.0 - s.metallic);
+    if (wd <= 0.0) return 1.0;
+    return clamp(ws / (ws + wd), 0.1, 0.9);
+}
+
+// f * cos(theta_i) and the pdf (solid angle) of sample_bsdf picking wi.
+vec3 eval_bsdf(Surface s, vec3 wo, vec3 wi, out float pdf) {
+    pdf = 0.0;
+    float nol = dot(s.n, wi), nov = dot(s.n, wo);
+    if (nol <= 0.0 || nov <= 0.0 || dot(s.ng, wi) <= 0.0) return vec3(0.0);
+    vec3 h = normalize(wo + wi);
+    float noh = max(dot(s.n, h), 0.0), voh = max(dot(wo, h), 0.0);
+    float a2 = s.a * s.a;
+    vec3 f0 = mix(vec3(0.04), s.base, s.metallic);
+    vec3 F = fresnel(f0, voh);
+    float D = ggx_d(noh, a2);
+    vec3 spec = F * (D * smith_vis(nov, nol, a2) * nol);
+    vec3 diff = (1.0 - s.metallic) * s.base * (1.0 - F) * (nol / PI);
+    float ps = spec_prob(s, nov);
+    pdf = ps * smith_g1(nov, a2) * D / (4.0 * nov) + (1.0 - ps) * nol / PI;
+    return spec + diff;
+}
+
+// Visible-normal sampling of GGX (Dupuy & Benyoub 2023), in the local frame (z = normal).
+vec3 sample_vndf(vec3 wi, float a, vec2 r) {
+    vec3 wstd = normalize(vec3(wi.xy * a, wi.z));
+    float phi = 2.0 * PI * r.x;
+    float z = (1.0 - r.y) * (1.0 + wstd.z) - wstd.z;
+    float sin_t = sqrt(clamp(1.0 - z * z, 0.0, 1.0));
+    vec3 h = vec3(sin_t * cos(phi), sin_t * sin(phi), z) + wstd;
+    return normalize(vec3(h.xy * a, h.z));
+}
+
+bool sample_bsdf(Surface s, vec3 wo, inout uint rng, out vec3 wi, out vec3 f, out float pdf) {
+    vec3 t, b;
+    onb(s.n, t, b);
+    float ps = spec_prob(s, dot(s.n, wo));
+    if (rnd(rng) < ps) {
+        vec3 wol = vec3(dot(wo, t), dot(wo, b), dot(wo, s.n));
+        vec3 m = sample_vndf(wol, s.a, rnd2(rng));
+        vec3 wil = reflect(-wol, m);
+        wi = t * wil.x + b * wil.y + s.n * wil.z;
+    } else {
+        vec2 r = rnd2(rng);
+        float rad = sqrt(r.x), phi = 2.0 * PI * r.y;
+        wi = t * (rad * cos(phi)) + b * (rad * sin(phi)) + s.n * sqrt(max(0.0, 1.0 - r.x));
+    }
+    f = eval_bsdf(s, wo, wi, pdf);
+    return pdf > 0.0 && max(f.r, max(f.g, f.b)) > 0.0;
+}
+
+// -- environment --------------------------------------------------------------------------------
+vec2 dir_to_uv(vec3 d) {   // Blender's equirectangular mapping, v = 0 at the top row
+    float c = cos(u.env.y), s = sin(u.env.y);
+    vec3 r = vec3(c * d.x + s * d.y, -s * d.x + c * d.y, d.z);
+    return vec2(-atan(r.y, r.x) / (2.0 * PI) + 0.5, 0.5 - atan(r.z, length(r.xy)) / PI);
+}
+vec3 uv_to_dir(vec2 uv) {
+    float phi = -(uv.x - 0.5) * 2.0 * PI;
+    float el = (0.5 - uv.y) * PI;
+    vec3 r = vec3(cos(el) * cos(phi), cos(el) * sin(phi), sin(el));
+    float c = cos(u.env.y), s = sin(u.env.y);
+    return vec3(c * r.x - s * r.y, s * r.x + c * r.y, r.z);
+}
+
+bool has_env() { return u.env.x > 0.5; }
+
+vec3 env_radiance(vec3 d) {
+    if (!has_env()) return u.world.rgb;
+    return textureLod(envTex, dir_to_uv(d), 0.0).rgb * u.world.w;
+}
+
+int env_w() { return int(u.env.z); }
+int env_h() { return int(u.env.w); }
+
+float env_pdf(vec3 d) {
+    float sin_t = length(d.xy);
+    if (sin_t < 1e-6) return 0.0;
+    vec2 uv = dir_to_uv(d);
+    int W = env_w(), H = env_h();
+    int x = clamp(int(uv.x * float(W)), 0, W - 1), y = clamp(int(uv.y * float(H)), 0, H - 1);
+    int base = (H + 1) + H * (W + 1);
+    return envData[base + y * W + x] / (2.0 * PI * PI * sin_t);
+}
+
+int cdf_search(int off, int n, float r) {   // last i in [0, n) with cdf[off + i] <= r
+    int lo = 0, hi = n;
+    while (hi - lo > 1) {
+        int mid = (lo + hi) >> 1;
+        if (envData[off + mid] <= r) lo = mid; else hi = mid;
+    }
+    return lo;
+}
+
+vec3 sample_env(vec2 r, out float pdf) {
+    int W = env_w(), H = env_h();
+    int y = cdf_search(0, H, r.y);
+    float c0 = envData[y], c1 = envData[y + 1];
+    float dv = (r.y - c0) / max(c1 - c0, 1e-12);
+    int row = (H + 1) + y * (W + 1);
+    int x = cdf_search(row, W, r.x);
+    float d0 = envData[row + x], d1 = envData[row + x + 1];
+    float du = (r.x - d0) / max(d1 - d0, 1e-12);
+    vec3 d = uv_to_dir(vec2((float(x) + clamp(du, 0.0, 1.0)) / float(W), (float(y) + clamp(dv, 0.0, 1.0)) / float(H)));
+    float sin_t = length(d.xy);
+    int base = (H + 1) + H * (W + 1);
+    pdf = sin_t < 1e-6 ? 0.0 : envData[base + y * W + x] / (2.0 * PI * PI * sin_t);
+    return d;
+}
+
+// -- analytic lights ----------------------------------------------------------------------------
+int light_count() { return int(u.dof.w); }
+int light_candidates() { return light_count() + (has_env() ? 1 : 0); }
+
+float spot_mask(Light l, vec3 from_light) {
+    if (int(l.pos_type.w) != 2) return 1.0;
+    float t = dot(l.dir.xyz, from_light);
+    if (t <= l.params.y) return 0.0;
+    return l.params.z > 0.0 ? smoothstep(0.0, 1.0, (t - l.params.y) / l.params.z) : 1.0;
+}
+
+struct LightSample {
+    vec3 wi;
+    float dist;
+    vec3 L;        // radiance, or for delta lights the irradiance-like term (no pdf)
+    float pdf;     // solid angle; 0 for delta lights
+};
+
+bool sample_light(int k, vec3 p, vec2 r, out LightSample ls) {
+    Light l = lights[k];
+    int type = int(l.pos_type.w);
+    ls.pdf = 0.0;
+    if (type == 1) {   // sun
+        vec3 axis = -l.dir.xyz;
+        ls.dist = INF;
+        if (l.params.y <= 1e-9) {
+            ls.wi = axis;
+            ls.L = l.color.rgb;
+            return true;
+        }
+        ls.wi = sample_cone(axis, l.params.y, r);
+        ls.pdf = 1.0 / (2.0 * PI * l.params.y);
+        ls.L = l.color.rgb * ls.pdf;
+        return true;
+    }
+    if (type == 3) {   // area: one-sided rectangle emitting along dir
+        vec3 q = l.pos_type.xyz + (2.0 * r.x - 1.0) * l.axis_u.xyz + (2.0 * r.y - 1.0) * l.axis_v.xyz;
+        vec3 d = q - p;
+        float d2 = dot(d, d);
+        ls.dist = sqrt(d2);
+        ls.wi = d / ls.dist;
+        float cosl = -dot(ls.wi, l.dir.xyz);
+        if (cosl <= 1e-6) return false;
+        ls.pdf = d2 / (l.params.x * cosl);
+        ls.L = l.color.rgb;
+        return true;
+    }
+    // point / spot
+    vec3 d = l.pos_type.xyz - p;
+    float d2 = dot(d, d);
+    float dist = sqrt(d2);
+    vec3 w = d / dist;
+    float mask = spot_mask(l, -w);
+    if (mask <= 0.0) return false;
+    float rad = l.params.x;
+    if (rad <= 1e-4 || d2 <= rad * rad * 1.0001) {
+        ls.wi = w;
+        ls.dist = dist;
+        ls.L = l.color.rgb * (mask / d2);
+        return true;
+    }
+    float sin2 = rad * rad / d2;
+    float om = sin2 / (1.0 + sqrt(max(0.0, 1.0 - sin2)));   // 1 - cos(theta_max)
+    ls.wi = sample_cone(w, om, r);
+    ls.pdf = 1.0 / (2.0 * PI * om);
+    float b = dot(d, ls.wi);
+    ls.dist = b - sqrt(max(b * b - (d2 - rad * rad), 0.0));
+    ls.L = l.color.rgb * (mask / (PI * rad * rad));
+    return true;
+}
+
+// Emission of analytic lights a BSDF-sampled ray hits before tmax, MIS-weighted against NEE.
+vec3 lights_on_ray(vec3 o, vec3 d, float tmax, float bsdf_pdf, float sel) {
+    vec3 sum = vec3(0.0);
+    for (int k = 0; k < light_count(); ++k) {
+        Light l = lights[k];
+        int type = int(l.pos_type.w);
+        if (type == 1) {
+            if (tmax < INF || l.params.y <= 1e-9 || dot(d, -l.dir.xyz) < l.params.x) continue;
+            float pdf_l = 1.0 / (2.0 * PI * l.params.y);
+            sum += l.color.rgb * pdf_l * power_heuristic(bsdf_pdf, pdf_l * sel);
+        } else if (type == 3) {
+            float denom = dot(d, l.dir.xyz);
+            if (denom >= -1e-6) continue;
+            float t = dot(l.pos_type.xyz - o, l.dir.xyz) / denom;
+            if (t <= 0.0 || t >= tmax) continue;
+            vec3 q = o + t * d - l.pos_type.xyz;
+            if (abs(dot(q, l.axis_u.xyz)) > dot(l.axis_u.xyz, l.axis_u.xyz) ||
+                abs(dot(q, l.axis_v.xyz)) > dot(l.axis_v.xyz, l.axis_v.xyz)) continue;
+            float pdf_l = t * t / (l.params.x * -denom);
+            sum += l.color.rgb * power_heuristic(bsdf_pdf, pdf_l * sel);
+        } else {
+            float rad = l.params.x;
+            if (rad <= 1e-4) continue;
+            vec3 oc = o - l.pos_type.xyz;
+            float c = dot(oc, oc) - rad * rad;
+            if (c <= 0.0) continue;
+            float b = dot(oc, d);
+            float disc = b * b - c;
+            if (disc < 0.0) continue;
+            float t = -b - sqrt(disc);
+            if (t <= 0.0 || t >= tmax) continue;
+            float mask = spot_mask(l, normalize(oc));
+            if (mask <= 0.0) continue;
+            float sin2 = rad * rad / dot(oc, oc);
+            float om = sin2 / (1.0 + sqrt(max(0.0, 1.0 - sin2)));
+            float pdf_l = 1.0 / (2.0 * PI * om);
+            sum += l.color.rgb * (mask / (PI * rad * rad)) * power_heuristic(bsdf_pdf, pdf_l * sel);
+        }
+    }
+    return sum;
+}
+
+// -- integrator ---------------------------------------------------------------------------------
+vec3 clamp_indirect(vec3 c, int scatterings) {
+    if (scatterings <= 1 || u.film.w <= 0.0) return c;
+    float m = max(c.r, max(c.g, c.b));
+    return m > u.film.w ? c * (u.film.w / m) : c;
+}
+
+// Next-event estimation at s: one light (or the HDRI) picked uniformly. `mis` = the BSDF ray
+// from this vertex will also look for lights (false at the last bounce).
+vec3 direct_light(Surface s, vec3 wo, bool mis, inout uint rng) {
+    int n = light_candidates();
+    if (n == 0) return vec3(0.0);
+    float sel = 1.0 / float(n);
+    int k = min(int(rnd(rng) * float(n)), n - 1);
+    vec2 r = rnd2(rng);
+    vec3 wi, Le;
+    float pdf_l, dist;
+    bool delta = false;
+    if (k == light_count()) {
+        wi = sample_env(r, pdf_l);
+        if (pdf_l <= 0.0) return vec3(0.0);
+        Le = env_radiance(wi);
+        dist = INF;
+    } else {
+        LightSample ls;
+        if (!sample_light(k, s.p, r, ls)) return vec3(0.0);
+        wi = ls.wi;
+        Le = ls.L;
+        pdf_l = ls.pdf;
+        dist = ls.dist;
+        delta = ls.pdf <= 0.0;
+    }
+    float pdf_b;
+    vec3 f = eval_bsdf(s, wo, wi, pdf_b);
+    if (max(f.r, max(f.g, f.b)) <= 0.0) return vec3(0.0);
+    vec3 o = offset_ray(s.p, s.ng);
+    if (occluded(o, wi, dist < INF ? dist * 0.9999 : INF, rng)) return vec3(0.0);
+    if (delta) return Le * f / sel;
+    float w = mis ? power_heuristic(pdf_l * sel, pdf_b) : 1.0;
+    return Le * f * (w / (pdf_l * sel));
+}
+
+vec3 trace_path(vec3 ro, vec3 rd, inout uint rng, out float alpha) {
+    vec3 L = vec3(0.0), thr = vec3(1.0);
+    alpha = 1.0;
+    int depth = 0;            // scattering events so far
+    int passes = 0;           // alpha pass-throughs (bounded)
+    float last_pdf = 0.0;
+    int maxb = max(u.frame.y, 0);
+    float sel = light_candidates() > 0 ? 1.0 / float(light_candidates()) : 0.0;
+    for (;;) {
+        Hit h;
+        bool hit = trace(ro, rd, rng, h);
+        if (depth > 0) L += clamp_indirect(thr * lights_on_ray(ro, rd, hit ? h.t : INF, last_pdf, sel), depth);
+        if (!hit) {
+            if (depth == 0 && u.film.z > 0.5) {
+                alpha = 0.0;
+                break;
+            }
+            float w = 1.0;
+            if (depth > 0 && has_env()) w = power_heuristic(last_pdf, env_pdf(rd) * sel);
+            L += clamp_indirect(thr * env_radiance(rd) * w, depth);
+            break;
+        }
+        Surface s = surface(h, rd);
+        L += clamp_indirect(thr * s.emission, depth);
+        vec3 wo = -rd;
+        bool last = depth >= maxb;
+        L += clamp_indirect(thr * direct_light(s, wo, !last, rng), depth + 1);
+        if (last) break;
+        vec3 wi, f;
+        float pdf;
+        if (!sample_bsdf(s, wo, rng, wi, f, pdf)) break;
+        thr *= f / pdf;
+        last_pdf = pdf;
+        ro = offset_ray(s.p, s.ng);
+        rd = wi;
+        ++depth;
+        if (depth >= 3) {
+            float p = clamp(max(thr.r, max(thr.g, thr.b)), 0.05, 0.95);
+            if (rnd(rng) > p) break;
+            thr /= p;
+        }
+        if (++passes > 64) break;
+    }
+    return L;
+}
+
+vec3 camera_sample(ivec2 px, ivec2 size, inout uint rng, out float alpha) {
+    vec2 j = vec2(tent(rnd(rng)), tent(rnd(rng)));
+    vec2 pf = vec2(px) + 0.5 + j;
+    vec2 ndc = vec2(pf.x / float(size.x) * 2.0 - 1.0, 1.0 - pf.y / float(size.y) * 2.0);
+    vec4 a = u.inv_view_proj * vec4(ndc, -1.0, 1.0);
+    vec4 b = u.inv_view_proj * vec4(ndc, 1.0, 1.0);
+    vec3 ro = a.xyz / a.w;
+    vec3 rd = normalize(b.xyz / b.w - ro);
+    if (u.dof.x > 0.0 && u.dof.z < 0.5) {
+        vec3 cam = u.cam_to_world[3].xyz;
+        vec3 right = u.cam_to_world[0].xyz, up = u.cam_to_world[1].xyz, fwd = -u.cam_to_world[2].xyz;
+        vec3 focus = cam + rd * (u.dof.y / max(dot(rd, fwd), 1e-4));
+        vec2 l = concentric_disk(rnd2(rng)) * u.dof.x;
+        ro = cam + right * l.x + up * l.y;
+        rd = normalize(focus - ro);
+    }
+    return trace_path(ro, rd, rng, alpha);
+}
+
+// -- display ------------------------------------------------------------------------------------
+vec3 agx_contrast(vec3 x) {
+    vec3 x2 = x * x, x4 = x2 * x2;
+    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+}
+vec3 agx(vec3 c) {   // AgX base look (approximation of Blender's default view transform)
+    const mat3 inset = mat3(0.842479062253094, 0.0423282422610123, 0.0423756549057051,
+                            0.0784335999999992, 0.878468636469772, 0.0784336,
+                            0.0792237451477643, 0.0791661274605434, 0.879142973793104);
+    const mat3 outset = mat3(1.19687900512017, -0.0528968517574562, -0.0529716355144438,
+                             -0.0980208811401368, 1.15190312990417, -0.0980434501171241,
+                             -0.0990297440797205, -0.0989611768448433, 1.15107367264116);
+    const float lo = -12.47393, hi = 4.026069;
+    c = inset * max(c, vec3(1e-10));
+    c = clamp(log2(c), lo, hi);
+    c = (c - lo) / (hi - lo);
+    c = agx_contrast(c);
+    return clamp(outset * c, 0.0, 1.0);
+}
+vec3 srgb(vec3 c) {
+    c = clamp(c, 0.0, 1.0);
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+}
+
+const uint FLAG_SELECTED = 1u, FLAG_ACTIVE = 2u;
+const vec3 SEL_OBJECT = vec3(1.0, 0.604, 0.180);
+const vec3 SEL_ACTIVE = vec3(1.0, 0.812, 0.420);
+
+// Selection outline from the raster ID buffer (s x s sub-pixels per output pixel, so the edge is
+// anti-aliased): x = coverage, y = 1 if the active object.
+vec2 outline(ivec2 px) {
+    int s = u.frame.w;
+    ivec2 isize = textureSize(idTex, 0);
+    if (s <= 0 || isize != imageSize(outImg) * s) return vec2(0.0);
+    int hits = 0;
+    bool act = false;
+    for (int sy = 0; sy < s; ++sy) {
+        for (int sx = 0; sx < s; ++sx) {
+            ivec2 ip = px * s + ivec2(sx, sy);
+            uint me = texelFetch(idTex, ip, 0).r;
+            bool on = false;
+            for (int dy = -s; dy <= s && !on; ++dy) {
+                for (int dx = -s; dx <= s; ++dx) {
+                    if (dx * dx + dy * dy > s * s + 1) continue;
+                    uint nv = texelFetch(idTex, clamp(ip + ivec2(dx, dy), ivec2(0), isize - 1), 0).r;
+                    if ((nv & 0xFFFFFFu) == (me & 0xFFFFFFu)) continue;
+                    uint f = ((me >> 24) & FLAG_SELECTED) != 0u ? (me >> 24) : (nv >> 24);
+                    if ((f & FLAG_SELECTED) != 0u) {
+                        on = true;
+                        act = act || (f & FLAG_ACTIVE) != 0u;
+                        break;
+                    }
+                }
+            }
+            if (on) ++hits;
+        }
+    }
+    return vec2(float(hits) / float(s * s), act ? 1.0 : 0.0);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(outImg);
+    if (px.x >= size.x || px.y >= size.y) return;
+    vec4 acc = imageLoad(accum, px);
+    vec2 ax = imageLoad(aux, px).xy;
+    bool worked = false;
+    for (int i = 0; i < u.frame.x; ++i) {
+        float n = acc.a;
+        if (n >= u.adaptive.z) break;
+        if (u.adaptive.x > 0.0 && n >= u.adaptive.y) {
+            float m = luminance(acc.rgb / n);
+            float var = max(ax.x / n - m * m, 0.0);
+            if (sqrt(var / n) < u.adaptive.x * max(sqrt(m), 0.05)) break;
+        }
+        uint rng = pcg(uint(px.x) + pcg(uint(px.y) + pcg(uint(n) + pcg(uint(u.frame.z)))));
+        float a;
+        vec3 c = camera_sample(px, size, rng, a);
+        if (any(isnan(c)) || any(isinf(c))) c = vec3(0.0);
+        acc += vec4(c, 1.0);
+        float l = luminance(c);
+        ax += vec2(l * l, a);
+        worked = true;
+    }
+    if (worked) {
+        imageStore(accum, px, acc);
+        imageStore(aux, px, vec4(ax, 0.0, 0.0));
+        atomicAdd(stats.active_pixels, 1u);
+    }
+
+    float n = max(acc.a, 1.0);
+    vec3 col = acc.rgb / n;
+    float alpha = u.film.z > 0.5 ? ax.y / n : 1.0;
+    if (u.film.z > 0.5 && alpha > 1e-4) col /= alpha;   // un-premultiply for a straight-alpha image
+    col *= u.film.x;
+    vec3 disp = u.film.y > 0.5 ? agx(col) : srgb(col);
+    vec2 ol = outline(px);
+    if (ol.x > 0.0) {
+        disp = mix(disp, ol.y > 0.5 ? SEL_ACTIVE : SEL_OBJECT, ol.x);
+        alpha = max(alpha, ol.x);
+    }
+    float dither = (float(pcg(uint(px.x) * 9781u + uint(px.y) * 6271u) >> 8) / 16777216.0 - 0.5) / 255.0;
+    imageStore(outImg, px, vec4(disp + dither, alpha));
+}

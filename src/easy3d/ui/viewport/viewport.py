@@ -15,7 +15,7 @@ Left drag box select, Right click (no drag) context menu.
 
 import math
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush, QColor, QCursor, QFont, QLinearGradient, QPainter, QPen, QPolygonF,
 )
@@ -27,6 +27,7 @@ from ...core.mathutils import Mat4, Vec3
 from ...core.scene import Mesh
 from ...core.stub import not_implemented
 from ...render import get_engine
+from ...render.pathtracer import HELPERS as HELPER_TYPES
 from .. import menus, theme
 from .camera import OrbitCamera
 from .glyphs import GLYPHS
@@ -236,8 +237,11 @@ class Viewport(QWidget):
             self._draw_selection_overlay(p, objs)
         # Objects with a built-in 3D model are drawn by the GPU; flat line glyphs are only the
         # QPainter fallback (and for types that have no model yet, like curves).
+        # A path-traced frame leaves out helpers (lights, cameras, empties...): draw their glyphs.
+        pt = frame is not None and self.gpu.pt_frame
         self._draw_glyphs(p, [o for o in rest if not isinstance(o.data, Mesh)
-                              and not (frame is not None and models.has_model(o))])
+                              and not (frame is not None and models.has_model(o)
+                                       and not (pt and o.type in HELPER_TYPES))])
         if self.ctx.mode == "EDIT":
             self._draw_edit_overlay(p)
         if self.ctx.show_overlays:
@@ -253,6 +257,8 @@ class Viewport(QWidget):
             p.setBrush(QColor(255, 255, 255, 18))
             p.drawRect(r)
         p.end()
+        if frame is not None and self.gpu.pt_continue:
+            QTimer.singleShot(0, self.update)   # keep refining the path-traced image
 
     def _draw_background(self, p):
         g = QLinearGradient(0, 0, 0, self.height())
@@ -528,7 +534,12 @@ class Viewport(QWidget):
         lines = [f"{self.cam.view_name} {proj}", f"({scene.frame_current}) Scene Collection | {name}"]
         if self.ctx.shading == "RENDERED":
             eng = get_engine(scene.render.engine)
-            lines.append(f"Rendered: {eng.label} - viewport preview is a stub")
+            if self.gpu.active and self.gpu.pt_frame:
+                lines.append(f"Rendered: {eng.label} - {self.gpu.pt.status()}")
+            elif eng.idname == "PATHTRACER":
+                lines.append("Rendered: path tracer needs a GPU with ray tracing - showing a raster preview")
+            else:
+                lines.append(f"Rendered: {eng.label} preview")
         if self.ctx.mode in ("SCULPT", "VERTEX_PAINT", "WEIGHT_PAINT", "TEXTURE_PAINT"):
             lines.append("Brush tools are placeholders")
         for i, text in enumerate(lines):

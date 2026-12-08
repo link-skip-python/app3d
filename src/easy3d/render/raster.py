@@ -36,7 +36,7 @@ class RasterEngine(RenderEngine):
         settings.samples = scene.render.samples
         img = core.RasterEngine().render(settings, core.Mat4(view.to_list()), core.Mat4(proj.to_list()), data)
         return RenderResult(img.width, img.height, bytes(img.rgba), self.label,
-                            (time.perf_counter() - t0) * 1000, "C++ raster engine (stub output)")
+                            (time.perf_counter() - t0) * 1000, "C++ raster engine (stub output)", placeholder=True)
 
     def _render_fallback(self, scene, width, height, t0):
         # TODO(impl): real rasterization. Placeholder: vertical world-colour gradient.
@@ -48,4 +48,4 @@ class RasterEngine(RenderEngine):
             rows.append(px * width)
         return RenderResult(width, height, b"".join(rows), self.label,
                             (time.perf_counter() - t0) * 1000,
-                            "Python placeholder - build the C++ core for the GL raster stub")
+                            "Python placeholder - build the C++ core for the GL raster stub", placeholder=True)

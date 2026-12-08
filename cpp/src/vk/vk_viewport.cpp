@@ -1,6 +1,8 @@
 // Offscreen Vulkan deferred viewport. See vk_viewport.hpp for the design.
 #include "easy3d/vk_viewport.hpp"
 
+#include "easy3d/hdr.hpp"
+
 #include <volk.h>
 
 #define VMA_STATIC_VULKAN_FUNCTIONS 0
@@ -24,6 +26,7 @@
 #include "shaders/downsample_frag.h"
 #include "shaders/gbuffer_frag.h"
 #include "shaders/gbuffer_vert.h"
+#include "shaders/pathtrace_comp.h"
 
 namespace easy3d {
 
@@ -130,10 +133,86 @@ struct Buffer {
     VkDeviceSize size = 0;
 };
 
+struct Accel {
+    VkAccelerationStructureKHR as = VK_NULL_HANDLE;
+    Buffer buf;
+    VkDeviceAddress addr = 0;
+};
+
 struct GpuMesh {
     Buffer vb;
     uint32_t vertex_count = 0;
+    Accel blas;   // path tracer, built lazily
 };
+
+// -- path tracer GPU structs (match pathtrace.comp) ---------------------------------------------
+struct PTParams {   // std140
+    float inv_view_proj[16];
+    float cam_to_world[16];
+    float world[4];
+    float env[4];
+    float dof[4];
+    int32_t frame[4];
+    float film[4];
+    float adaptive[4];
+};
+static_assert(sizeof(PTParams) == 224);
+
+struct PTInst {   // std430
+    uint32_t vaddr[2];
+    uint32_t id_bits;
+    float alpha;
+    float color_metal[4];
+    float emis_rough[4];
+};
+static_assert(sizeof(PTInst) == 48);
+
+struct PTLight {   // std430
+    float pos_type[4];
+    float dir[4];
+    float color[4];
+    float params[4];
+    float axis_u[4];
+    float axis_v[4];
+};
+static_assert(sizeof(PTLight) == 96);
+
+constexpr double PI = 3.14159265358979323846;
+
+bool env_flag(const char* name) {
+#ifdef _MSC_VER
+    char* val = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&val, &len, name) != 0) val = nullptr;
+    const bool on = val && val[0] == '1';
+    std::free(val);
+    return on;
+#else
+    const char* val = std::getenv(name);
+    return val && val[0] == '1';
+#endif
+}
+
+uint16_t float_to_half(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x7FFFFFu;
+    if (((x >> 23) & 0xFFu) == 0xFFu) return static_cast<uint16_t>(sign | 0x7C00u | (mant ? 0x200u : 0u));
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);   // clamp to the largest half
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant |= 0x800000u;
+        return static_cast<uint16_t>(sign | (mant >> (14 - exp)));
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+}
+
+double srgb_to_linear(double c) {
+    c = std::clamp(c, 0.0, 1.0);
+    return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
+}
 
 constexpr uint32_t COMPOSITE_SAMPLERS = 5;   // albedo, normal, id, depth, emission
 
@@ -170,8 +249,9 @@ struct VulkanViewport::Impl {
     VkQueue queue = VK_NULL_HANDLE;
     uint32_t queue_family = 0;
     VmaAllocator allocator = nullptr;
+    VkPhysicalDevice physical = VK_NULL_HANDLE;
     std::string name;
-    bool rt = false;
+    bool rt = false;   // path tracer available (ray query + acceleration structures enabled)
 
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -209,17 +289,8 @@ struct VulkanViewport::Impl {
 
         vkb::InstanceBuilder ib(vkGetInstanceProcAddr);
         ib.set_app_name("Easy3D").set_engine_name("Easy3D").require_api_version(1, 3, 0).set_headless(true);
-        char* val = nullptr;   // decision #92: validation layers in dev builds via EASY3D_VK_VALIDATION=1
-        size_t len = 0;
-#ifdef _MSC_VER
-        if (_dupenv_s(&val, &len, "EASY3D_VK_VALIDATION") != 0) val = nullptr;
-        const bool validation = val && val[0] == '1';
-        std::free(val);
-#else
-        val = std::getenv("EASY3D_VK_VALIDATION");
-        const bool validation = val && val[0] == '1';
-        (void)len;
-#endif
+        // decision #92: validation layers in dev builds via EASY3D_VK_VALIDATION=1
+        const bool validation = env_flag("EASY3D_VK_VALIDATION");
         if (validation) ib.request_validation_layers(true).use_default_debug_messenger();
         auto inst = ib.build();
         if (!inst) throw std::runtime_error("Vulkan instance: " + inst.error().message());
@@ -236,13 +307,43 @@ struct VulkanViewport::Impl {
                         .prefer_gpu_device_type(vkb::PreferredDeviceType::discrete)
                         .select();
         if (!phys) throw std::runtime_error("No Vulkan 1.3 GPU: " + phys.error().message());
-        name = phys.value().name;
-        if (phys.value().properties.limits.maxPushConstantsSize < sizeof(GBufferPush))
+        vkb::PhysicalDevice pd = phys.value();
+        name = pd.name;
+        if (pd.properties.limits.maxPushConstantsSize < sizeof(GBufferPush))
             throw std::runtime_error("GPU allows too few push constant bytes");
-        rt = phys.value().is_extension_present(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME) &&
-             phys.value().is_extension_present(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
 
-        auto dev = vkb::DeviceBuilder(phys.value()).build();
+        // Path tracer: ray queries need these extensions and features. Select again with them
+        // required; keep the first device when that one lacks them (EASY3D_NO_RT=1 forces off).
+        const std::vector<const char*> rt_exts = {VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+                                                  VK_KHR_RAY_QUERY_EXTENSION_NAME,
+                                                  VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME};
+        bool has_rt_exts = !env_flag("EASY3D_NO_RT");
+        for (const char* e : rt_exts) has_rt_exts = has_rt_exts && pd.is_extension_present(e);
+        if (has_rt_exts) {
+            VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+            f12.bufferDeviceAddress = VK_TRUE;
+            VkPhysicalDeviceAccelerationStructureFeaturesKHR asf{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+            asf.accelerationStructure = VK_TRUE;
+            VkPhysicalDeviceRayQueryFeaturesKHR rqf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+            rqf.rayQuery = VK_TRUE;
+            vkb::PhysicalDeviceSelector sel_rt(vkb_instance);
+            auto phys_rt = sel_rt.set_minimum_version(1, 3)
+                               .set_required_features_13(f13)
+                               .set_required_features_12(f12)
+                               .add_required_extensions(rt_exts)
+                               .add_required_extension_features(asf)
+                               .add_required_extension_features(rqf)
+                               .prefer_gpu_device_type(vkb::PreferredDeviceType::discrete)
+                               .select();
+            if (phys_rt && phys_rt.value().name == pd.name) {
+                pd = phys_rt.value();
+                rt = true;
+            }
+        }
+        physical = pd.physical_device;
+
+        auto dev = vkb::DeviceBuilder(pd).build();
         if (!dev) throw std::runtime_error("Vulkan device: " + dev.error().message());
         vkb_device = dev.value();
         device = vkb_device.device;
@@ -254,7 +355,8 @@ struct VulkanViewport::Impl {
         queue_family = qi.value();
 
         VmaAllocatorCreateInfo aci{};
-        aci.physicalDevice = phys.value().physical_device;
+        aci.physicalDevice = physical;
+        if (rt) aci.flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
         aci.device = device;
         aci.instance = vkb_instance.instance;
         aci.vulkanApiVersion = VK_API_VERSION_1_3;
@@ -284,13 +386,26 @@ struct VulkanViewport::Impl {
         frame_ubo = create_buffer(sizeof(FrameUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host);
         pick_buf = create_buffer(4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host);
         create_pipelines();
+        if (rt) {
+            try {
+                init_pathtracer();
+            } catch (const std::exception&) {   // keep the raster viewport working without it
+                vkDeviceWaitIdle(device);
+                shutdown_pathtracer();
+                rt = false;
+            }
+        }
     }
 
     void shutdown() {
         if (device) vkDeviceWaitIdle(device);
-        for (auto& [k, m] : meshes) destroy_buffer(m.vb);
+        for (auto& [k, m] : meshes) {
+            destroy_accel(m.blas);
+            destroy_buffer(m.vb);
+        }
         meshes.clear();
         destroy_targets();
+        shutdown_pathtracer();
         destroy_buffer(pick_buf);
         destroy_buffer(frame_ubo);
         if (device) {
@@ -315,7 +430,8 @@ struct VulkanViewport::Impl {
     }
 
     // -- resources ---------------------------------------------------------------------------------
-    Buffer create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VmaAllocationCreateFlags flags) {
+    Buffer create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VmaAllocationCreateFlags flags,
+                         VkDeviceSize alignment = 0) {
         Buffer b;
         b.size = size;
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -325,7 +441,11 @@ struct VulkanViewport::Impl {
         aci.usage = VMA_MEMORY_USAGE_AUTO;
         aci.flags = flags;
         VmaAllocationInfo info{};
-        check(vmaCreateBuffer(allocator, &bci, &aci, &b.buffer, &b.alloc, &info), "vmaCreateBuffer");
+        if (alignment)
+            check(vmaCreateBufferWithAlignment(allocator, &bci, &aci, alignment, &b.buffer, &b.alloc, &info),
+                  "vmaCreateBufferWithAlignment");
+        else
+            check(vmaCreateBuffer(allocator, &bci, &aci, &b.buffer, &b.alloc, &info), "vmaCreateBuffer");
         b.mapped = info.pMappedData;
         return b;
     }
@@ -936,6 +1056,599 @@ struct VulkanViewport::Impl {
         return img;
     }
 
+    // =============================================================================================
+    // Path tracer (Phase 4)
+    // =============================================================================================
+    VkDescriptorSetLayout pt_set_layout = VK_NULL_HANDLE;
+    VkPipelineLayout pt_layout = VK_NULL_HANDLE;
+    VkPipeline pt_pipeline = VK_NULL_HANDLE;
+    VkDescriptorPool pt_pool = VK_NULL_HANDLE;
+    VkDescriptorSet pt_set = VK_NULL_HANDLE;
+    VkSampler env_sampler = VK_NULL_HANDLE;
+    VkDeviceSize scratch_align = 256;
+    Buffer pt_ubo, pt_stats, inst_buf, light_buf, env_data, tlas_instances, scratch, pt_readback;
+    Accel tlas;
+    uint32_t tlas_capacity = 0;
+    Image accum, aux, pt_out, env_img, dummy_id;
+    int pt_w = 0, pt_h = 0;
+    int env_w = 1, env_h = 1;
+    bool env_loaded = false;
+    bool pt_ready = false;   // accumulation + TLAS hold a valid state
+    int pt_samples = 0;
+    int light_count = 0;
+
+    VkDeviceAddress address(VkBuffer b) {
+        VkBufferDeviceAddressInfo i{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+        i.buffer = b;
+        return vkGetBufferDeviceAddress(device, &i);
+    }
+
+    void destroy_accel(Accel& a) {
+        if (a.as) vkDestroyAccelerationStructureKHR(device, a.as, nullptr);
+        destroy_buffer(a.buf);
+        a = Accel{};
+    }
+
+    Accel create_accel(VkAccelerationStructureTypeKHR type, VkDeviceSize size) {
+        Accel a;
+        a.buf = create_buffer(size,
+                              VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+                                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                              0);
+        VkAccelerationStructureCreateInfoKHR ci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+        ci.buffer = a.buf.buffer;
+        ci.size = size;
+        ci.type = type;
+        check(vkCreateAccelerationStructureKHR(device, &ci, nullptr, &a.as), "vkCreateAccelerationStructureKHR");
+        VkAccelerationStructureDeviceAddressInfoKHR ai{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
+        ai.accelerationStructure = a.as;
+        a.addr = vkGetAccelerationStructureDeviceAddressKHR(device, &ai);
+        return a;
+    }
+
+    // Host-visible buffer of at least `bytes` (power-of-two capacity), recreated when too small.
+    void ensure_host_buffer(Buffer& b, VkDeviceSize bytes, VkBufferUsageFlags usage) {
+        bytes = std::max<VkDeviceSize>(bytes, 256);
+        if (b.buffer && b.size >= bytes) return;
+        destroy_buffer(b);
+        VkDeviceSize cap = 256;
+        while (cap < bytes) cap *= 2;
+        b = create_buffer(cap, usage,
+                          VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT);
+    }
+
+    void ensure_scratch(VkDeviceSize bytes) {
+        if (scratch.buffer && scratch.size >= bytes) return;
+        destroy_buffer(scratch);
+        VkDeviceSize cap = 1 << 16;
+        while (cap < bytes) cap *= 2;
+        scratch = create_buffer(cap, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, 0,
+                                scratch_align);
+    }
+
+    void memory_barrier(VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage,
+                        VkAccessFlags2 dst_access) {
+        VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        mb.srcStageMask = src_stage;
+        mb.srcAccessMask = src_access;
+        mb.dstStageMask = dst_stage;
+        mb.dstAccessMask = dst_access;
+        VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.memoryBarrierCount = 1;
+        di.pMemoryBarriers = &mb;
+        vkCmdPipelineBarrier2(cmd, &di);
+    }
+
+    void init_pathtracer() {
+        VkPhysicalDeviceAccelerationStructurePropertiesKHR asp{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        p2.pNext = &asp;
+        vkGetPhysicalDeviceProperties2(physical, &p2);
+        scratch_align = std::max<VkDeviceSize>(asp.minAccelerationStructureScratchOffsetAlignment, 1);
+
+        const auto C = VK_SHADER_STAGE_COMPUTE_BIT;
+        pt_set_layout = make_set_layout({
+            {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, C, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, C, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, C, nullptr},
+            {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, C, nullptr},
+            {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, C, nullptr},
+            {5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, C, nullptr},
+            {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, C, nullptr},
+            {7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, C, nullptr},
+            {8, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, C, nullptr},
+            {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, C, nullptr},
+            {10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, C, nullptr},
+        });
+        pt_layout = make_layout(pt_set_layout, 0, 0);
+        VkShaderModule cs = module(pathtrace_comp, sizeof(pathtrace_comp));
+        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        ci.stage.stage = C;
+        ci.stage.module = cs;
+        ci.stage.pName = "main";
+        ci.layout = pt_layout;
+        const VkResult r = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &pt_pipeline);
+        vkDestroyShaderModule(device, cs, nullptr);
+        check(r, "vkCreateComputePipelines (path tracer)");
+
+        VkDescriptorPoolSize ps[] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1},
+                                     {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3},
+                                     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4},
+                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2},
+                                     {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}};
+        VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pci.maxSets = 1;
+        pci.poolSizeCount = static_cast<uint32_t>(std::size(ps));
+        pci.pPoolSizes = ps;
+        check(vkCreateDescriptorPool(device, &pci, nullptr, &pt_pool), "vkCreateDescriptorPool (path tracer)");
+        VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        dai.descriptorPool = pt_pool;
+        dai.descriptorSetCount = 1;
+        dai.pSetLayouts = &pt_set_layout;
+        check(vkAllocateDescriptorSets(device, &dai, &pt_set), "vkAllocateDescriptorSets (path tracer)");
+
+        VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
+        sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;   // longitude wraps around
+        sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        check(vkCreateSampler(device, &sci, nullptr, &env_sampler), "vkCreateSampler (environment)");
+
+        const auto host = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        pt_ubo = create_buffer(sizeof(PTParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host);
+        pt_stats = create_buffer(256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, host);
+        dummy_id = create_image(FMT_ID, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                VK_IMAGE_ASPECT_COLOR_BIT, 1, 1);
+        begin();
+        barriers({barrier(dummy_id.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                          VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT)});
+        VkClearColorValue zero{};
+        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cmd, dummy_id.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
+        barriers({barrier(dummy_id.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_CLEAR_BIT,
+                          VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                          VK_ACCESS_2_SHADER_SAMPLED_READ_BIT)});
+        submit_and_wait();
+        upload_environment(1, 1, {0.0f, 0.0f, 0.0f});
+        env_loaded = false;
+    }
+
+    void shutdown_pathtracer() {
+        if (!device) return;
+        destroy_accel(tlas);
+        for (Buffer* b : {&pt_ubo, &pt_stats, &inst_buf, &light_buf, &env_data, &tlas_instances, &scratch, &pt_readback})
+            destroy_buffer(*b);
+        for (Image* img : {&accum, &aux, &pt_out, &env_img, &dummy_id}) destroy_image(*img);
+        vkDestroyPipeline(device, pt_pipeline, nullptr);
+        vkDestroyPipelineLayout(device, pt_layout, nullptr);
+        vkDestroyDescriptorPool(device, pt_pool, nullptr);
+        vkDestroyDescriptorSetLayout(device, pt_set_layout, nullptr);
+        vkDestroySampler(device, env_sampler, nullptr);
+        pt_pipeline = VK_NULL_HANDLE;
+        pt_layout = VK_NULL_HANDLE;
+        pt_pool = VK_NULL_HANDLE;
+        pt_set_layout = VK_NULL_HANDLE;
+        env_sampler = VK_NULL_HANDLE;
+        tlas_capacity = 0;
+    }
+
+    // -- environment -----------------------------------------------------------------------------
+    void upload_environment(int w, int h, const std::vector<float>& rgb) {
+        if (!rt) throw std::runtime_error("the path tracer needs hardware ray tracing");
+        const EnvSampling smp = build_env_sampling(w, h, rgb);
+        // RGBA32F keeps the sun of an HDRI unclipped; fall back to half floats where 32-bit float
+        // textures cannot be filtered.
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R32G32B32A32_SFLOAT, &fp);
+        const bool f32 = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+        const VkFormat fmt = f32 ? VK_FORMAT_R32G32B32A32_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT;
+        const size_t n = static_cast<size_t>(w) * h;
+        const VkDeviceSize bytes = n * (f32 ? 16 : 8);
+        Buffer staging = create_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                       VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                                           VMA_ALLOCATION_CREATE_MAPPED_BIT);
+        if (f32) {
+            auto* dst = static_cast<float*>(staging.mapped);
+            for (size_t i = 0; i < n; ++i) {
+                dst[i * 4] = rgb[i * 3];
+                dst[i * 4 + 1] = rgb[i * 3 + 1];
+                dst[i * 4 + 2] = rgb[i * 3 + 2];
+                dst[i * 4 + 3] = 1.0f;
+            }
+        } else {
+            auto* dst = static_cast<uint16_t*>(staging.mapped);
+            for (size_t i = 0; i < n; ++i) {
+                for (int c = 0; c < 3; ++c) dst[i * 4 + c] = float_to_half(rgb[i * 3 + c]);
+                dst[i * 4 + 3] = float_to_half(1.0f);
+            }
+        }
+        vmaFlushAllocation(allocator, staging.alloc, 0, VK_WHOLE_SIZE);
+
+        vkDeviceWaitIdle(device);
+        destroy_image(env_img);
+        env_img = create_image(fmt, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                               VK_IMAGE_ASPECT_COLOR_BIT, w, h);
+        constexpr auto COLOR = VK_IMAGE_ASPECT_COLOR_BIT;
+        begin();
+        barriers({barrier(env_img.image, COLOR, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                          VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_2_COPY_BIT,
+                          VK_ACCESS_2_TRANSFER_WRITE_BIT)});
+        VkBufferImageCopy region{};
+        region.imageSubresource = {COLOR, 0, 0, 1};
+        region.imageExtent = {static_cast<uint32_t>(w), static_cast<uint32_t>(h), 1};
+        vkCmdCopyBufferToImage(cmd, staging.buffer, env_img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        barriers({barrier(env_img.image, COLOR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                          VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                          VK_ACCESS_2_SHADER_SAMPLED_READ_BIT)});
+        submit_and_wait();
+        destroy_buffer(staging);
+
+        const size_t floats = smp.marginal.size() + smp.conditional.size() + smp.pdf.size();
+        destroy_buffer(env_data);
+        ensure_host_buffer(env_data, floats * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        auto* d = static_cast<float*>(env_data.mapped);
+        std::memcpy(d, smp.marginal.data(), smp.marginal.size() * 4);
+        d += smp.marginal.size();
+        std::memcpy(d, smp.conditional.data(), smp.conditional.size() * 4);
+        d += smp.conditional.size();
+        std::memcpy(d, smp.pdf.data(), smp.pdf.size() * 4);
+        vmaFlushAllocation(allocator, env_data.alloc, 0, VK_WHOLE_SIZE);
+        env_w = w;
+        env_h = h;
+        env_loaded = true;
+        pt_ready = false;
+    }
+
+    // -- per-call setup ----------------------------------------------------------------------------
+    void ensure_pt_targets(int w, int h) {
+        if (w == pt_w && h == pt_h && accum.image) return;
+        vkDeviceWaitIdle(device);
+        for (Image* img : {&accum, &aux, &pt_out}) destroy_image(*img);
+        destroy_buffer(pt_readback);
+        const auto storage = VK_IMAGE_USAGE_STORAGE_BIT;
+        const auto color = VK_IMAGE_ASPECT_COLOR_BIT;
+        accum = create_image(VK_FORMAT_R32G32B32A32_SFLOAT, storage | VK_IMAGE_USAGE_TRANSFER_DST_BIT, color, w, h);
+        aux = create_image(VK_FORMAT_R32G32_SFLOAT, storage | VK_IMAGE_USAGE_TRANSFER_DST_BIT, color, w, h);
+        pt_out = create_image(FMT_OUT, storage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, color, w, h);
+        pt_readback = create_buffer(static_cast<VkDeviceSize>(w) * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                    VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT);
+        pt_w = w;
+        pt_h = h;
+        pt_ready = false;
+    }
+
+    static void pack_light(const Light& l, PTLight& g) {
+        std::memset(&g, 0, sizeof(g));
+        const int type = std::clamp(l.type, 0, 3);
+        put3(g.pos_type, l.position, static_cast<float>(type));
+        Vec3 dir = l.direction.normalized();
+        if (dir.length() < 0.5) dir = Vec3(0, 0, -1);
+        put3(g.dir, dir);
+        const Vec3 col(std::max(l.color.x, 0.0), std::max(l.color.y, 0.0), std::max(l.color.z, 0.0));
+        const double power = std::max(l.power, 0.0);
+        switch (type) {
+            case 1: {   // sun: irradiance
+                const double half = std::clamp(l.angle, 0.0, 179.0) * PI / 360.0;
+                put3(g.color, col * power);
+                g.params[0] = static_cast<float>(std::cos(half));
+                g.params[1] = static_cast<float>(2.0 * std::sin(half / 2) * std::sin(half / 2));   // 1 - cos
+                break;
+            }
+            case 3: {   // area: radiance of a one-sided Lambertian emitter
+                const double sx = std::max(l.size_x, 1e-4), sy = std::max(l.size_y, 1e-4);
+                const double area = sx * sy;
+                put3(g.color, col * (power / (PI * area)));
+                g.params[0] = static_cast<float>(area);
+                put3(g.axis_u, l.axis_u.normalized() * (sx / 2));
+                put3(g.axis_v, l.axis_v.normalized() * (sy / 2));
+                break;
+            }
+            default: {   // point, spot: intensity
+                put3(g.color, col * (power / (4.0 * PI)));
+                g.params[0] = static_cast<float>(std::max(l.radius, 0.0));
+                if (type == 2) {
+                    const double half = std::clamp(l.spot_size, 1.0, 180.0) * PI / 360.0;
+                    const double c = std::cos(half);
+                    g.params[1] = static_cast<float>(c);
+                    g.params[2] = static_cast<float>((1.0 - c) * std::clamp(l.spot_blend, 0.0, 1.0));
+                }
+            }
+        }
+    }
+
+    static VkAccelerationStructureGeometryKHR triangle_geometry(const GpuMesh& m, VkDeviceAddress vaddr) {
+        VkAccelerationStructureGeometryKHR geom{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+        geom.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+        auto& tri = geom.geometry.triangles;
+        tri.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+        tri.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+        tri.vertexData.deviceAddress = vaddr;
+        tri.vertexStride = sizeof(Vertex);
+        tri.maxVertex = m.vertex_count - 1;
+        tri.indexType = VK_INDEX_TYPE_NONE_KHR;
+        return geom;
+    }
+
+    static VkAccelerationStructureGeometryKHR instance_geometry(VkDeviceAddress addr) {
+        VkAccelerationStructureGeometryKHR geom{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+        geom.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+        geom.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+        geom.geometry.instances.data.deviceAddress = addr;
+        return geom;
+    }
+
+    static VkAccelerationStructureBuildGeometryInfoKHR build_info(VkAccelerationStructureTypeKHR type,
+                                                                  const VkAccelerationStructureGeometryKHR* geom) {
+        VkAccelerationStructureBuildGeometryInfoKHR bi{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+        bi.type = type;
+        bi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+        bi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+        bi.geometryCount = 1;
+        bi.pGeometries = geom;
+        return bi;
+    }
+
+    VkDeviceSize build_size(const VkAccelerationStructureBuildGeometryInfoKHR& bi, uint32_t count,
+                            VkDeviceSize& scratch_size) {
+        VkAccelerationStructureBuildSizesInfoKHR sz{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+        vkGetAccelerationStructureBuildSizesKHR(device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bi, &count,
+                                                &sz);
+        scratch_size = std::max(scratch_size, sz.buildScratchSize);
+        return sz.accelerationStructureSize;
+    }
+
+    // Records the BLAS builds of meshes that lack one, then the TLAS build. The command buffer
+    // must be recording; prepare_scene() has created every object and written the host buffers.
+    void record_acceleration(uint32_t instance_count, const std::vector<GpuMesh*>& new_blas) {
+        constexpr auto BUILD = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+        constexpr auto AS_RW = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                               VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+        const VkDeviceAddress scratch_addr = address(scratch.buffer);
+        for (GpuMesh* m : new_blas) {
+            const auto geom = triangle_geometry(*m, address(m->vb.buffer));
+            auto bi = build_info(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, &geom);
+            bi.dstAccelerationStructure = m->blas.as;
+            bi.scratchData.deviceAddress = scratch_addr;
+            VkAccelerationStructureBuildRangeInfoKHR range{m->vertex_count / 3, 0, 0, 0};
+            const VkAccelerationStructureBuildRangeInfoKHR* ranges = &range;
+            vkCmdBuildAccelerationStructuresKHR(cmd, 1, &bi, &ranges);
+            memory_barrier(BUILD, AS_RW, BUILD, AS_RW);   // the scratch buffer is reused
+        }
+        const auto geom = instance_geometry(address(tlas_instances.buffer));
+        auto bi = build_info(VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, &geom);
+        bi.dstAccelerationStructure = tlas.as;
+        bi.scratchData.deviceAddress = scratch_addr;
+        VkAccelerationStructureBuildRangeInfoKHR range{instance_count, 0, 0, 0};
+        const VkAccelerationStructureBuildRangeInfoKHR* ranges = &range;
+        vkCmdBuildAccelerationStructuresKHR(cmd, 1, &bi, &ranges);
+        memory_barrier(BUILD, VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                       VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+    }
+
+    // Host side of a reset: instance + light buffers, BLAS / TLAS objects. Returns the meshes
+    // whose BLAS still has to be built; `count` = TLAS instances.
+    std::vector<GpuMesh*> prepare_scene(const std::vector<DrawItem>& items, const std::vector<Light>& lights,
+                                        uint32_t& count) {
+        std::vector<GpuMesh*> new_blas;
+        VkDeviceSize scratch_size = 0;
+        std::vector<PTInst> insts;
+        std::vector<VkAccelerationStructureInstanceKHR> instances;
+        for (const DrawItem& it : items) {
+            auto found = meshes.find(it.mesh_key);
+            if (found == meshes.end() || found->second.vertex_count < 3) continue;
+            if (insts.size() >= (1u << 24)) break;
+            GpuMesh& m = found->second;
+            if (!m.blas.as) {
+                const auto geom = triangle_geometry(m, 0);
+                const auto bi = build_info(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, &geom);
+                const VkDeviceSize size = build_size(bi, m.vertex_count / 3, scratch_size);
+                m.blas = create_accel(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, size);
+                new_blas.push_back(&m);
+            }
+            const uint32_t index = static_cast<uint32_t>(insts.size());
+            PTInst g{};
+            const VkDeviceAddress va = address(m.vb.buffer);
+            g.vaddr[0] = static_cast<uint32_t>(va & 0xFFFFFFFFu);
+            g.vaddr[1] = static_cast<uint32_t>(va >> 32);
+            g.id_bits = (it.object_id & 0xFFFFFFu) | (it.flags << 24);
+            g.alpha = static_cast<float>(std::clamp(it.alpha, 0.0, 1.0));
+            put3(g.color_metal,
+                 Vec3(srgb_to_linear(it.color.x), srgb_to_linear(it.color.y), srgb_to_linear(it.color.z)),
+                 static_cast<float>(std::clamp(it.metallic, 0.0, 1.0)));
+            put3(g.emis_rough, it.emission, static_cast<float>(std::clamp(it.roughness, 0.0, 1.0)));
+            insts.push_back(g);
+
+            VkAccelerationStructureInstanceKHR in{};
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 4; ++c) in.transform.matrix[r][c] = static_cast<float>(it.model.m[r * 4 + c]);
+            in.instanceCustomIndex = index;
+            in.mask = 0xFF;
+            in.instanceShaderBindingTableRecordOffset = 0;
+            in.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR |
+                       (g.alpha < 1.0f ? VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR
+                                       : VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR);
+            in.accelerationStructureReference = m.blas.addr;
+            instances.push_back(in);
+        }
+        count = static_cast<uint32_t>(instances.size());
+
+        ensure_host_buffer(inst_buf, insts.size() * sizeof(PTInst), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        if (!insts.empty()) std::memcpy(inst_buf.mapped, insts.data(), insts.size() * sizeof(PTInst));
+        vmaFlushAllocation(allocator, inst_buf.alloc, 0, VK_WHOLE_SIZE);
+
+        ensure_host_buffer(light_buf, lights.size() * sizeof(PTLight), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        auto* lg = static_cast<PTLight*>(light_buf.mapped);
+        for (size_t i = 0; i < lights.size(); ++i) pack_light(lights[i], lg[i]);
+        vmaFlushAllocation(allocator, light_buf.alloc, 0, VK_WHOLE_SIZE);
+        light_count = static_cast<int>(lights.size());
+
+        ensure_host_buffer(tlas_instances, instances.size() * sizeof(VkAccelerationStructureInstanceKHR),
+                           VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+                               VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+        if (!instances.empty())
+            std::memcpy(tlas_instances.mapped, instances.data(),
+                        instances.size() * sizeof(VkAccelerationStructureInstanceKHR));
+        vmaFlushAllocation(allocator, tlas_instances.alloc, 0, VK_WHOLE_SIZE);
+
+        // TLAS sized for a power-of-two instance capacity, so small scene edits reuse it.
+        uint32_t cap = std::max<uint32_t>(tlas_capacity, 16);
+        while (cap < count) cap *= 2;
+        const auto geom = instance_geometry(0);
+        const auto bi = build_info(VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, &geom);
+        const VkDeviceSize tsize = build_size(bi, cap, scratch_size);
+        if (!tlas.as || cap != tlas_capacity) {
+            destroy_accel(tlas);
+            tlas = create_accel(VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, tsize);
+            tlas_capacity = cap;
+        }
+        ensure_scratch(scratch_size);
+        return new_blas;
+    }
+
+    void write_pt_descriptors(bool ids) {
+        VkWriteDescriptorSetAccelerationStructureKHR asw{
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+        asw.accelerationStructureCount = 1;
+        asw.pAccelerationStructures = &tlas.as;
+        VkDescriptorImageInfo acc{VK_NULL_HANDLE, accum.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo ax{VK_NULL_HANDLE, aux.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo out{VK_NULL_HANDLE, pt_out.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorBufferInfo ib{inst_buf.buffer, 0, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo lb{light_buf.buffer, 0, VK_WHOLE_SIZE};
+        VkDescriptorImageInfo env{env_sampler, env_img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorBufferInfo ed{env_data.buffer, 0, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo ubo{pt_ubo.buffer, 0, sizeof(PTParams)};
+        VkDescriptorBufferInfo stats{pt_stats.buffer, 0, VK_WHOLE_SIZE};
+        VkDescriptorImageInfo idi{sampler, ids ? id.view : dummy_id.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+
+        std::array<VkWriteDescriptorSet, 11> w{};
+        for (uint32_t i = 0; i < w.size(); ++i) {
+            w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w[i].dstSet = pt_set;
+            w[i].dstBinding = i;
+            w[i].descriptorCount = 1;
+        }
+        w[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+        w[0].pNext = &asw;
+        w[1].descriptorType = w[2].descriptorType = w[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        w[1].pImageInfo = &acc;
+        w[2].pImageInfo = &ax;
+        w[3].pImageInfo = &out;
+        w[4].descriptorType = w[5].descriptorType = w[7].descriptorType = w[9].descriptorType =
+            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        w[4].pBufferInfo = &ib;
+        w[5].pBufferInfo = &lb;
+        w[7].pBufferInfo = &ed;
+        w[9].pBufferInfo = &stats;
+        w[6].descriptorType = w[10].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w[6].pImageInfo = &env;
+        w[10].pImageInfo = &idi;
+        w[8].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        w[8].pBufferInfo = &ubo;
+        vkUpdateDescriptorSets(device, static_cast<uint32_t>(w.size()), w.data(), 0, nullptr);
+    }
+
+    PathTraceResult path_trace(int w, int h, const Mat4& view, const Mat4& proj, const std::vector<DrawItem>& items,
+                               const std::vector<Light>& lights, const PathTraceSettings& st, bool reset) {
+        if (!rt) throw std::runtime_error("hardware ray tracing is not available on " + name);
+        if (w <= 0 || h <= 0 || w > 16384 || h > 16384) throw std::invalid_argument("bad path trace size");
+        ensure_pt_targets(w, h);
+        if (!pt_ready) reset = true;
+
+        uint32_t instance_count = 0;
+        std::vector<GpuMesh*> new_blas;
+        if (reset) {
+            vkDeviceWaitIdle(device);
+            new_blas = prepare_scene(items, lights, instance_count);
+            pt_samples = 0;
+        }
+
+        const int max_samples = std::max(st.max_samples, 1);
+        const int add = std::clamp(st.samples, 0, std::max(0, max_samples - pt_samples));
+        const bool ids = st.outline && id.image && out_w == w && out_h == h;
+        PTParams pp{};
+        to_gl((proj * view).inverted(), pp.inv_view_proj);
+        to_gl(view.inverted(), pp.cam_to_world);
+        put3(pp.world, st.world_color, static_cast<float>(std::max(st.env_strength, 0.0)));
+        pp.env[0] = env_loaded ? 1.0f : 0.0f;
+        pp.env[1] = static_cast<float>(st.env_rotation * PI / 180.0);
+        pp.env[2] = static_cast<float>(env_w);
+        pp.env[3] = static_cast<float>(env_h);
+        const bool ortho = std::abs(proj.m[15]) > 0.5;   // perspective matrices end in (0 0 -1 0)
+        pp.dof[0] = static_cast<float>(std::max(st.aperture, 0.0));
+        pp.dof[1] = static_cast<float>(std::max(st.focus_distance, 1e-3));
+        pp.dof[2] = ortho ? 1.0f : 0.0f;
+        pp.dof[3] = static_cast<float>(light_count);
+        pp.frame[0] = add;
+        pp.frame[1] = std::clamp(st.max_bounces, 0, 1024);
+        pp.frame[2] = static_cast<int32_t>(st.seed);
+        pp.frame[3] = ids ? scale : 0;
+        pp.film[0] = static_cast<float>(std::exp2(st.exposure));
+        pp.film[1] = st.view_transform == 1 ? 1.0f : 0.0f;
+        pp.film[2] = st.transparent ? 1.0f : 0.0f;
+        pp.film[3] = static_cast<float>(std::max(st.clamp_indirect, 0.0));
+        pp.adaptive[0] = static_cast<float>(std::max(st.adaptive_threshold, 0.0));
+        pp.adaptive[1] = static_cast<float>(std::max(st.adaptive_min_samples, 1));
+        pp.adaptive[2] = static_cast<float>(max_samples);
+        std::memcpy(pt_ubo.mapped, &pp, sizeof(pp));
+        vmaFlushAllocation(allocator, pt_ubo.alloc, 0, VK_WHOLE_SIZE);
+        write_pt_descriptors(ids);
+
+        constexpr auto COLOR = VK_IMAGE_ASPECT_COLOR_BIT;
+        constexpr auto GENERAL = VK_IMAGE_LAYOUT_GENERAL;
+        constexpr auto CS = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        constexpr auto RW = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        constexpr auto CLEAR = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+        constexpr auto TW = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        begin();
+        if (reset) {
+            record_acceleration(instance_count, new_blas);
+            barriers({barrier(accum.image, COLOR, VK_IMAGE_LAYOUT_UNDEFINED, GENERAL, CS, RW, CLEAR, TW),
+                      barrier(aux.image, COLOR, VK_IMAGE_LAYOUT_UNDEFINED, GENERAL, CS, RW, CLEAR, TW)});
+            VkClearColorValue zero{};
+            VkImageSubresourceRange range{COLOR, 0, 1, 0, 1};
+            vkCmdClearColorImage(cmd, accum.image, GENERAL, &zero, 1, &range);
+            vkCmdClearColorImage(cmd, aux.image, GENERAL, &zero, 1, &range);
+            barriers({barrier(accum.image, COLOR, GENERAL, GENERAL, CLEAR, TW, CS, RW),
+                      barrier(aux.image, COLOR, GENERAL, GENERAL, CLEAR, TW, CS, RW)});
+        } else {
+            memory_barrier(CS, RW, CS, RW);   // the last call's accumulation is visible to this one
+        }
+        vkCmdFillBuffer(cmd, pt_stats.buffer, 0, VK_WHOLE_SIZE, 0);
+        memory_barrier(CLEAR | VK_PIPELINE_STAGE_2_COPY_BIT, TW, CS, RW);
+        barriers({barrier(pt_out.image, COLOR, VK_IMAGE_LAYOUT_UNDEFINED, GENERAL, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                          0, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)});
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pt_pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pt_layout, 0, 1, &pt_set, 0, nullptr);
+        vkCmdDispatch(cmd, static_cast<uint32_t>((w + 7) / 8), static_cast<uint32_t>((h + 7) / 8), 1);
+        barriers({barrier(pt_out.image, COLOR, GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, CS,
+                          VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
+                          VK_ACCESS_2_TRANSFER_READ_BIT)});
+        memory_barrier(CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
+                       VK_ACCESS_2_HOST_READ_BIT);
+        VkBufferImageCopy region{};
+        region.imageSubresource = {COLOR, 0, 0, 1};
+        region.imageExtent = {static_cast<uint32_t>(w), static_cast<uint32_t>(h), 1};
+        vkCmdCopyImageToBuffer(cmd, pt_out.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, pt_readback.buffer, 1, &region);
+        host_read_barrier(pt_readback.buffer);
+        submit_and_wait();
+        pt_ready = true;
+        pt_samples += add;
+
+        PathTraceResult res;
+        vmaInvalidateAllocation(allocator, pt_readback.alloc, 0, VK_WHOLE_SIZE);
+        res.rgba.resize(static_cast<size_t>(w) * h * 4);
+        std::memcpy(res.rgba.data(), pt_readback.mapped, res.rgba.size());
+        vmaInvalidateAllocation(allocator, pt_stats.alloc, 0, VK_WHOLE_SIZE);
+        std::memcpy(&res.active_pixels, pt_stats.mapped, 4);
+        res.samples = pt_samples;
+        return res;
+    }
+
     // -- meshes ------------------------------------------------------------------------------------
     void upload(uint32_t key, const std::vector<Vec3>& verts, const std::vector<std::vector<int>>& faces,
                 double smooth_angle_deg) {
@@ -1000,7 +1713,11 @@ struct VulkanViewport::Impl {
         m.vertex_count = static_cast<uint32_t>(tris.size());
         if (!tris.empty()) {
             const VkDeviceSize bytes = tris.size() * sizeof(Vertex);
-            m.vb = create_buffer(bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+            VkBufferUsageFlags usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+            if (rt)   // the path tracer reads vertices by address and builds a BLAS from them
+                usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                         VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+            m.vb = create_buffer(bytes, usage,
                                  VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT);
             std::memcpy(m.vb.mapped, tris.data(), bytes);
             vmaFlushAllocation(allocator, m.vb.alloc, 0, VK_WHOLE_SIZE);
@@ -1012,6 +1729,7 @@ struct VulkanViewport::Impl {
         auto it = meshes.find(key);
         if (it == meshes.end()) return;
         // Rendering is synchronous (each frame waits on its fence), so the GPU is idle here.
+        destroy_accel(it->second.blas);
         destroy_buffer(it->second.vb);
         meshes.erase(it);
     }
@@ -1050,7 +1768,10 @@ bool VulkanViewport::has_mesh(uint32_t key) const {
 
 void VulkanViewport::clear_meshes() {
     std::lock_guard lock(impl_->mutex);
-    for (auto& [k, m] : impl_->meshes) impl_->destroy_buffer(m.vb);
+    for (auto& [k, m] : impl_->meshes) {
+        impl_->destroy_accel(m.blas);
+        impl_->destroy_buffer(m.vb);
+    }
     impl_->meshes.clear();
 }
 
@@ -1069,6 +1790,36 @@ uint32_t VulkanViewport::pick(int x, int y) {
 PassImage VulkanViewport::read_pass(const std::string& name) {
     std::lock_guard lock(impl_->mutex);
     return impl_->read_pass(name);
+}
+
+PathTraceResult VulkanViewport::path_trace(int width, int height, const Mat4& view, const Mat4& proj,
+                                           const std::vector<DrawItem>& items, const std::vector<Light>& lights,
+                                           const PathTraceSettings& settings, bool reset) {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->path_trace(width, height, view, proj, items, lights, settings, reset);
+}
+
+void VulkanViewport::set_environment(int width, int height, const std::vector<float>& rgb) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->upload_environment(width, height, rgb);
+}
+
+void VulkanViewport::load_environment(const std::string& hdr_path) {
+    HdrImage img = load_hdr(hdr_path);
+    std::lock_guard lock(impl_->mutex);
+    impl_->upload_environment(img.width, img.height, img.rgb);
+}
+
+void VulkanViewport::clear_environment() {
+    std::lock_guard lock(impl_->mutex);
+    if (!impl_->rt) return;
+    impl_->upload_environment(1, 1, {0.0f, 0.0f, 0.0f});
+    impl_->env_loaded = false;
+}
+
+bool VulkanViewport::has_environment() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->env_loaded;
 }
 
 }  // namespace easy3d

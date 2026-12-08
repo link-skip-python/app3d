@@ -1,15 +1,15 @@
 """Dialogs: render result window, preferences, F3 operator search."""
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QPushButton, QScrollArea, QTableWidget, QTableWidgetItem,
     QTabWidget, QVBoxLayout, QWidget,
 )
 
 from .. import APP_NAME, __version__, addons
-from ..core import events, keymap, operators
+from ..core import events, keymap, log, operators
 from ..core.undo import stack as undo_stack
 from ..core.native import describe as native_describe
 from ..core.stub import not_implemented
@@ -20,34 +20,99 @@ from .widgets import FloatField, IntField
 # Render window
 # =========================================================================
 class RenderWindow(QDialog):
-    def __init__(self, result, parent=None):
+    """Shows a render result, or a progressive render job (path tracer) refining live."""
+
+    def __init__(self, result=None, parent=None, job=None):
         super().__init__(parent)
+        self.job, self.result = job, result
+        self.image = None
+        w, h = (job.width, job.height) if job else (result.width, result.height)
         self.setWindowTitle(f"{APP_NAME} Render")
-        self.resize(min(1280, result.width + 40), min(860, result.height + 110))
-        img = QImage(result.rgba, result.width, result.height, result.width * 4,
-                     QImage.Format.Format_RGBA8888).copy()
-        p = QPainter(img)
-        p.setPen(QColor(255, 255, 255, 200))
-        f = QFont()
-        f.setPointSize(max(10, result.height // 40))
-        p.setFont(f)
-        p.drawText(img.rect(), Qt.AlignmentFlag.AlignCenter, f"{result.engine}\n{result.message}")
-        p.end()
+        self.resize(min(1280, w + 40), min(860, h + 110))
         lay = QVBoxLayout(self)
         top = QHBoxLayout()
-        top.addWidget(QLabel(f"{result.engine}  •  {result.width}×{result.height}  •  {result.time_ms:.1f} ms"))
+        self.info = QLabel()
+        top.addWidget(self.info)
         top.addStretch(1)
-        save = QPushButton("Save Image  •")
-        save.clicked.connect(lambda: operators.call("image.save"))
+        self.stop = QPushButton("Stop")
+        self.stop.clicked.connect(self._stop)
+        self.stop.setVisible(job is not None)
+        top.addWidget(self.stop)
+        save = QPushButton("Save Image…")
+        save.clicked.connect(self._save)
         top.addWidget(save)
         lay.addLayout(top)
-        label = QLabel()
-        label.setPixmap(QPixmap.fromImage(img))
-        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.label = QLabel()
+        self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         scroll = QScrollArea()
-        scroll.setWidget(label)
+        scroll.setWidget(self.label)
         scroll.setWidgetResizable(True)
         lay.addWidget(scroll, 1)
+        if job is None:
+            self._show(result.rgba, result.width, result.height,
+                       f"{result.engine}  •  {result.width}×{result.height}  •  {result.time_ms:.1f} ms"
+                       + (f"  •  {result.message}" if result.message else ""),
+                       overlay=f"{result.engine}\n{result.message}" if result.placeholder else None)
+        else:
+            self.timer = QTimer(self)
+            self.timer.timeout.connect(self._tick)
+            self.timer.start(0)
+            self._tick()
+
+    def _show(self, rgba, w, h, text, overlay=None):
+        img = QImage(rgba, w, h, w * 4, QImage.Format.Format_RGBA8888).copy()
+        if overlay:   # placeholder engines label their stub output
+            p = QPainter(img)
+            p.setPen(QColor(255, 255, 255, 200))
+            f = QFont()
+            f.setPointSize(max(10, h // 40))
+            p.setFont(f)
+            p.drawText(img.rect(), Qt.AlignmentFlag.AlignCenter, overlay)
+            p.end()
+        self.image = img
+        self.label.setPixmap(QPixmap.fromImage(img))
+        self.info.setText(text)
+
+    def _tick(self):
+        job = self.job
+        try:
+            job.step()
+        except Exception as exc:   # noqa: BLE001 - device errors: stop, keep the window
+            job.cancel()
+            log.error(f"Render failed: {exc}")
+        if job.rgba is not None:
+            state = "done" if job.done and not job.cancelled else ("stopped" if job.cancelled else "rendering")
+            self._show(job.rgba, job.width, job.height,
+                       f"Path Tracer  •  {job.width}×{job.height}  •  {job.samples}/{job.target} samples  •  "
+                       f"{job.elapsed_ms / 1000:.1f} s  •  {state}")
+        if job.done:
+            self.timer.stop()
+            self.stop.setVisible(False)
+            log.info(f"Render finished: {job.samples} samples in {job.elapsed_ms / 1000:.1f} s")
+
+    def _stop(self):
+        if self.job and not self.job.done:
+            self.job.cancel()
+            self._tick()
+
+    def closeEvent(self, ev):
+        self._stop()
+        super().closeEvent(ev)
+
+    def reject(self):
+        self._stop()
+        super().reject()
+
+    def _save(self):
+        if self.image is None:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Save Render", "render.png",
+                                              "PNG (*.png);;JPEG (*.jpg *.jpeg);;TIFF (*.tif *.tiff)")
+        if path:
+            if self.image.save(path):
+                log.info(f"Saved {path}")
+            else:
+                log.error(f"Could not save {path}")
 
 
 # =========================================================================

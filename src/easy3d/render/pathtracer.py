@@ -1,20 +1,375 @@
-"""Path tracer (RT) - placeholder for the future ray-traced engine.
+"""Path tracer (Phase 4): progressive GPU path tracing with hardware ray queries.
 
-TODO(impl): BVH build, camera rays, Principled BSDF sampling, lights,
-            progressive accumulation, denoiser. Lives in cpp/src/render_engine.cpp
-            (PathTracerEngine) and is exposed through easy3d._core.
+The renderer itself lives in C++ (``VulkanViewport.path_trace``, cpp/shaders/pathtrace.comp). This
+module turns a scene into what it needs:
+
+* ``scene_items``: renderable geometry (meshes, guns, humans) with Principled BSDF inputs. Helper
+  objects (cameras, lights, empties, force fields, speakers) are not rendered.
+* ``scene_lights``: light objects in Blender units (W, W/m^2 for the sun).
+* ``trace_settings``: sampling, film and colour management from ``scene.render``, the world colour
+  or the HDRI from ``scene.world``.
+* ``camera_view``: the scene camera with its lens and depth of field (F12).
+
+``RenderJob`` renders an image progressively in short GPU chunks (each well under the Windows GPU
+watchdog), so the render window can show it refining and stay responsive; ``render()`` runs a job
+to completion for agents and scripts.
 """
 
-from ..core.stub import not_implemented
-from .engine import RenderEngine, register
+import math
+import os
+import time
+
+from ..core import log, models
+from ..core.mathutils import Mat4, Vec3
+from ..core.native import core
+from ..core.scene import Mesh
+from . import device
+from .engine import RenderEngine, RenderResult, register
+
+HELPERS = {"CAMERA", "LIGHT", "EMPTY", "FORCE_FIELD", "SPEAKER"}
+LIGHT_TYPES = {"Point": 0, "Sun": 1, "Spot": 2, "Area": 3}
+VIEW_TRANSFORMS = {"Standard": 0, "AgX": 1}
+
+# The accumulation buffer is shared: whoever path traced last owns it. Anyone else must reset.
+_owner = None
+_active_job = None
+
+
+def srgb_to_linear(c):
+    c = min(max(float(c), 0.0), 1.0)
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def available():
+    return device.ray_tracing()
+
+
+def job_running():
+    return _active_job is not None
+
+
+# =============================================================================
+# Scene -> renderer
+# =============================================================================
+def material_values(obj):
+    """(base colour sRGB, [metallic, roughness, emit r, g, b, alpha]) of a mesh object."""
+    mat = obj.material()
+    if mat is None:
+        return (0.8, 0.8, 0.8), [0.0, 0.5, 0.0, 0.0, 0.0, 1.0]
+    em = [c * mat.emission_strength for c in mat.emission]
+    return tuple(mat.base_color), [mat.metallic, mat.roughness, *em, float(getattr(mat, "alpha", 1.0))]
+
+
+def scene_items(scene):
+    """Draw items for every visible renderable object (see module docstring)."""
+    items = []
+    for obj in scene.objects:
+        if not obj.visible or obj.type in HELPERS:
+            continue
+        if isinstance(obj.data, Mesh):
+            if not obj.data.faces:
+                continue
+            color, material = material_values(obj)
+            parts = [(obj.data, color, material)]
+        elif models.has_model(obj):
+            parts = [(p.mesh, p.color, [p.metallic, p.roughness, *p.emission, 1.0])
+                     for p in models.display_parts(obj)]
+        else:
+            continue
+        model = list(obj.matrix_world().m)
+        for mesh, color, material in parts:
+            items.append((device.mesh_key(mesh), model, tuple(color), 0, 0, material))
+    return items
+
+
+def light_params(scene):
+    """Plain-data lights (hashable for change detection); see ``to_core_lights``."""
+    out = []
+    for obj in scene.objects:
+        if not obj.visible or obj.type != "LIGHT":
+            continue
+        p = obj.props
+        kind = p.get("light_type", "Point")
+        M = obj.matrix_world()
+        d = M.transform_dir((0, 0, -1)).normalized()
+        u, v = M.transform_dir((1, 0, 0)), M.transform_dir((0, 1, 0))
+        size = float(p.get("size", 1.0))
+        out.append((
+            LIGHT_TYPES.get(kind, 0),
+            tuple(obj.location), (d.x, d.y, d.z),
+            tuple(srgb_to_linear(c) for c in p.get("color", (1.0, 1.0, 1.0))),
+            float(p.get("power", 3.0 if kind == "Sun" else 1000.0)),
+            float(p.get("radius", 0.1)),
+            float(p.get("angle", 0.526)),
+            float(p.get("spot_size", 45.0)), float(p.get("spot_blend", 0.15)),
+            (u.x, u.y, u.z), (v.x, v.y, v.z),
+            size * u.length(), float(p.get("size_y", size)) * v.length(),
+        ))
+    return out
+
+
+def to_core_lights(params):
+    lights = []
+    for (kind, pos, d, color, power, radius, angle, spot, blend, u, v, sx, sy) in params:
+        light = core.Light()
+        light.type = kind
+        light.position = core.Vec3(*pos)
+        light.direction = core.Vec3(*d)
+        light.color = core.Vec3(*color)
+        light.power = power
+        light.radius = radius
+        light.angle = angle
+        light.spot_size = spot
+        light.spot_blend = blend
+        light.axis_u = core.Vec3(*u)
+        light.axis_v = core.Vec3(*v)
+        light.size_x = sx
+        light.size_y = sy
+        lights.append(light)
+    return lights
+
+
+def settings_params(scene, preview):
+    """Plain-data trace settings (hashable); see ``to_core_settings``."""
+    r, w = scene.render, scene.world
+    strength = float(w.strength)
+    world = tuple(srgb_to_linear(c) * strength for c in w.color)
+    return (
+        int(getattr(r, "preview_samples" if preview else "samples", 128)),
+        int(getattr(r, "max_bounces", 8)),
+        float(getattr(r, "clamp_indirect", 10.0)),
+        float(getattr(r, "exposure", 0.0)),
+        VIEW_TRANSFORMS.get(getattr(r, "view_transform", "AgX"), 1),
+        bool(getattr(r, "film_transparent", False)) and not preview,
+        float(getattr(r, "adaptive_threshold", 0.01)) if getattr(r, "use_adaptive", True) else 0.0,
+        world, strength, float(getattr(w, "hdri_rotation", 0.0)),
+    )
+
+
+def to_core_settings(params, samples, aperture=0.0, focus=10.0, outline=False):
+    (max_samples, bounces, clamp, exposure, view, transparent, threshold, world, strength, rot) = params
+    s = core.PathTraceSettings()
+    s.samples = samples
+    s.max_samples = max(1, max_samples)
+    s.max_bounces = bounces
+    s.clamp_indirect = clamp
+    s.exposure = exposure
+    s.view_transform = view
+    s.transparent = transparent
+    s.adaptive_threshold = threshold
+    s.adaptive_min_samples = max(8, min(64, max_samples // 16))
+    s.aperture = aperture
+    s.focus_distance = focus
+    s.world_color = core.Vec3(*world)
+    s.env_strength = strength
+    s.env_rotation = rot
+    s.outline = outline
+    return s
+
+
+# -- HDRI --------------------------------------------------------------------------------------------
+_env_loaded = ""
+
+
+def resolve_hdri(path):
+    """Absolute path of a world HDRI (relative paths are relative to the repository / app root)."""
+    if not path:
+        return ""
+    if os.path.isabs(path):
+        return path
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+    return os.path.join(root, path)
+
+
+def ensure_environment(scene):
+    """Load / clear the HDRI to match ``scene.world.hdri``. True when it changed."""
+    global _env_loaded
+    want = resolve_hdri(getattr(scene.world, "hdri", "") or "")
+    if want == _env_loaded:
+        return False
+    vp = device.get()
+    _env_loaded = want
+    if not want:
+        vp.clear_environment()
+        return True
+    try:
+        t0 = time.perf_counter()
+        vp.load_environment(want)
+        log.info(f"HDRI {os.path.basename(want)} loaded in {(time.perf_counter() - t0) * 1000:.0f} ms")
+    except (RuntimeError, ValueError, OSError) as exc:
+        log.error(f"Could not load HDRI {want}: {exc}")
+        vp.clear_environment()
+    return True
+
+
+# -- camera ------------------------------------------------------------------------------------------
+def scene_camera(scene):
+    cam = getattr(scene, "camera", None)
+    if cam is not None and cam in scene.objects:
+        return cam
+    return next((o for o in scene.objects if o.type == "CAMERA"), None)
+
+
+def camera_view(cam, width, height):
+    """(view, proj, aperture radius m, focus distance m) for a camera object (Blender conventions:
+    looks down its local -Z, sensor width fitted to the larger image side)."""
+    p = cam.props
+    R = Mat4.rotation_euler(*cam.rotation)
+    t = cam.location
+    m = R.m
+    # view = [R^T | -R^T t]
+    rt = [m[0], m[4], m[8], m[1], m[5], m[9], m[2], m[6], m[10]]
+    view = Mat4([
+        rt[0], rt[1], rt[2], -(rt[0] * t.x + rt[1] * t.y + rt[2] * t.z),
+        rt[3], rt[4], rt[5], -(rt[3] * t.x + rt[4] * t.y + rt[5] * t.z),
+        rt[6], rt[7], rt[8], -(rt[6] * t.x + rt[7] * t.y + rt[8] * t.z),
+        0, 0, 0, 1,
+    ])
+    lens = max(1.0, float(p.get("lens", 50.0)))
+    sensor = max(1.0, float(p.get("sensor", 36.0)))
+    aspect = width / max(1, height)
+    half = math.atan(sensor / 2.0 / lens)      # along the larger side
+    fov_y = 2 * (math.atan(math.tan(half) / aspect) if aspect >= 1 else half)
+    proj = Mat4.perspective(math.degrees(fov_y), aspect, float(p.get("clip_start", 0.1)),
+                            float(p.get("clip_end", 1000.0)))
+    aperture = 0.0
+    if p.get("dof", False):
+        fstop = max(0.1, float(p.get("fstop", 2.8)))
+        aperture = (lens / 1000.0) / (2.0 * fstop)
+    return view, proj, aperture, float(p.get("focus_distance", 10.0))
+
+
+# =============================================================================
+# Progressive render job
+# =============================================================================
+class RenderJob:
+    """A final render, advanced in chunks by ``step()``."""
+
+    BUDGET_MS = 120.0   # per step: responsive UI, far below the Windows 2 s GPU watchdog
+
+    def __init__(self, scene, view, proj, width, height, aperture=0.0, focus=10.0):
+        global _active_job
+        if not available():
+            raise RuntimeError("The path tracer needs a GPU with hardware ray tracing (Vulkan ray queries).")
+        self.width, self.height = width, height
+        self.view, self.proj = list(view.m), list(proj.m)
+        self.items = scene_items(scene)
+        ensure_environment(scene)
+        self.lights = to_core_lights(light_params(scene))
+        self.params = settings_params(scene, preview=False)
+        self.target = self.params[0]
+        self.aperture, self.focus = aperture, focus
+        self.samples = 0
+        self.rgba = None
+        self.done = False
+        self.cancelled = False
+        self.chunk = 1
+        self.started = time.perf_counter()
+        self.elapsed_ms = 0.0
+        self._first = True
+        _active_job = self
+
+    def step(self):
+        global _owner
+        if self.done:
+            return
+        t0 = time.perf_counter()
+        r = device.get().path_trace(self.width, self.height, self.view, self.proj, self.items, self.lights,
+                                    to_core_settings(self.params, self.chunk, self.aperture, self.focus),
+                                    self._first or _owner is not self)
+        _owner = self
+        self._first = False
+        ms = (time.perf_counter() - t0) * 1000.0
+        if ms > 0:
+            self.chunk = max(1, min(256, int(self.chunk * self.BUDGET_MS / ms)))
+        self.rgba, self.samples = r["rgba"], r["samples"]
+        self.elapsed_ms = (time.perf_counter() - self.started) * 1000.0
+        if self.samples >= self.target or r["active_pixels"] == 0:
+            self.finish()
+
+    def cancel(self):
+        self.cancelled = True
+        self.finish()
+
+    def finish(self):
+        global _active_job
+        self.done = True
+        if _active_job is self:
+            _active_job = None
+
+    @property
+    def progress(self):
+        return min(1.0, self.samples / max(1, self.target))
+
+    def result(self, label="Path Tracer (RT)"):
+        note = f"{self.samples} samples" + (" (stopped)" if self.cancelled else "")
+        return RenderResult(self.width, self.height, self.rgba, label, self.elapsed_ms, note)
 
 
 @register
 class PathTracerEngine(RenderEngine):
     idname = "PATHTRACER"
     label = "Path Tracer (RT)"
-    is_placeholder = True
 
-    def render(self, scene, view_matrix, proj_matrix, width, height):
-        not_implemented("Path Tracer (RT) render")
-        return None
+    def available(self):
+        return available()
+
+    def start(self, scene, view_matrix, proj_matrix, width, height, aperture=0.0, focus=10.0):
+        return RenderJob(scene, view_matrix, proj_matrix, width, height, aperture, focus)
+
+    def render(self, scene, view_matrix, proj_matrix, width, height, aperture=0.0, focus=10.0):
+        """Blocking render (agents, scripts). Returns None when ray tracing is unavailable."""
+        if not available():
+            log.error("Path Tracer: no GPU with hardware ray tracing; use the Raster engine")
+            return None
+        job = self.start(scene, view_matrix, proj_matrix, width, height, aperture, focus)
+        try:
+            while not job.done:
+                job.step()
+        finally:
+            job.finish()
+        return job.result(self.label)
+
+
+class ViewportTracer:
+    """Rendered viewport shading: keeps refining while nothing changes, starts over when the view,
+    the scene, the lights or the settings change."""
+
+    FRAME_MS = 40.0
+
+    def __init__(self):
+        self.sig = None
+        self.samples = 0
+        self.target = 0
+        self.done = False
+        self.chunk = 1
+        self.rgba = None
+
+    def frame(self, scene, w, h, view, proj, outline_changed):
+        """RGBA bytes for this paint, or the cached image when converged and unchanged."""
+        global _owner
+        env_changed = ensure_environment(scene)
+        items = scene_items(scene)
+        lights = light_params(scene)
+        params = settings_params(scene, preview=True)
+        sig = (w, h, tuple(view.m), tuple(proj.m), repr(items), tuple(lights), params,
+               getattr(scene.world, "hdri", ""))
+        reset = sig != self.sig or env_changed or _owner is not self
+        if not reset and self.done and not outline_changed and self.rgba is not None:
+            return self.rgba
+        if reset:
+            self.sig, self.chunk, self.done = sig, 1, False
+        samples = 0 if self.done else self.chunk
+        t0 = time.perf_counter()
+        r = device.get().path_trace(w, h, list(view.m), list(proj.m), items, to_core_lights(lights),
+                                    to_core_settings(params, samples, outline=True), reset)
+        _owner = self
+        ms = (time.perf_counter() - t0) * 1000.0
+        if samples and ms > 0:
+            self.chunk = max(1, min(64, int(samples * self.FRAME_MS / ms)))
+        self.rgba, self.samples, self.target = r["rgba"], r["samples"], params[0]
+        self.done = self.samples >= self.target or (r["active_pixels"] == 0 and self.samples > 0)
+        return self.rgba
+
+    def status(self):
+        return f"{self.samples}/{self.target} samples" + (" (done)" if self.done else "")

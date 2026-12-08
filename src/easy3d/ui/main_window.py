@@ -24,7 +24,8 @@ from ..core import autosave, crash, events, files, log, operators
 from ..core.undo import stack as undo_stack
 from ..core.native import describe as native_describe
 from ..core.startup import load_startup_scene
-from ..render import get_engine
+from ..core.mathutils import Mat4
+from ..render import get_engine, pathtracer
 from . import file_ui, menus
 from .addon_api import AddonAPI
 from .dialogs import OperatorSearch, PreferencesDialog, RenderWindow
@@ -201,15 +202,35 @@ class MainWindow(QMainWindow):
         w = max(4, r.resolution_x * r.resolution_percent // 100)
         h = max(4, r.resolution_y * r.resolution_percent // 100)
         engine = get_engine(r.engine)
-        V, P = self.viewport.view_matrices()   # TODO(impl): use the scene's active camera
-        log.info(f"Rendering {w}×{h} with {engine.label}...")
-        result = engine.render(scene, V, P, w, h)
-        if result is None:
-            return
-        win = RenderWindow(result, self)
+        cam = pathtracer.scene_camera(scene)
+        if cam is not None:
+            V, P, aperture, focus = pathtracer.camera_view(cam, w, h)
+            source = f"camera {cam.name}"
+        else:
+            V, P = self.viewport.view_matrices()
+            cam_vp = self.viewport.cam
+            if not cam_vp.ortho:   # the render's own aspect ratio, not the viewport's
+                P = Mat4.perspective(cam_vp.fov, w / h, cam_vp.near, cam_vp.far)
+            aperture, focus, source = 0.0, 10.0, "the viewport (add a camera to frame renders)"
+        if engine.idname == "PATHTRACER" and not engine.available():
+            log.warn("Path Tracer needs a GPU with hardware ray tracing; rendering with the Raster engine")
+            engine = get_engine("RASTER")
+        log.info(f"Rendering {w}×{h} with {engine.label} from {source}...")
+        if hasattr(engine, "start"):
+            try:
+                job = engine.start(scene, V, P, w, h, aperture, focus)
+            except RuntimeError as exc:
+                log.error(f"Render failed: {exc}")
+                return
+            win = RenderWindow(parent=self, job=job)
+        else:
+            result = engine.render(scene, V, P, w, h)
+            if result is None:
+                return
+            win = RenderWindow(result, self)
+            log.info(f"Render finished in {result.time_ms:.1f} ms")
         self._render_windows.append(win)
         win.show()
-        log.info(f"Render finished in {result.time_ms:.1f} ms")
 
     def _search(self):
         dlg = OperatorSearch(self)

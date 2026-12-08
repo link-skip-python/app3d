@@ -8,6 +8,10 @@
 // Pipeline: G-buffer pass (albedo+metallic, world normal+roughness, emission, object ID, depth),
 // then a fullscreen composite pass (Solid studio lighting or Material Preview PBR, background,
 // depth-aware grid, selection outline from the ID buffer), then a supersample resolve.
+//
+// Path tracing (Phase 4, decision #12): on GPUs with VK_KHR_ray_query, every uploaded mesh also
+// gets a BLAS; path_trace() builds a TLAS from the draw items and accumulates samples
+// progressively in a compute shader (cpp/shaders/pathtrace.comp).
 #pragma once
 
 #include <cstdint>
@@ -32,6 +36,50 @@ struct DrawItem {
     Vec3 emission{0, 0, 0};      // linear, already multiplied by strength
     uint32_t object_id = 0;      // 1..0xFFFFFF, 0 = background
     uint32_t flags = 0;          // DrawFlags
+    double alpha = 1.0;          // path tracer: opacity (stochastic transparency)
+};
+
+enum class LightType : int { Point = 0, Sun = 1, Spot = 2, Area = 3 };
+
+// A light in Blender's units. The path tracer converts them: point / spot intensity = power / 4pi
+// W/sr, area radiance = power / (pi * area), sun irradiance = power (W/m^2).
+struct Light {
+    int type = 0;                     // LightType
+    Vec3 position{0, 0, 0};
+    Vec3 direction{0, 0, -1};         // where the light points (sun, spot, area); unit
+    Vec3 color{1, 1, 1};              // linear
+    double power = 1000.0;            // W; sun: strength in W/m^2
+    double radius = 0.1;              // point / spot: soft shadow radius (m)
+    double angle = 0.526;             // sun: angular diameter (degrees)
+    double spot_size = 45.0;          // spot: full cone angle (degrees)
+    double spot_blend = 0.15;
+    Vec3 axis_u{1, 0, 0}, axis_v{0, 1, 0};   // area: unit edge directions
+    double size_x = 1.0, size_y = 1.0;       // area: rectangle size (m)
+};
+
+struct PathTraceSettings {
+    int samples = 1;                  // samples per pixel to add in this call
+    int max_samples = 1024;           // stop accumulating at this count
+    int max_bounces = 8;
+    double clamp_indirect = 10.0;     // 0 = off
+    double exposure = 0.0;            // stops
+    int view_transform = 1;           // 0 Standard (sRGB), 1 AgX
+    bool transparent = false;         // film: background alpha 0
+    double adaptive_threshold = 0.01; // 0 = off
+    int adaptive_min_samples = 16;
+    double aperture = 0.0;            // depth of field: lens radius (m), 0 = pinhole
+    double focus_distance = 10.0;
+    Vec3 world_color{0.05, 0.05, 0.05};   // linear, uniform world when no HDRI is loaded
+    double env_strength = 1.0;
+    double env_rotation = 0.0;        // degrees around Z
+    bool outline = true;              // selection outline from the last render()'s ID buffer
+    uint32_t seed = 0;
+};
+
+struct PathTraceResult {
+    std::vector<uint8_t> rgba;        // width*height*4, top row first, display encoded
+    int samples = 0;                  // samples per pixel so far (upper bound with adaptive sampling)
+    uint32_t active_pixels = 0;       // pixels that still took samples in this call (0 = converged)
 };
 
 struct ViewportSettings {
@@ -83,6 +131,19 @@ public:
 
     // Raw ID-buffer value (object_id | flags << 24) of the last rendered frame; 0 = nothing.
     uint32_t pick(int x, int y);
+
+    // -- path tracer (needs ray_tracing_supported()) --------------------------------------------
+    // Adds settings.samples samples per pixel to the accumulation and returns the image. reset
+    // (or a new size) starts over: pass it whenever the camera, the items, the lights or the
+    // world changed. view/proj as for render().
+    PathTraceResult path_trace(int width, int height, const Mat4& view, const Mat4& proj,
+                               const std::vector<DrawItem>& items, const std::vector<Light>& lights,
+                               const PathTraceSettings& settings, bool reset);
+    // Equirectangular HDRI (linear RGB, width*height*3 floats, top row first), importance sampled.
+    void set_environment(int width, int height, const std::vector<float>& rgb);
+    void load_environment(const std::string& hdr_path);   // Radiance .hdr
+    void clear_environment();
+    bool has_environment() const;
 
     // A G-buffer pass of the last frame, at the internal (supersampled) resolution, visualised:
     // "depth" (near = white), "normal" (world, 0.5 + 0.5 n), "albedo", "id" (id_color per object),

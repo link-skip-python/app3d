@@ -1,9 +1,11 @@
 """Properties editor: vertical tabs (Render, Output, Scene, World, Object, Modifiers,
 Particles, Physics, Constraints, Data, Material, Texture) like Blender."""
 
+import os
+
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QCheckBox, QComboBox, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QMenu, QPushButton, QScrollArea, QTabWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
@@ -12,7 +14,7 @@ from ...core.context import TOOLS
 from ...core.mathutils import Vec3
 from ...core.scene import Mesh
 from ...core.stub import not_implemented
-from ...render import REGISTRY as ENGINES
+from ...render import REGISTRY as ENGINES, pathtracer
 from ...sim import REGISTRY as SIMS, add_simulation, by_category, remove_simulation
 from ..widgets import CollapsiblePanel, ColorButton, FloatField, IntField, Vec3Field, build_schema_form
 
@@ -139,12 +141,46 @@ class PropertiesEditor(QWidget):
         top.add_row("Engine", engine)
         lay.addWidget(top)
 
+        def setter(name, redraw=True):
+            return lambda v: (setattr(r, name, v), events.emit("redraw") if redraw else None)
+
         sampling = CollapsiblePanel("Sampling")
+        vs = IntField(getattr(r, "preview_samples", 512), 1, 65536)
+        vs.valueChanged.connect(setter("preview_samples"))
+        sampling.add_row("Viewport Samples", vs)
         s = IntField(r.samples, 1, 65536)
-        s.valueChanged.connect(lambda v: setattr(r, "samples", v))
-        sampling.add_row("Samples", s)
-        sampling.add_row("Denoise", QCheckBox())
+        s.valueChanged.connect(setter("samples", False))
+        sampling.add_row("Render Samples", s)
+        ad = QCheckBox()
+        ad.setChecked(bool(getattr(r, "use_adaptive", True)))
+        ad.toggled.connect(setter("use_adaptive"))
+        sampling.add_row("Adaptive Sampling", ad)
+        th = FloatField(getattr(r, "adaptive_threshold", 0.01), 0.005, 3, 0.001, 1.0)
+        th.valueChanged.connect(setter("adaptive_threshold"))
+        sampling.add_row("Noise Threshold", th)
+        sampling.add_row("Denoise  •", QCheckBox())
         lay.addWidget(sampling)
+
+        paths = CollapsiblePanel("Light Paths")
+        mb = IntField(getattr(r, "max_bounces", 8), 0, 1024)
+        mb.valueChanged.connect(setter("max_bounces"))
+        paths.add_row("Max Bounces", mb)
+        cl = FloatField(getattr(r, "clamp_indirect", 10.0), 1.0, 1, 0.0, 1e6)
+        cl.valueChanged.connect(setter("clamp_indirect"))
+        paths.add_row("Clamp Indirect", cl)
+        lay.addWidget(paths)
+
+        film = CollapsiblePanel("Film & Colour")
+        tr = QCheckBox()
+        tr.setChecked(bool(getattr(r, "film_transparent", False)))
+        tr.toggled.connect(setter("film_transparent", False))
+        film.add_row("Transparent", tr)
+        film.add_row("View Transform", self._combo(["AgX", "Standard"], getattr(r, "view_transform", "AgX"),
+                                                    setter("view_transform")))
+        ex = FloatField(getattr(r, "exposure", 0.0), 0.1, 2, -32, 32)
+        ex.valueChanged.connect(setter("exposure"))
+        film.add_row("Exposure", ex)
+        lay.addWidget(film)
 
         fmt = CollapsiblePanel("Format")
         rx, ry, rp = IntField(r.resolution_x, 4, 16384), IntField(r.resolution_y, 4, 16384), IntField(r.resolution_percent, 1, 100)
@@ -212,12 +248,39 @@ class PropertiesEditor(QWidget):
         c.colorChanged.connect(lambda v: (setattr(world, "color", v), events.emit("redraw")))
         p.add_row("Colour", c)
         st = FloatField(world.strength, 0.1, 3, 0, 1000)
-        st.valueChanged.connect(lambda v: setattr(world, "strength", v))
+        st.valueChanged.connect(lambda v: (setattr(world, "strength", v), events.emit("redraw")))
         p.add_row("Strength", st)
-        hdri = QPushButton("Load HDRI  •")
-        hdri.clicked.connect(lambda: not_implemented("HDRI environment"))
-        p.add_row("", hdri)
         lay.addWidget(p)
+
+        env = CollapsiblePanel("HDRI Environment")
+        name = os.path.basename(getattr(world, "hdri", "") or "") or "(none - uniform colour)"
+        env.add_row("Image", _label(name, False))
+        row = QHBoxLayout()
+        load = QPushButton("Load HDRI…")
+        load.clicked.connect(lambda: self._load_hdri(world))
+        clear = QPushButton("Clear")
+        clear.clicked.connect(lambda: self._set_hdri(world, ""))
+        row.addWidget(load)
+        row.addWidget(clear)
+        box = QWidget()
+        box.setLayout(row)
+        env.add_row("", box)
+        rot = FloatField(getattr(world, "hdri_rotation", 0.0), 5.0, 1, -360, 360, "°")
+        rot.valueChanged.connect(lambda v: (setattr(world, "hdri_rotation", v), events.emit("redraw")))
+        env.add_row("Rotation", rot)
+        env.add_row("", _label("Used by the Path Tracer (Rendered shading, F12).", False))
+        lay.addWidget(env)
+
+    def _load_hdri(self, world):
+        start = pathtracer.resolve_hdri("assets/hdris/polyhaven")
+        path, _ = QFileDialog.getOpenFileName(self, "Load HDRI", start, "Radiance HDR (*.hdr);;All files (*)")
+        if path:
+            self._set_hdri(world, path)
+
+    def _set_hdri(self, world, path):
+        world.hdri = path
+        events.emit("redraw")
+        events.emit("scene")
 
     # -- Object -------------------------------------------------------------------------
     def _page_object(self, lay):

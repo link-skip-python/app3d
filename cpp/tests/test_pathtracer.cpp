@@ -1,0 +1,273 @@
+// Path tracer (Phase 4): HDR loading and sampling tables run everywhere; the rendering tests need a
+// GPU with ray queries and are skipped without one (they check radiometry against closed forms).
+#include <catch_amalgamated.hpp>
+
+#include <cmath>
+#include <memory>
+#include <stdexcept>
+#include <string>
+
+#include "easy3d/hdr.hpp"
+#include "easy3d/math.hpp"
+#include "easy3d/vk_viewport.hpp"
+
+using namespace easy3d;
+using Catch::Approx;
+
+namespace {
+
+std::vector<unsigned char> hdr_bytes(const std::string& header, const std::vector<unsigned char>& pixels) {
+    std::vector<unsigned char> out(header.begin(), header.end());
+    out.insert(out.end(), pixels.begin(), pixels.end());
+    return out;
+}
+
+VulkanViewport* rt_viewport() {
+    static std::unique_ptr<VulkanViewport> vp;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        try {
+            vp = std::make_unique<VulkanViewport>();
+        } catch (const std::exception& e) {
+            WARN("No Vulkan device: " << e.what());
+        }
+    }
+    return vp && vp->ray_tracing_supported() ? vp.get() : nullptr;
+}
+
+double srgb_to_linear(double c) { return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4); }
+
+double pixel_linear(const PathTraceResult& r, int w, int x, int y, int c = 0) {
+    return srgb_to_linear(r.rgba[(static_cast<size_t>(y) * w + x) * 4 + c] / 255.0);
+}
+
+// Average linear value of channel c over a centred square of (2k+1)^2 pixels.
+double centre_linear(const PathTraceResult& r, int w, int h, int k = 2, int c = 0) {
+    double sum = 0;
+    for (int y = h / 2 - k; y <= h / 2 + k; ++y)
+        for (int x = w / 2 - k; x <= w / 2 + k; ++x) sum += pixel_linear(r, w, x, y, c);
+    return sum / ((2 * k + 1) * (2 * k + 1));
+}
+
+// A 20 m x 20 m floor at z = 0 seen from straight above.
+void floor_scene(VulkanViewport& vp, std::vector<DrawItem>& items, Mat4& view, Mat4& proj, Vec3 color) {
+    vp.upload_mesh(900, {{-10, -10, 0}, {10, -10, 0}, {10, 10, 0}, {-10, 10, 0}}, {{0, 1, 2, 3}}, 0.0);
+    DrawItem it;
+    it.mesh_key = 900;
+    it.object_id = 1;
+    it.color = color;
+    it.roughness = 1.0;
+    items = {it};
+    view = Mat4::look_at({0, 0, 5}, {0, 0, 0}, {0, 1, 0});
+    proj = Mat4::perspective(30, 1.0, 0.1, 100);
+}
+
+PathTraceSettings standard(int samples) {
+    PathTraceSettings s;
+    s.samples = samples;
+    s.max_samples = 100000;
+    s.view_transform = 0;   // Standard: pixel = sRGB(radiance)
+    s.adaptive_threshold = 0.0;
+    s.clamp_indirect = 0.0;
+    s.outline = false;
+    s.world_color = {0, 0, 0};
+    return s;
+}
+
+}  // namespace
+
+TEST_CASE("HDR files decode (flat and RLE scanlines)", "[hdr]") {
+    // 2 x 1 flat: (1, 0.5, 0.25) and black. RGBE: mantissas 128/64/32 with exponent 129.
+    auto img = decode_hdr(hdr_bytes("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n",
+                                    {128, 64, 32, 129, 0, 0, 0, 0}));
+    REQUIRE(img.width == 2);
+    REQUIRE(img.height == 1);
+    CHECK(img.rgb[0] == Approx(1.0).epsilon(0.01));
+    CHECK(img.rgb[1] == Approx(0.5).epsilon(0.01));
+    CHECK(img.rgb[2] == Approx(0.25).epsilon(0.02));
+    CHECK(img.rgb[3] == 0.0f);
+
+    // 8 x 1 new-style RLE: each channel is one run of 8.
+    std::vector<unsigned char> rle = {2, 2, 0, 8};
+    for (unsigned char v : {128, 128, 128, 130}) {
+        rle.push_back(128 + 8);
+        rle.push_back(v);
+    }
+    auto img2 = decode_hdr(hdr_bytes("#?RADIANCE\n\n-Y 1 +X 8\n", rle));
+    REQUIRE(img2.rgb.size() == 24u);
+    for (float v : img2.rgb) CHECK(v == Approx(2.0).epsilon(0.01));
+
+    CHECK_THROWS(decode_hdr(hdr_bytes("#?RADIANCE\n\n+Y 1 +X 2\n", {0, 0, 0, 0, 0, 0, 0, 0})));
+    CHECK_THROWS(decode_hdr(hdr_bytes("#?RADIANCE\n\n-Y 1 +X 2\n", {1, 2, 3})));
+    CHECK_THROWS(decode_hdr(hdr_bytes("P6\n", {})));
+}
+
+TEST_CASE("environment sampling tables", "[hdr]") {
+    const int w = 16, h = 8;
+    std::vector<float> rgb(static_cast<size_t>(w) * h * 3, 0.1f);
+    for (int c = 0; c < 3; ++c) rgb[(3 * w + 5) * 3 + c] = 100.0f;   // a "sun"
+    EnvSampling s = build_env_sampling(w, h, rgb);
+    REQUIRE(s.marginal.size() == static_cast<size_t>(h + 1));
+    REQUIRE(s.conditional.size() == static_cast<size_t>(h * (w + 1)));
+    CHECK(s.marginal.front() == 0.0f);
+    CHECK(s.marginal.back() == 1.0f);
+    double total = 0;
+    for (float p : s.pdf) total += p;
+    CHECK(total / (w * h) == Approx(1.0).epsilon(1e-4));   // pdf integrates to 1 over (u, v)
+    const float sun = s.pdf[3 * w + 5];
+    for (float p : s.pdf) CHECK(p <= sun);
+    // The 3x3 neighbourhood shares the sun's weight (it covers the bilinear fringe).
+    CHECK(s.pdf[3 * w + 6] == Approx(sun));
+    CHECK(s.pdf[2 * w + 5] == Approx(sun * std::sin(3.14159265 * 2.5 / h) / std::sin(3.14159265 * 3.5 / h)));
+    CHECK(s.pdf[6 * w + 12] < sun * 0.01);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) CHECK(s.conditional[y * (w + 1) + x] <= s.conditional[y * (w + 1) + x + 1]);
+    CHECK_THROWS(build_env_sampling(w, h, std::vector<float>(5)));
+}
+
+TEST_CASE("path tracer: uniform world is seen unchanged", "[pathtracer]") {
+    VulkanViewport* vp = rt_viewport();
+    if (!vp) SKIP("no Vulkan device with ray queries");
+    vp->clear_environment();
+    PathTraceSettings s = standard(4);
+    s.world_color = {0.5, 0.25, 0.125};
+    Mat4 view = Mat4::look_at({0, 0, 5}, {0, 0, 0}, {0, 1, 0});
+    Mat4 proj = Mat4::perspective(30, 1.0, 0.1, 100);
+    auto r = vp->path_trace(32, 32, view, proj, {}, {}, s, true);
+    REQUIRE(r.rgba.size() == 32u * 32u * 4u);
+    CHECK(r.samples == 4);
+    CHECK(pixel_linear(r, 32, 7, 9, 0) == Approx(0.5).margin(0.01));
+    CHECK(pixel_linear(r, 32, 7, 9, 1) == Approx(0.25).margin(0.01));
+    CHECK(pixel_linear(r, 32, 7, 9, 2) == Approx(0.125).margin(0.01));
+    CHECK(r.rgba[3] == 255);
+
+    s.transparent = true;
+    r = vp->path_trace(32, 32, view, proj, {}, {}, s, true);
+    CHECK(r.rgba[3] == 0);   // film transparent: background alpha 0
+}
+
+TEST_CASE("path tracer: diffuse floor under a uniform sky reflects its albedo", "[pathtracer]") {
+    VulkanViewport* vp = rt_viewport();
+    if (!vp) SKIP("no Vulkan device with ray queries");
+    vp->clear_environment();
+    std::vector<DrawItem> items;
+    Mat4 view, proj;
+    floor_scene(*vp, items, view, proj, {0.8, 0.8, 0.8});
+    PathTraceSettings s = standard(256);
+    s.world_color = {1, 1, 1};
+    auto r = vp->path_trace(48, 48, view, proj, items, {}, s, true);
+    // Lambert under L = 1 from the whole hemisphere: L_out = albedo (+ a little specular, - Fresnel)
+    const double albedo = srgb_to_linear(0.8);
+    CHECK(centre_linear(r, 48, 48) == Approx(albedo).epsilon(0.08));
+}
+
+TEST_CASE("path tracer: point light follows the inverse square law", "[pathtracer]") {
+    VulkanViewport* vp = rt_viewport();
+    if (!vp) SKIP("no Vulkan device with ray queries");
+    vp->clear_environment();
+    std::vector<DrawItem> items;
+    Mat4 view, proj;
+    floor_scene(*vp, items, view, proj, {0.5, 0.5, 0.5});
+    Light l;
+    l.type = static_cast<int>(LightType::Point);
+    l.position = {0, 0, 2};
+    l.power = 100.0;
+    l.radius = 0.0;
+    PathTraceSettings s = standard(64);
+    s.max_bounces = 0;
+    auto r = vp->path_trace(48, 48, view, proj, items, {l}, s, true);
+    const double kPi = 3.14159265358979;
+    const double E = l.power / (4 * kPi) / 4.0;          // intensity / d^2
+    const double expected = srgb_to_linear(0.5) / kPi * E;   // Lambert
+    CHECK(centre_linear(r, 48, 48, 1) == Approx(expected).epsilon(0.1));
+
+    // Soft (radius 0.25) lights deliver nearly the same irradiance from 2 m away.
+    l.radius = 0.25;
+    r = vp->path_trace(48, 48, view, proj, items, {l}, s, true);
+    CHECK(centre_linear(r, 48, 48, 1) == Approx(expected).epsilon(0.1));
+}
+
+TEST_CASE("path tracer: sun and area lights", "[pathtracer]") {
+    VulkanViewport* vp = rt_viewport();
+    if (!vp) SKIP("no Vulkan device with ray queries");
+    vp->clear_environment();
+    std::vector<DrawItem> items;
+    Mat4 view, proj;
+    floor_scene(*vp, items, view, proj, {0.5, 0.5, 0.5});
+    const double kPi = 3.14159265358979;
+    const double rho = srgb_to_linear(0.5);
+    PathTraceSettings s = standard(64);
+    s.max_bounces = 0;
+
+    Light sun;
+    sun.type = static_cast<int>(LightType::Sun);
+    sun.direction = {0, 0, -1};
+    sun.power = 2.0;
+    auto r = vp->path_trace(48, 48, view, proj, items, {sun}, s, true);
+    CHECK(centre_linear(r, 48, 48) == Approx(rho / kPi * 2.0).epsilon(0.1));
+
+    // 2 m x 2 m area light 1 m above, radiance 0.5. On-axis form factor of a rectangle from four
+    // corner rectangles with x = y = 1: F = 4 / (2 pi) * 2 * x / sqrt(1 + x^2) * atan(y / sqrt(1 + x^2)).
+    Light area;
+    area.type = static_cast<int>(LightType::Area);
+    area.position = {0, 0, 1};
+    area.direction = {0, 0, -1};
+    area.size_x = area.size_y = 2.0;
+    area.power = 4.0 * kPi * 0.5;   // radiance = power / (pi * area) = 0.5
+    const double F = 4.0 / (2 * kPi) * 2.0 * (1 / std::sqrt(2.0)) * std::atan(1 / std::sqrt(2.0));
+    s.samples = 256;
+    // The camera looks through the light: lights are invisible to camera rays.
+    r = vp->path_trace(48, 48, view, proj, items, {area}, s, true);
+    CHECK(centre_linear(r, 48, 48) == Approx(rho * 0.5 * F).epsilon(0.1));
+}
+
+TEST_CASE("path tracer: emission, accumulation, adaptive stop and reset", "[pathtracer]") {
+    VulkanViewport* vp = rt_viewport();
+    if (!vp) SKIP("no Vulkan device with ray queries");
+    vp->clear_environment();
+    std::vector<DrawItem> items;
+    Mat4 view, proj;
+    floor_scene(*vp, items, view, proj, {0, 0, 0});
+    items[0].emission = {0.6, 0.3, 0.0};
+    PathTraceSettings s = standard(2);
+    auto r = vp->path_trace(32, 32, view, proj, items, {}, s, true);
+    CHECK(centre_linear(r, 32, 32, 2, 0) == Approx(0.6).margin(0.02));
+    CHECK(centre_linear(r, 32, 32, 2, 1) == Approx(0.3).margin(0.02));
+    r = vp->path_trace(32, 32, view, proj, items, {}, s, false);
+    CHECK(r.samples == 4);
+    CHECK(r.active_pixels == 32u * 32u);
+
+    // A noise-free image converges after the minimum sample count.
+    s.adaptive_threshold = 0.01;
+    s.adaptive_min_samples = 8;
+    s.samples = 16;
+    r = vp->path_trace(32, 32, view, proj, items, {}, s, true);
+    r = vp->path_trace(32, 32, view, proj, items, {}, s, false);
+    CHECK(r.active_pixels == 0u);
+
+    s.max_samples = 3;
+    r = vp->path_trace(32, 32, view, proj, items, {}, s, true);
+    CHECK(r.samples == 3);
+}
+
+TEST_CASE("path tracer: HDRI environment", "[pathtracer]") {
+    VulkanViewport* vp = rt_viewport();
+    if (!vp) SKIP("no Vulkan device with ray queries");
+    // Upper half white (L = 1), lower half black: a floor sees the full upper hemisphere.
+    const int w = 64, h = 32;
+    std::vector<float> rgb(static_cast<size_t>(w) * h * 3, 0.0f);
+    for (int y = 0; y < h / 2; ++y)
+        for (int x = 0; x < w * 3; ++x) rgb[static_cast<size_t>(y) * w * 3 + x] = 1.0f;
+    vp->set_environment(w, h, rgb);
+    REQUIRE(vp->has_environment());
+    std::vector<DrawItem> items;
+    Mat4 view, proj;
+    floor_scene(*vp, items, view, proj, {0.8, 0.8, 0.8});
+    PathTraceSettings s = standard(256);
+    s.env_strength = 1.0;
+    auto r = vp->path_trace(48, 48, view, proj, items, {}, s, true);
+    CHECK(centre_linear(r, 48, 48) == Approx(srgb_to_linear(0.8)).epsilon(0.08));
+    vp->clear_environment();
+    CHECK_FALSE(vp->has_environment());
+}

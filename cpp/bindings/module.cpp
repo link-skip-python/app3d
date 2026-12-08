@@ -164,6 +164,69 @@ PYBIND11_MODULE(_core, m) {
         return r;
     };
 
+    // items: (mesh_key, model[16] row-major, (r, g, b), object_id, flags
+    //         [, (metallic, roughness, emit_r, emit_g, emit_b[, alpha])])
+    auto parse_items = [mat_from](const py::list& items) {
+        std::vector<DrawItem> draw;
+        draw.reserve(items.size());
+        for (const auto& obj : items) {
+            auto t = obj.cast<py::tuple>();
+            if (t.size() < 5) throw py::value_error("draw item needs at least 5 fields");
+            DrawItem d;
+            d.mesh_key = t[0].cast<uint32_t>();
+            d.model = mat_from(t[1].cast<std::vector<double>>());
+            auto col = t[2].cast<std::tuple<double, double, double>>();
+            d.color = Vec3(std::get<0>(col), std::get<1>(col), std::get<2>(col));
+            d.object_id = t[3].cast<uint32_t>();
+            d.flags = t[4].cast<uint32_t>();
+            if (t.size() > 5) {
+                auto mat = t[5].cast<std::vector<double>>();
+                if (mat.size() != 5 && mat.size() != 6) throw py::value_error("material needs 5 or 6 values");
+                d.metallic = mat[0];
+                d.roughness = mat[1];
+                d.emission = Vec3(mat[2], mat[3], mat[4]);
+                if (mat.size() == 6) d.alpha = mat[5];
+            }
+            draw.push_back(d);
+        }
+        return draw;
+    };
+
+    py::class_<Light>(m, "Light", "A light for the path tracer, in Blender's units.")
+        .def(py::init<>())
+        .def_readwrite("type", &Light::type, "0 point, 1 sun, 2 spot, 3 area")
+        .def_readwrite("position", &Light::position)
+        .def_readwrite("direction", &Light::direction)
+        .def_readwrite("color", &Light::color, "linear RGB")
+        .def_readwrite("power", &Light::power, "W (sun: W/m^2)")
+        .def_readwrite("radius", &Light::radius)
+        .def_readwrite("angle", &Light::angle, "sun angular diameter, degrees")
+        .def_readwrite("spot_size", &Light::spot_size)
+        .def_readwrite("spot_blend", &Light::spot_blend)
+        .def_readwrite("axis_u", &Light::axis_u)
+        .def_readwrite("axis_v", &Light::axis_v)
+        .def_readwrite("size_x", &Light::size_x)
+        .def_readwrite("size_y", &Light::size_y);
+
+    py::class_<PathTraceSettings>(m, "PathTraceSettings")
+        .def(py::init<>())
+        .def_readwrite("samples", &PathTraceSettings::samples, "samples per pixel to add in this call")
+        .def_readwrite("max_samples", &PathTraceSettings::max_samples)
+        .def_readwrite("max_bounces", &PathTraceSettings::max_bounces)
+        .def_readwrite("clamp_indirect", &PathTraceSettings::clamp_indirect)
+        .def_readwrite("exposure", &PathTraceSettings::exposure)
+        .def_readwrite("view_transform", &PathTraceSettings::view_transform, "0 Standard, 1 AgX")
+        .def_readwrite("transparent", &PathTraceSettings::transparent)
+        .def_readwrite("adaptive_threshold", &PathTraceSettings::adaptive_threshold)
+        .def_readwrite("adaptive_min_samples", &PathTraceSettings::adaptive_min_samples)
+        .def_readwrite("aperture", &PathTraceSettings::aperture, "lens radius in metres (0 = no depth of field)")
+        .def_readwrite("focus_distance", &PathTraceSettings::focus_distance)
+        .def_readwrite("world_color", &PathTraceSettings::world_color)
+        .def_readwrite("env_strength", &PathTraceSettings::env_strength)
+        .def_readwrite("env_rotation", &PathTraceSettings::env_rotation)
+        .def_readwrite("outline", &PathTraceSettings::outline)
+        .def_readwrite("seed", &PathTraceSettings::seed);
+
     py::class_<VulkanViewport>(m, "VulkanViewport",
                                "Offscreen Vulkan deferred viewport. Raises RuntimeError without a Vulkan 1.3 GPU.")
         .def(py::init<>())
@@ -184,31 +247,10 @@ PYBIND11_MODULE(_core, m) {
         .def("has_mesh", &VulkanViewport::has_mesh)
         .def("clear_meshes", &VulkanViewport::clear_meshes)
         .def("render",
-             [mat_from](VulkanViewport& vp, int w, int h, const std::vector<double>& view,
-                        const std::vector<double>& proj, const py::list& items, const ViewportSettings& settings) {
-                 // items: (mesh_key, model[16] row-major, (r, g, b), object_id, flags
-                 //         [, (metallic, roughness, emit_r, emit_g, emit_b)])
-                 std::vector<DrawItem> draw;
-                 draw.reserve(items.size());
-                 for (const auto& obj : items) {
-                     auto t = obj.cast<py::tuple>();
-                     if (t.size() < 5) throw py::value_error("draw item needs at least 5 fields");
-                     DrawItem d;
-                     d.mesh_key = t[0].cast<uint32_t>();
-                     d.model = mat_from(t[1].cast<std::vector<double>>());
-                     auto col = t[2].cast<Tuple3>();
-                     d.color = Vec3(std::get<0>(col), std::get<1>(col), std::get<2>(col));
-                     d.object_id = t[3].cast<uint32_t>();
-                     d.flags = t[4].cast<uint32_t>();
-                     if (t.size() > 5) {
-                         auto mat = t[5].cast<std::vector<double>>();
-                         if (mat.size() != 5) throw py::value_error("material needs 5 values");
-                         d.metallic = mat[0];
-                         d.roughness = mat[1];
-                         d.emission = Vec3(mat[2], mat[3], mat[4]);
-                     }
-                     draw.push_back(d);
-                 }
+             [mat_from, parse_items](VulkanViewport& vp, int w, int h, const std::vector<double>& view,
+                                     const std::vector<double>& proj, const py::list& items,
+                                     const ViewportSettings& settings) {
+                 std::vector<DrawItem> draw = parse_items(items);
                  Mat4 v = mat_from(view), p = mat_from(proj);
                  std::vector<uint8_t> out;
                  {
@@ -238,5 +280,41 @@ PYBIND11_MODULE(_core, m) {
              },
              py::arg("name"),
              "Visualised G-buffer pass of the last frame: depth, normal, albedo, id or material. "
-             "Returns {width, height, rgba, min, max}; min/max are the depth range in metres.");
+             "Returns {width, height, rgba, min, max}; min/max are the depth range in metres.")
+        .def("path_trace",
+             [mat_from, parse_items](VulkanViewport& vp, int w, int h, const std::vector<double>& view,
+                                     const std::vector<double>& proj, const py::list& items,
+                                     const std::vector<Light>& lights, const PathTraceSettings& settings,
+                                     bool reset) {
+                 std::vector<DrawItem> draw = parse_items(items);
+                 Mat4 v = mat_from(view), p = mat_from(proj);
+                 PathTraceResult r;
+                 {
+                     py::gil_scoped_release release;
+                     r = vp.path_trace(w, h, v, p, draw, lights, settings, reset);
+                 }
+                 py::dict d;
+                 d["rgba"] = py::bytes(reinterpret_cast<const char*>(r.rgba.data()), r.rgba.size());
+                 d["samples"] = r.samples;
+                 d["active_pixels"] = r.active_pixels;
+                 return d;
+             },
+             py::arg("width"), py::arg("height"), py::arg("view"), py::arg("proj"), py::arg("items"),
+             py::arg("lights"), py::arg("settings"), py::arg("reset"),
+             "Add settings.samples samples per pixel (reset = start over). Returns {rgba, samples, "
+             "active_pixels}; active_pixels == 0 means adaptive sampling has converged everywhere.")
+        .def("load_environment",
+             [](VulkanViewport& vp, const std::string& path) {
+                 py::gil_scoped_release release;
+                 vp.load_environment(path);
+             },
+             py::arg("path"), "Load a Radiance .hdr equirectangular HDRI as the world.")
+        .def("set_environment",
+             [](VulkanViewport& vp, int w, int h, const std::vector<float>& rgb) {
+                 py::gil_scoped_release release;
+                 vp.set_environment(w, h, rgb);
+             },
+             py::arg("width"), py::arg("height"), py::arg("rgb"))
+        .def("clear_environment", &VulkanViewport::clear_environment)
+        .def_property_readonly("has_environment", &VulkanViewport::has_environment);
 }

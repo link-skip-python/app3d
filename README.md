@@ -32,6 +32,14 @@ The viewport uses Vulkan 1.3 when it can (offscreen deferred renderer, GPU picki
 it picked. Set `EASY3D_VIEWPORT=painter` to force the pure-Python fallback, or
 `EASY3D_VK_VALIDATION=1` to turn on the Vulkan validation layers while debugging.
 
+### Rendering
+
+The default engine is the **Path Tracer** (Properties ▸ Render). It needs a GPU with Vulkan ray
+queries (NVIDIA RTX, AMD RX 6000+, Intel Arc); elsewhere Easy3D falls back to the raster engine.
+Press **Z** to Rendered shading to watch it refine in the viewport, or **F12** to render from the
+scene camera (with its depth of field). World ▸ HDRI Environment loads any `.hdr` from
+`assets/hdris`. `EASY3D_NO_RT=1` turns the path tracer off for testing the fallback.
+
 ### Files
 
 Scenes are saved as **USD** (`.usdc` binary, `.usda` text), which Blender, Houdini and usdview open
@@ -96,7 +104,7 @@ Texture) are on the right. The bottom is a tabbed area with Timeline, Node Edito
 ```
 src/easy3d/
   core/        mathutils, scene, context, operators (+ ops_builtin), keymap, events, log, stub, native
-  render/      engine interface, raster (stub engine in use now), pathtracer (RT placeholder)
+  render/      engine interface, device (shared Vulkan device + mesh cache), pathtracer, raster (stub)
   sim/         physics (rigid/soft/cloth/collision/force field), fluids, particles+hair,
                gunshot (ballistics, fracture, muzzle flash), human (ragdoll, muscle, crowd, walk/IK)
   audio/       synth (procedural SFX), sequencer (tracks + clips)
@@ -105,7 +113,7 @@ src/easy3d/
   ui/          app, main_window, theme, widgets, menus, dialogs, status_bar
     viewport/  viewport (QPainter fallback renderer), camera, modal transforms, gizmos, header, toolbar
     editors/   outliner, properties, timeline, node_editor, uv_editor, sound_editor, sim_editor, info_log
-cpp/           math, mesh, render_engine (Raster + PathTracer), solvers, synth, pybind11 bindings
+cpp/           math, mesh, Vulkan viewport + path tracer, .hdr loader, solvers, synth, pybind11 bindings
 ```
 
 ## Filling in the stubs
@@ -126,4 +134,4 @@ cpp/           math, mesh, render_engine (Raster + PathTracer), solvers, synth, 
    (adds a depth buffer and speed, and replaces the QPainter fallback).
 2. **Undo stack** and **file save/load**.
 3. **Edit Mode operators** (extrude, bevel, loop cut...) on a proper mesh topology in C++.
-4. **Solvers** in `cpp/include/easy3d/solvers.hpp`, then the **RT path tracer**.
+4. **Solvers** in `cpp/include/easy3d/solvers.hpp`; denoising and node-based materials for the path tracer.

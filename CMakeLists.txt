@@ -23,7 +23,7 @@ find_program(GLSLANG glslangValidator
 set(SHADER_OUT ${CMAKE_CURRENT_BINARY_DIR}/generated/shaders)
 file(MAKE_DIRECTORY ${SHADER_OUT})
 set(SHADER_HEADERS)
-foreach(SRC gbuffer.vert gbuffer.frag composite.vert composite.frag downsample.frag)
+foreach(SRC gbuffer.vert gbuffer.frag composite.vert composite.frag downsample.frag pathtrace.comp)
     string(REPLACE "." "_" VAR ${SRC})
     set(OUT ${SHADER_OUT}/${VAR}.h)
     add_custom_command(
@@ -53,6 +53,7 @@ endif()
 
 # --- Engine code shared by the module and the tests ------------------------------------------------
 add_library(easy3d_engine STATIC
+    cpp/src/hdr.cpp
     cpp/src/math.cpp
     cpp/src/mesh.cpp
     cpp/src/render_engine.cpp
@@ -85,6 +86,7 @@ if(EASY3D_BUILD_TESTS)
     add_executable(easy3d_tests
         cpp/tests/test_math.cpp
         cpp/tests/test_vk_viewport.cpp
+        cpp/tests/test_pathtracer.cpp
         ${TP}/catch2/catch_amalgamated.cpp)
     target_include_directories(easy3d_tests SYSTEM PRIVATE ${TP}/catch2)
     target_link_libraries(easy3d_tests PRIVATE easy3d_engine)

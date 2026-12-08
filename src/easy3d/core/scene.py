@@ -77,11 +77,19 @@ class Object:
 
 class RenderSettings:
     def __init__(self):
-        self.engine = "RASTER"
+        self.engine = "PATHTRACER"
         self.resolution_x = 1920
         self.resolution_y = 1080
         self.resolution_percent = 50
-        self.samples = 64
+        self.samples = 128               # final render (F12)
+        self.preview_samples = 512       # Rendered viewport shading
+        self.use_adaptive = True         # stop pixels whose noise is below the threshold
+        self.adaptive_threshold = 0.01
+        self.max_bounces = 8
+        self.clamp_indirect = 10.0       # 0 = off; tames fireflies
+        self.film_transparent = False
+        self.view_transform = "AgX"      # or "Standard"
+        self.exposure = 0.0              # stops
         self.output_path = "//render/"
         self.file_format = "PNG"
 
@@ -90,6 +98,8 @@ class WorldSettings:
     def __init__(self):
         self.color = (0.05, 0.05, 0.05)
         self.strength = 1.0
+        self.hdri = ""                   # .hdr environment (path tracer); "" = uniform colour
+        self.hdri_rotation = 0.0         # degrees around Z
 
 
 class Scene:

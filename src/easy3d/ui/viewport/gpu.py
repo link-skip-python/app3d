@@ -13,6 +13,11 @@ Mesh sync is dirty-flag based (decision #26): a mesh is uploaded once and re-upl
 ``version``, vertex/face counts or ``smooth_angle`` change. GPU memory for meshes that left the
 scene is freed.
 
+Rendered shading with the Path Tracer engine (Phase 4) path traces progressively on GPUs with
+ray queries: the viewport repaints until the preview sample count is reached or adaptive sampling
+has converged, and starts over when anything changes. A cheap raster pass still runs whenever the
+view or scene changes, so picking and the selection outline keep working.
+
 Set ``EASY3D_VIEWPORT=painter`` to force the pure-Python QPainter fallback.
 """
 
@@ -21,8 +26,9 @@ import os
 from PySide6.QtGui import QColor, QImage
 
 from ...core import log, models
-from ...core.native import HAS_NATIVE, core
+from ...core.native import core
 from ...core.scene import Mesh
+from ...render import device, pathtracer
 from .. import theme
 
 SHADING_MODES = {"SOLID": 0, "MATERIAL": 1, "RENDERED": 2}
@@ -37,23 +43,21 @@ def _rgb(hex_color):
 class GpuRenderer:
     def __init__(self):
         self.vp = None
-        self._meshes = {}      # id(Mesh) -> (key, signature, Mesh)   (Mesh kept alive so ids stay unique)
-        self._next_key = 1
         self._objects = []     # object_id - 1 -> Object, for picking
         self._frame = None     # bytes backing the last QImage
         self._dpr = 1.0
-        if os.environ.get("EASY3D_VIEWPORT", "").lower() == "painter":
+        self.pt = pathtracer.ViewportTracer()
+        self.pt_frame = False      # the last frame was path traced
+        self.pt_continue = False   # ... and wants another pass
+        self._raster_sig = None
+        if device.viewport_disabled():
             log.info("Viewport: QPainter fallback (EASY3D_VIEWPORT=painter)")
             return
-        if not HAS_NATIVE or not hasattr(core, "VulkanViewport"):
-            log.warn("Viewport: native core missing, using the QPainter fallback")
+        self.vp = device.get()
+        if self.vp is None:
+            log.warn("Viewport: Vulkan / native core unavailable, using the QPainter fallback")
             return
-        try:
-            self.vp = core.VulkanViewport()
-        except RuntimeError as exc:
-            log.warn(f"Viewport: Vulkan unavailable ({exc}); using the QPainter fallback")
-            return
-        rt = "hardware RT available" if self.vp.ray_tracing_supported else "no hardware RT"
+        rt = "path tracer available" if self.vp.ray_tracing_supported else "no hardware RT"
         log.info(f"Viewport: Vulkan on {self.vp.device_name} ({rt})")
 
     @property
@@ -61,22 +65,13 @@ class GpuRenderer:
         return self.vp is not None
 
     # -- scene sync ------------------------------------------------------------------------------
-    def _mesh_key(self, mesh):
-        angle = float(getattr(mesh, "smooth_angle", 0.0))
-        sig = (mesh.version, len(mesh.verts), len(mesh.faces), angle)
-        entry = self._meshes.get(id(mesh))
-        if entry is None or entry[1] != sig:
-            key = entry[0] if entry else self._next_key
-            if entry is None:
-                self._next_key += 1
-            self.vp.upload_mesh(key, [tuple(v) for v in mesh.verts], [list(f) for f in mesh.faces], angle)
-            self._meshes[id(mesh)] = (key, sig, mesh)
-            return key
-        return entry[0]
+    @staticmethod
+    def _mesh_key(mesh):
+        return device.mesh_key(mesh)
 
-    def _collect_garbage(self, live):
-        for mid in [m for m in self._meshes if m not in live]:
-            self.vp.remove_mesh(self._meshes.pop(mid)[0])
+    @staticmethod
+    def _collect_garbage(live):
+        device.collect_garbage(live)
 
     @staticmethod
     def _mesh_material(viewport, obj):
@@ -143,18 +138,46 @@ class GpuRenderer:
         return s
 
     # -- frame -----------------------------------------------------------------------------------
+    def path_tracing(self, viewport):
+        ctx = viewport.ctx
+        return (ctx.shading == "RENDERED" and ctx.scene.render.engine == "PATHTRACER"
+                and self.vp is not None and self.vp.ray_tracing_supported)
+
     def render(self, viewport, supersample=None):
         """Render the scene for ``viewport`` and return a QImage (device-pixel sized)."""
         dpr = viewport.devicePixelRatioF() if supersample is None else 1.0
         w, h = max(1, round(viewport.width() * dpr)), max(1, round(viewport.height() * dpr))
         V, P = viewport.view_matrices()
         items = self._items(viewport)
-        s = self._settings(viewport, w, h, supersample)
-        self._frame = self.vp.render(w, h, list(V.m), list(P.m), items, s)
+        self.pt_frame = self.pt_continue = False
+        if supersample is None and self.path_tracing(viewport):
+            self._frame = self._render_pt(viewport, w, h, V, P, items)
+        else:
+            s = self._settings(viewport, w, h, supersample)
+            self._frame = self.vp.render(w, h, list(V.m), list(P.m), items, s)
+            self._raster_sig = None
         self._dpr = dpr
         img = QImage(self._frame, w, h, w * 4, QImage.Format.Format_RGBA8888)
         img.setDevicePixelRatio(dpr)
         return img
+
+    def _render_pt(self, viewport, w, h, V, P, items):
+        # The raster pass fills the ID buffer (picking, outline); only needed when something moved.
+        raster_sig = (w, h, tuple(V.m), tuple(P.m), repr(items))
+        outline_changed = raster_sig != self._raster_sig
+        if outline_changed:
+            s = self._settings(viewport, w, h, supersample=2)
+            self.vp.render(w, h, list(V.m), list(P.m), items, s)
+            self._raster_sig = raster_sig
+        if pathtracer.job_running():   # F12 owns the accumulation buffer: keep the last image
+            if self.pt.rgba is not None and len(self.pt.rgba) == w * h * 4:
+                self.pt_frame = True
+                return self.pt.rgba
+            return self.vp.render(w, h, list(V.m), list(P.m), items, self._settings(viewport, w, h))
+        rgba = self.pt.frame(viewport.ctx.scene, w, h, V, P, outline_changed)
+        self.pt_frame = True
+        self.pt_continue = not self.pt.done
+        return rgba
 
     def pick(self, pos):
         """Object under a widget-space QPointF in the last frame, or None."""

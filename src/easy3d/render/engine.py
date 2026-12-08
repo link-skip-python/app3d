@@ -12,6 +12,7 @@ class RenderResult:
     engine: str
     time_ms: float
     message: str = ""
+    placeholder: bool = False   # stub output: the render window labels it
 
 
 class RenderEngine:
