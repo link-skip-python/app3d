@@ -403,9 +403,10 @@ PYBIND11_MODULE(_core, m) {
                  d["color"] = float_bytes(a.color);
                  d["albedo"] = float_bytes(a.albedo);
                  d["normal"] = float_bytes(a.normal);
+                 d["alpha"] = float_bytes(a.alpha);
                  return d;
              },
-             "The path tracer's accumulation as float32 rgb bytes: {width, height, samples, color, albedo, normal}.")
+             "The path tracer's accumulation as float32 bytes: {width, height, samples, color, albedo, normal (rgb), alpha}.")
         .def("display",
              [](VulkanViewport& vp, const py::bytes& rgb, const PathTraceSettings& settings) {
                  std::string s = rgb;

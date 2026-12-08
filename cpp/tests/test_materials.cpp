@@ -234,6 +234,8 @@ TEST_CASE("denoiser: AOVs, Open Image Denoise and the display pass", "[pathtrace
     const size_t mid = (H / 2 * W + W / 2) * 3;
     CHECK(a.albedo[mid] == Approx(0.5).epsilon(0.01));   // first-hit albedo, linear
     CHECK(a.normal[mid + 2] == Approx(1.0).epsilon(0.01));
+    REQUIRE(a.alpha.size() == static_cast<size_t>(W * H));
+    CHECK(a.alpha[H / 2 * W + W / 2] == Approx(1.0));   // opaque film
 
     std::unique_ptr<Denoiser> dn;
     try {

@@ -318,6 +318,9 @@ class RenderJob:
         self.aperture, self.focus = aperture, focus
         self.denoise = bool(getattr(scene.render, "use_denoising", True))
         self.denoised = False
+        self.passes = None      # read back when the job finishes (render.output writes them)
+        self.thread = None
+        self.error = None
         self.samples = 0
         self.rgba = None
         self.done = False
@@ -347,19 +350,63 @@ class RenderJob:
             self.finish()
 
     def cancel(self):
+        """Stop early (the samples so far are kept, denoised). With a worker thread running, it
+        finishes the job; call ``wait()`` to block until then."""
         self.cancelled = True
-        self.finish()
+        if self.thread is None or not self.thread.is_alive():
+            self.finish()
 
     def finish(self):
         global _active_job
-        if not self.done and self.denoise and self.samples > 0 and _owner is self:
-            from . import denoise
-            out = denoise.denoise_current(to_core_settings(self.params, 0, self.aperture, self.focus))
-            if out is not None:
-                self.rgba, self.denoised = out, True
+        if not self.done and self.samples > 0 and _owner is self:
+            try:
+                a = device.get().read_aovs()
+            except RuntimeError as exc:
+                log.warn(f"Render passes unavailable ({exc})")
+                a = None
+            if a is not None:
+                self.passes = {k: a[k] for k in ("color", "albedo", "normal", "alpha")}
+                if self.denoise:
+                    from . import denoise
+                    rgb = denoise.denoise_aovs(a)
+                    if rgb is not None:
+                        out = denoise.show(rgb, to_core_settings(self.params, 0, self.aperture, self.focus))
+                        if out is not None:
+                            self.rgba, self.denoised = out, True
+                            self.passes["denoised"] = rgb
         self.done = True
         if _active_job is self:
             _active_job = None
+
+    # -- worker thread -------------------------------------------------------------------------
+    def start_thread(self):
+        """Render on a background thread (the GPU calls release the GIL); poll ``done`` /
+        ``rgba`` / ``progress`` from the UI. Errors end the job and land in ``error``."""
+        import threading
+
+        def run():
+            try:
+                while not self.done:
+                    if self.cancelled:
+                        self.finish()
+                        break
+                    self.step()
+            except Exception as exc:   # noqa: BLE001 - device errors end the job, the UI reports them
+                self.error = exc
+                self.cancelled = True
+                self.done = True
+                global _active_job
+                if _active_job is self:
+                    _active_job = None
+
+        self.thread = threading.Thread(target=run, name="easy3d-render", daemon=True)
+        self.thread.start()
+        return self
+
+    def wait(self, timeout=None):
+        if self.thread is not None:
+            self.thread.join(timeout)
+        return self.done
 
     @property
     def progress(self):
@@ -368,7 +415,8 @@ class RenderJob:
     def result(self, label="Path Tracer (RT)"):
         note = (f"{self.samples} samples" + (", denoised" if self.denoised else "")
                 + (" (stopped)" if self.cancelled else ""))
-        return RenderResult(self.width, self.height, self.rgba, label, self.elapsed_ms, note)
+        passes = dict(self.passes, width=self.width, height=self.height) if self.passes else None
+        return RenderResult(self.width, self.height, self.rgba, label, self.elapsed_ms, note, passes=passes)
 
 
 @register
@@ -414,6 +462,8 @@ class ViewportTracer:
     def frame(self, scene, w, h, view, proj, outline_changed):
         """RGBA bytes for this paint, or the cached image when converged and unchanged."""
         global _owner
+        if _active_job is not None and not _active_job.done and self.rgba is not None                 and len(self.rgba) == w * h * 4:
+            return self.rgba   # a final render owns the accumulation: keep showing the last image
         env_changed = ensure_environment(scene)
         items, mats = scene_materials(scene)
         materials = [m.core() for m in mats]

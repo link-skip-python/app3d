@@ -447,3 +447,4 @@ for _id, _label, _key in [
 
 from ..io import ops as _io_ops  # noqa: E402,F401  (file, import / export and undo operators)
 from ..materials import ops as _material_ops  # noqa: E402,F401  (nodes, images, library, UVs)
+from ..render import ops as _render_ops  # noqa: E402,F401  (render.write)

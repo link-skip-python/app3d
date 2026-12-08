@@ -100,6 +100,7 @@ struct PathTraceResult {
 struct PathTraceAovs {
     int width = 0, height = 0, samples = 0;
     std::vector<float> color, albedo, normal;   // rgb per pixel, top row first
+    std::vector<float> alpha;                   // coverage per pixel (0 where the film is transparent)
 };
 
 struct ViewportSettings {

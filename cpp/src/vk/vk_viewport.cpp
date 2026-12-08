@@ -1421,7 +1421,8 @@ struct VulkanViewport::Impl {
         const auto color = VK_IMAGE_ASPECT_COLOR_BIT;
         accum = create_image(VK_FORMAT_R32G32B32A32_SFLOAT,
                              storage | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, color, w, h);
-        aux = create_image(VK_FORMAT_R32G32_SFLOAT, storage | VK_IMAGE_USAGE_TRANSFER_DST_BIT, color, w, h);
+        aux = create_image(VK_FORMAT_R32G32_SFLOAT,
+                           storage | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, color, w, h);
         const auto rw = storage | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         aov_alb = create_image(VK_FORMAT_R32G32B32A32_SFLOAT, rw, color, w, h);
         aov_nrm = create_image(VK_FORMAT_R32G32B32A32_SFLOAT, rw, color, w, h);
@@ -1831,7 +1832,7 @@ struct VulkanViewport::Impl {
         const int w = pt_w, h = pt_h;
         const size_t px = static_cast<size_t>(w) * h;
         const VkDeviceSize one = px * 16;
-        Buffer staging = create_buffer(one * 3, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        Buffer staging = create_buffer(one * 3 + px * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                        VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT);
         constexpr auto COLOR = VK_IMAGE_ASPECT_COLOR_BIT;
         constexpr auto GENERAL = VK_IMAGE_LAYOUT_GENERAL;
@@ -1839,7 +1840,7 @@ struct VulkanViewport::Impl {
         constexpr auto RW = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
         begin();
         int k = 0;
-        for (Image* img : {&accum, &aov_alb, &aov_nrm}) {
+        for (Image* img : {&accum, &aov_alb, &aov_nrm, &aux}) {   // aux (RG32F) last: y = alpha sum
             barriers({barrier(img->image, COLOR, GENERAL, GENERAL, CS, RW, VK_PIPELINE_STAGE_2_COPY_BIT,
                               VK_ACCESS_2_TRANSFER_READ_BIT)});
             VkBufferImageCopy region{};
@@ -1861,8 +1862,10 @@ struct VulkanViewport::Impl {
         out.color.resize(px * 3);
         out.albedo.resize(px * 3);
         out.normal.resize(px * 3);
+        out.alpha.resize(px);
         for (size_t i = 0; i < px; ++i) {
             const float n = std::max(src[i * 4 + 3], 1.0f);
+            out.alpha[i] = std::clamp(src[px * 12 + i * 2 + 1] / n, 0.0f, 1.0f);
             for (int c = 0; c < 3; ++c) {
                 out.color[i * 3 + c] = src[i * 4 + c] / n;
                 out.albedo[i * 3 + c] = src[px * 4 + i * 4 + c] / n;

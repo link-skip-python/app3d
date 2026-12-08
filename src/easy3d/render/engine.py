@@ -13,6 +13,7 @@ class RenderResult:
     time_ms: float
     message: str = ""
     placeholder: bool = False   # stub output: the render window labels it
+    passes: dict = None         # path tracer: linear float32 bytes per pass (see render.output)
 
 
 class RenderEngine:

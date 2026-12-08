@@ -56,25 +56,35 @@ def available():
     return get() is not None
 
 
-def denoised_rgb(quality=2):
-    """The path tracer's current accumulation, denoised: (width, height, linear RGB float32 bytes),
-    or None without a denoiser."""
+def denoise_aovs(a, quality=2):
+    """Denoised linear RGB (float32 bytes) for a ``read_aovs()`` dict, or None."""
     d = get()
-    vp = device.get()
-    if d is None or vp is None:
+    if d is None or not a.get("samples"):
         return None
     t0 = time.perf_counter()
     try:
-        a = vp.read_aovs()
-        if not a["samples"]:
-            return None
         rgb = d.denoise(a["width"], a["height"], a["color"], a["albedo"], a["normal"], quality)
     except (RuntimeError, ValueError) as exc:
         log.warn(f"Denoising failed ({exc})")
         return None
     log.info(f"Denoised {a['width']}x{a['height']} ({a['samples']} samples) on {d.device} in "
              f"{(time.perf_counter() - t0) * 1000:.0f} ms")
-    return a["width"], a["height"], rgb
+    return rgb
+
+
+def denoised_rgb(quality=2):
+    """The path tracer's current accumulation, denoised: (width, height, linear RGB float32 bytes),
+    or None without a denoiser."""
+    vp = device.get()
+    if get() is None or vp is None:
+        return None
+    try:
+        a = vp.read_aovs()
+    except RuntimeError as exc:
+        log.warn(f"Denoising failed ({exc})")
+        return None
+    rgb = denoise_aovs(a, quality)
+    return None if rgb is None else (a["width"], a["height"], rgb)
 
 
 def show(rgb, settings):

@@ -213,8 +213,9 @@ F3 search, presets and agents all go through the same path.
 - [ ] Volumes (the OpenVDB library), motion blur
 - [x] Many-light sampling: NEE picks a light per vertex by its estimated contribution there (power / d², spot cone, area side, receiver orientation; the HDRI by its mean irradiance), MIS uses the same probabilities. Test: 1 near + 40 far lamps exact at 4 spp
 - [ ] ReSTIR (spatiotemporal reservoir reuse) and a light BVH for thousands of lights (past 64 lights the pick is uniform); solid-angle sampling for big area lights
-- [ ] Golden-image tests (decision #89)
-- [ ] Render passes / EXR output from the path tracer; render on a worker thread
+- [x] Golden-image tests (decision #89): `tests/golden/*.png` (glass / metal / SSS, checker texture, diffuse + area light), mean and outlier tolerances; `EASY3D_UPDATE_GOLDEN=1` rewrites them
+- [x] OpenEXR output (`io/exr.py`, pure Python ZIP scanline, float / half; checked against the OpenEXR library) with passes: image (denoised, linear), Noisy, Albedo, Normal, alpha. `render.write` operator for agents (PNG / JPEG / TIFF / EXR, no silent overwrite); the render window saves EXR
+- [x] F12 renders on a worker thread (GPU calls release the GIL); the Rendered viewport pauses while a final render owns the accumulation
 
 ### Phase 5: Modeling
 Extrude/inset/bevel, subdivide/merge/fill, booleans (manifold) · modifier stack · geometry nodes

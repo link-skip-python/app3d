@@ -53,11 +53,12 @@ class RenderWindow(QDialog):
                        f"{result.engine}  •  {result.width}×{result.height}  •  {result.time_ms:.1f} ms"
                        + (f"  •  {result.message}" if result.message else ""),
                        overlay=f"{result.engine}\n{result.message}" if result.placeholder else None)
-        else:
+        else:   # the job renders on a worker thread; the window polls it
+            job.start_thread()
             self.timer = QTimer(self)
             self.timer.timeout.connect(self._tick)
-            self.timer.start(0)
-            self._tick()
+            self.timer.start(50)
+            self._shown = None
 
     def _show(self, rgba, w, h, text, overlay=None):
         img = QImage(rgba, w, h, w * 4, QImage.Format.Format_RGBA8888).copy()
@@ -75,16 +76,15 @@ class RenderWindow(QDialog):
 
     def _tick(self):
         job = self.job
-        try:
-            job.step()
-        except Exception as exc:   # noqa: BLE001 - device errors: stop, keep the window
-            job.cancel()
-            log.error(f"Render failed: {exc}")
-        if job.rgba is not None:
+        if job.error is not None and job.done and self.timer.isActive():
+            log.error(f"Render failed: {job.error}")
+        rgba = job.rgba
+        if rgba is not None and (rgba is not self._shown or job.done):
+            self._shown = rgba
             state = "done" if job.done and not job.cancelled else ("stopped" if job.cancelled else "rendering")
-            self._show(job.rgba, job.width, job.height,
+            self._show(rgba, job.width, job.height,
                        f"Path Tracer  •  {job.width}×{job.height}  •  {job.samples}/{job.target} samples  •  "
-                       f"{job.elapsed_ms / 1000:.1f} s  •  {state}")
+                       f"{job.elapsed_ms / 1000:.1f} s  •  {state}" + ("  •  denoised" if job.denoised else ""))
         if job.done:
             self.timer.stop()
             self.stop.setVisible(False)
@@ -93,6 +93,7 @@ class RenderWindow(QDialog):
     def _stop(self):
         if self.job and not self.job.done:
             self.job.cancel()
+            self.job.wait(30)   # the worker finishes the current chunk and denoises
             self._tick()
 
     def closeEvent(self, ev):
@@ -106,13 +107,20 @@ class RenderWindow(QDialog):
     def _save(self):
         if self.image is None:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "Save Render", "render.png",
-                                              "PNG (*.png);;JPEG (*.jpg *.jpeg);;TIFF (*.tif *.tiff)")
-        if path:
-            if self.image.save(path):
-                log.info(f"Saved {path}")
-            else:
-                log.error(f"Could not save {path}")
+        if self.job is not None and not self.job.done:
+            log.warn("The render is still running: Stop it or wait, then save")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Render", "render.png",
+            "PNG (*.png);;JPEG (*.jpg *.jpeg);;TIFF (*.tif *.tiff);;OpenEXR, linear + passes (*.exr)")
+        if not path:
+            return
+        from ..render import output
+        result = self.job.result() if self.job is not None else self.result
+        try:
+            output.save(result, path)
+        except (OSError, ValueError) as exc:
+            log.error(f"Could not save {path}: {exc}")
 
 
 # =========================================================================
