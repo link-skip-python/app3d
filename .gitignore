@@ -6,3 +6,12 @@ dist/
 *.egg-info/
 *.pyd
 *.so
+
+# secrets
+.env
+
+# downloaded asset library (tens of GB, not in git; manifests are committed)
+assets/models/**
+assets/sounds/**
+!assets/models/manifest.jsonl
+!assets/sounds/manifest.jsonl
