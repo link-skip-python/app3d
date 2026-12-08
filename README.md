@@ -14,9 +14,11 @@ run.bat
 
 `run.bat` runs straight from `src/` on the pure-Python fallbacks. No compiler is needed.
 
-### Build the C++ core (optional for now)
+### Build the C++ core (gives you the Vulkan viewport)
 
-Needs a C++17 compiler (Visual Studio Build Tools) and CMake (pip pulls CMake in automatically):
+Needs a C++20 compiler (Visual Studio 2022 Build Tools), CMake, the Vulkan SDK (only its
+`glslangValidator` is used, to compile shaders) and Git LFS for the upscaler DLLs
+(`git lfs install` before cloning). All other C++ dependencies are vendored in `cpp/third_party`:
 
 ```bat
 .venv\Scripts\pip install -e .
@@ -25,6 +27,10 @@ Needs a C++17 compiler (Visual Studio Build Tools) and CMake (pip pulls CMake in
 
 scikit-build-core compiles `cpp/` into `app3d/_core*.pyd`. `core/native.py` detects it and the app
 switches to the native code paths. Help ▸ About shows which core is active.
+
+The viewport uses Vulkan 1.3 when it can (offscreen deferred renderer, GPU picking) and logs the GPU
+it picked. Set `APP3D_VIEWPORT=painter` to force the pure-Python fallback, or
+`APP3D_VK_VALIDATION=1` to turn on the Vulkan validation layers while debugging.
 
 ### One .exe
 

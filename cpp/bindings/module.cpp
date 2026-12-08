@@ -10,6 +10,7 @@
 #include "app3d/mesh.hpp"
 #include "app3d/render_engine.hpp"
 #include "app3d/solvers.hpp"
+#include "app3d/vk_viewport.hpp"
 
 namespace py = pybind11;
 using namespace app3d;
@@ -128,4 +129,72 @@ PYBIND11_MODULE(_core, m) {
     py::class_<RagdollSolver, Solver>(m, "RagdollSolver").def(py::init<>());
 
     m.def("synth_generate", &synth_generate, py::arg("preset"), py::arg("sample_rate"), py::arg("duration"));
+
+    // -- Vulkan viewport (Phase 2) ----------------------------------------------------------------
+    py::class_<ViewportSettings>(m, "ViewportSettings")
+        .def(py::init<>())
+        .def_readwrite("show_grid", &ViewportSettings::show_grid)
+        .def_readwrite("show_overlays", &ViewportSettings::show_overlays)
+        .def_readwrite("grid_fade", &ViewportSettings::grid_fade)
+        .def_readwrite("bg_top", &ViewportSettings::bg_top)
+        .def_readwrite("bg_bottom", &ViewportSettings::bg_bottom);
+
+    m.attr("FLAG_SELECTED") = static_cast<uint32_t>(FLAG_SELECTED);
+    m.attr("FLAG_ACTIVE") = static_cast<uint32_t>(FLAG_ACTIVE);
+
+    using Tuple3 = std::tuple<double, double, double>;
+    auto mat_from = [](const std::vector<double>& v) {
+        if (v.size() != 16) throw py::value_error("matrix needs 16 values");
+        Mat4 r;
+        for (int i = 0; i < 16; ++i) r.m[i] = v[i];
+        return r;
+    };
+
+    py::class_<VulkanViewport>(m, "VulkanViewport",
+                               "Offscreen Vulkan deferred viewport. Raises RuntimeError without a Vulkan 1.3 GPU.")
+        .def(py::init<>())
+        .def_property_readonly("device_name", &VulkanViewport::device_name)
+        .def_property_readonly("ray_tracing_supported", &VulkanViewport::ray_tracing_supported)
+        .def("upload_mesh",
+             [](VulkanViewport& vp, uint32_t key, const std::vector<Tuple3>& verts,
+                const std::vector<std::vector<int>>& faces) {
+                 std::vector<Vec3> vs;
+                 vs.reserve(verts.size());
+                 for (const auto& [x, y, z] : verts) vs.emplace_back(x, y, z);
+                 py::gil_scoped_release release;
+                 vp.upload_mesh(key, vs, faces);
+             },
+             py::arg("key"), py::arg("verts"), py::arg("faces"))
+        .def("remove_mesh", &VulkanViewport::remove_mesh)
+        .def("has_mesh", &VulkanViewport::has_mesh)
+        .def("clear_meshes", &VulkanViewport::clear_meshes)
+        .def("render",
+             [mat_from](VulkanViewport& vp, int w, int h, const std::vector<double>& view,
+                        const std::vector<double>& proj,
+                        const std::vector<std::tuple<uint32_t, std::vector<double>, Tuple3, uint32_t, uint32_t>>& items,
+                        const ViewportSettings& settings) {
+                 // items: (mesh_key, model[16] row-major, (r, g, b), object_id, flags)
+                 std::vector<DrawItem> draw;
+                 draw.reserve(items.size());
+                 for (const auto& [key, model, col, oid, flags] : items) {
+                     DrawItem d;
+                     d.mesh_key = key;
+                     d.model = mat_from(model);
+                     d.color = Vec3(std::get<0>(col), std::get<1>(col), std::get<2>(col));
+                     d.object_id = oid;
+                     d.flags = flags;
+                     draw.push_back(d);
+                 }
+                 Mat4 v = mat_from(view), p = mat_from(proj);
+                 std::vector<uint8_t> out;
+                 {
+                     py::gil_scoped_release release;
+                     vp.render(w, h, v, p, draw, settings, out);
+                 }
+                 return py::bytes(reinterpret_cast<const char*>(out.data()), out.size());
+             },
+             py::arg("width"), py::arg("height"), py::arg("view"), py::arg("proj"), py::arg("items"),
+             py::arg("settings"), "Returns width*height*4 RGBA8 bytes, top row first.")
+        .def("pick", &VulkanViewport::pick, py::arg("x"), py::arg("y"),
+             "Raw ID value under the pixel in the last frame: object_id | flags << 24 (0 = nothing).");
 }

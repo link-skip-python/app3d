@@ -32,7 +32,7 @@ F3 search, presets and agents all go through the same path.
 | # | Decision |
 |---|---|
 | 1, 5 | **Vulkan only** (no OpenGL path) |
-| 2, 28 | Hosted in Qt via **QVulkanWindow in a container**. Qt creates the instance and surface, C++ records commands |
+| 2, 28 | ~~QVulkanWindow in a container~~. **Changed:** PySide6 does not ship QVulkanInstance/QVulkanWindow, so C++ owns Vulkan (vk-bootstrap, headless) and renders **offscreen**; the frame is read back into a QImage and Qt paints the 2D overlays on top. Agent screenshots keep working. Revisit (swapchain on the widget's HWND) if readback ever becomes the bottleneck. A 640×400 frame plus readback costs ~0.7 ms on an RTX 5060 |
 | 3, 7 | **volk** loader, **VMA**, **vk-bootstrap**, **glm** |
 | 4 | All C++ dependencies **vendored** in `cpp/third_party` |
 | 6 | **GLSL → SPIR-V at build time** (glslang), embedded in the binary |
@@ -151,9 +151,18 @@ F3 search, presets and agents all go through the same path.
 - [ ] Render passes tool (depth / normal / ID). Needs the Vulkan G-buffer (Phase 2)
 
 ### Phase 2: Vulkan viewport + C++ scene
-Toolchain (VS Build Tools, Vulkan SDK) · vendored volk/VMA/vk-bootstrap/glm/glad-free build ·
-QVulkanWindow host · render thread · dirty-flag sync · C++ half-edge mesh · deferred G-buffer ·
-studio/matcap Solid · grid/gizmo/outline overlays · ID-buffer picking · TAA.
+- [x] Toolchain: VS 2022 Build Tools, Vulkan SDK 1.4.363 (glslangValidator only), CMake
+- [x] Vendored volk / VMA / vk-bootstrap / glm / Vulkan-Headers (`cpp/third_party/VENDORED.md`)
+- [x] Upscaler SDKs vendored for Phase 4: Streamline (DLSS, DLSS-RR) and FidelityFX (FSR), DLLs in Git LFS. XeSS still to get
+- [x] Offscreen Vulkan 1.3 renderer (dynamic rendering, sync2), GLSL → SPIR-V at build time, embedded in the module
+- [x] Deferred G-buffer (albedo, view normal, object ID, depth) + composite pass: studio light, background, depth-aware grid and axes, selection outline from the ID buffer
+- [x] GPU ID-buffer picking; dirty-flag mesh sync (`Mesh.version`, `Mesh.touch()`); QPainter fallback (`APP3D_VIEWPORT=painter`)
+- [ ] Render thread (rendering is synchronous on the UI thread for now, GIL released)
+- [ ] C++ half-edge mesh
+- [ ] Matcap for Solid, PBR + HDRI for Material Preview
+- [ ] Gizmo / edit wire drawn on the GPU (still QPainter)
+- [ ] TAA
+- [ ] Render passes tool for agents (the G-buffer now exists)
 
 ### Phase 3: Usable tool
 Command-pattern undo · USD save/load with `app3d:` attributes · autosave/recovery · OBJ/glTF/USD

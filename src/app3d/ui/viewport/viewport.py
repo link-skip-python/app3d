@@ -1,10 +1,12 @@
 """The 3D viewport.
 
-Drawing: until the C++ GL raster renderer is wired in (TODO(impl): back this
-widget by a QOpenGLWidget and call ``_core.RasterEngine.view_draw``), the
-viewport uses a QPainter fallback: painter's-algorithm flat shading, grid,
-selection outlines, gizmos and overlays. It is slow for big meshes and has no
-depth buffer, but it makes the whole interaction model usable today.
+Drawing: meshes, grid and selection outlines come from the native Vulkan
+renderer (``gpu.GpuRenderer``: offscreen deferred G-buffer + composite, read
+back into a QImage) with GPU ID-buffer picking. Gizmos, glyphs, the nav gizmo,
+the HUD and the Edit Mode overlay are painted on top with QPainter.
+
+When Vulkan or the native core is unavailable, everything falls back to the
+QPainter renderer: painter's-algorithm flat shading, no depth buffer.
 
 Navigation (answers #17/#18): hold Right Mouse and drag to orbit, Middle
 Mouse orbit / Shift pan / Ctrl zoom, wheel zoom, Left click select,
@@ -28,6 +30,7 @@ from ...render import get_engine
 from .. import menus, theme
 from .camera import OrbitCamera
 from .glyphs import GLYPHS
+from .gpu import GpuRenderer
 from .modal import AXES, ModalTransform
 
 LIGHT_DIR = Vec3(0.35, 0.55, 0.75).normalized()   # in view space
@@ -110,6 +113,7 @@ class Viewport(QWidget):
         self._pick_verts = []       # (QPointF, vert index)   Edit Mode
         self._gizmo_handles = []    # (axis, [(QPointF, QPointF)])
         self._nav_hits = []         # (QPointF, view name)
+        self.gpu = GpuRenderer()
 
         for topic in ("scene", "selection", "transform", "mode", "shading", "frame",
                       "material", "redraw", "tool", "simulation"):
@@ -205,21 +209,31 @@ class Viewport(QWidget):
     # =====================================================================
     def paintEvent(self, _event):
         self._update_matrices()
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        self._draw_background(p)
-
         scene = self.ctx.scene
         objs = [o for o in scene.objects if o.visible]
         ground = [o for o in objs if o.props.get("ground")]
         rest = [o for o in objs if not o.props.get("ground")]
         self._pick_faces, self._pick_segments, self._pick_verts = [], [], []
 
-        self._draw_meshes(p, ground)
-        if self.ctx.show_overlays:
-            self._draw_grid(p)
-        self._draw_meshes(p, rest)
-        self._draw_selection_overlay(p, objs)
+        frame = None
+        if self.gpu.active:
+            try:
+                frame = self.gpu.render(self)
+            except Exception as exc:   # device lost etc.: keep the app usable
+                log.error(f"Vulkan viewport failed, switching to the QPainter fallback: {exc}")
+                self.gpu.vp = None
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if frame is not None:
+            p.drawImage(0, 0, frame)
+        else:
+            self._draw_background(p)
+            self._draw_meshes(p, ground)
+            if self.ctx.show_overlays:
+                self._draw_grid(p)
+            self._draw_meshes(p, rest)
+            self._draw_selection_overlay(p, objs)
         self._draw_glyphs(p, [o for o in rest if not isinstance(o.data, Mesh)])
         if self.ctx.mode == "EDIT":
             self._draw_edit_overlay(p)
@@ -624,9 +638,10 @@ class Viewport(QWidget):
                 best, best_d = o, d
         if best:
             return best
-        # Face-average depth is unreliable for huge faces (the baseplate), so
-        # ground objects are only picked when nothing else is under the cursor.
-        # TODO(impl): GPU id-buffer picking once the GL viewport exists.
+        if self.gpu.active:
+            return self.gpu.pick(pos)
+        # QPainter fallback: face-average depth is unreliable for huge faces (the
+        # baseplate), so ground objects are only picked when nothing else is under the cursor.
         front = None
         for depth, poly, o in self._pick_faces:
             if not poly.containsPoint(pos, Qt.FillRule.OddEvenFill):

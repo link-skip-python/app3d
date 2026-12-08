@@ -18,6 +18,11 @@ class Mesh:
         self.selected_verts: set[int] = set()   # Edit Mode selection
         self.vertex_colors = None       # TODO(impl): Vertex Paint layer
         self.vertex_groups = {}         # TODO(impl): Weight Paint groups
+        self.version = 0                # bump with touch() after editing verts/faces (GPU re-upload)
+
+    def touch(self):
+        """Mark the geometry as changed so the GPU viewport re-uploads it."""
+        self.version += 1
 
     def edges(self):
         seen = set()
