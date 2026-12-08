@@ -17,3 +17,14 @@ assets/sounds/**
 !assets/sounds/manifest.jsonl
 !assets/models/polyhaven_manifest.jsonl
 !assets/models/imported_manifest.jsonl
+assets/materials/**
+assets/hdris/**
+assets/mocap/**
+assets/volumes/**
+assets/particles/**
+!assets/materials/polyhaven_manifest.jsonl
+!assets/materials/ambientcg_manifest.jsonl
+!assets/hdris/manifest.jsonl
+!assets/mocap/manifest.jsonl
+!assets/volumes/manifest.jsonl
+!assets/particles/manifest.jsonl

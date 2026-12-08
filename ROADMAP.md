@@ -169,6 +169,17 @@ F3 search, presets and agents all go through the same path.
 - [x] Built-in 3D models instead of flat line icons: pistol and rifle, human mannequin, film camera, point/sun/spot/area lights, empty, force field, speaker (`core/models.py`, `core/meshkit.py`)
 - [x] Cone, torus, icosphere and grid primitives
 
+### Asset library (downloaded by `tools/fetch_*.py`, files git-ignored, manifests committed)
+- [x] Models: Sketchfab (CC0/BY/BY-SA, filtered), Poly Haven (CC0), hand-imported GLBs; gltfpack meshopt + KTX2
+- [x] Sounds: 500 Freesound effects (CC0/BY)
+- [x] HDRIs: Poly Haven 2k `.hdr` (`assets/hdris`)
+- [x] Materials + decals + atlases: Poly Haven textures and ambientCG, each packed as one `.glb` on a square (`tools/matpack.py`: KTX2 ETC1S + WebP normals)
+- [x] Mocap: CMU database, ASF/AMC, one LZMA zip per subject, searchable descriptions (`assets/mocap`)
+- [x] Volumes: OpenVDB explosion / fire / smoke / cloud samples, CC-BY-4.0 (`assets/volumes`)
+- [ ] Particles: Kenney Particle Pack (CC0); the zip must be downloaded by hand, then `fetch_vfx.py particles`
+- [ ] Importers the library needs: glTF with EXT_meshopt_compression + KHR_mesh_quantization + KHR_texture_basisu + EXT_texture_webp, Radiance `.hdr`, ASF/AMC → rig, OpenVDB → volume rendering (Phase 4)
+- [ ] Asset browser panel (thumbnails, search over the manifests, drag into the scene, CREDITS for CC-BY)
+
 ### Phase 3: Usable tool
 Command-pattern undo · USD save/load with `easy3d:` attributes · autosave/recovery · OBJ/glTF/USD
 I/O · pytest + Catch2 + CI · crash logs.

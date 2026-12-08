@@ -26,12 +26,13 @@ def available():
     return os.path.exists(GLTFPACK)
 
 
-def compress(src, dst, timeout=900):
-    """Pack `src` (.glb or .gltf with its files) into a single compressed `dst` .glb. Returns its size."""
+def compress(src, dst, timeout=900, args=None):
+    """Pack `src` (.glb or .gltf with its files) into a single compressed `dst` .glb. Returns its size.
+    `args` replaces the default gltfpack settings (ARGS)."""
     if not available():
         raise RuntimeError(f"gltfpack not found at {GLTFPACK}")
     tmp = dst + ".part.glb"
-    proc = subprocess.run([GLTFPACK, "-i", src, "-o", tmp, *ARGS], capture_output=True, text=True,
+    proc = subprocess.run([GLTFPACK, "-i", src, "-o", tmp, *(ARGS if args is None else args)], capture_output=True, text=True,
                           timeout=timeout)
     if proc.returncode != 0 or not os.path.exists(tmp):
         if os.path.exists(tmp):

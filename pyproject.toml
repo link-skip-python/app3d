@@ -12,6 +12,7 @@ dependencies = ["PySide6>=6.6"]
 
 [project.optional-dependencies]
 package = ["pyinstaller>=6.0"]
+assets = ["pillow>=10"]   # tools/fetch_*.py (texture packing for the asset library)
 
 [project.scripts]
 easy3d = "easy3d.__main__:main"
