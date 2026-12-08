@@ -350,7 +350,8 @@ PYBIND11_MODULE(_core, m) {
                  mats.reserve(materials.size());
                  for (const auto& obj : materials) {
                      auto t = obj.cast<py::tuple>();
-                     if (t.size() != 3) throw py::value_error("material needs (closure[24], program bytes, alpha_program)");
+                     if (t.size() != 3 && t.size() != 4)
+                         throw py::value_error("material needs (closure[24], program bytes, alpha_program[, volume[12]])");
                      PTMaterial m;
                      auto cl = t[0].cast<std::vector<float>>();
                      if (cl.size() != 24) throw py::value_error("closure needs 24 floats");
@@ -360,6 +361,11 @@ PYBIND11_MODULE(_core, m) {
                      m.program.resize(prog.size() / 4);
                      std::memcpy(m.program.data(), prog.data(), prog.size());
                      m.alpha_program = t[2].cast<bool>();
+                     if (t.size() == 4 && !t[3].is_none()) {
+                         auto vol = t[3].cast<std::vector<float>>();
+                         if (vol.size() != 12) throw py::value_error("volume needs 12 floats");
+                         std::copy(vol.begin(), vol.end(), m.volume.begin());
+                     }
                      mats.push_back(std::move(m));
                  }
                  PathTraceResult r;

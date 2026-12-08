@@ -374,3 +374,66 @@ def test_final_render_is_denoised(ctx):
     reference = eng.render(ctx.scene, view, proj, 96, 96)
     mean = lambda b: sum(b[1::4]) / (len(b) / 4)
     assert abs(mean(clean.rgba) - mean(reference.rgba)) < 0.05 * mean(reference.rgba)   # 2 spp + OIDN ~ converged
+
+
+# -- volumes -----------------------------------------------------------------------------------
+def test_volume_coefficients_follow_cycles(ctx):
+    operators.call("object.add", kind="CUBE")
+    vid = operators.call("material.set_volume", density=2.0, color=[1, 1, 1], absorption_color=[0, 0, 0],
+                         anisotropy=0.3, surface=False, raise_errors=True)
+    mat = ctx.scene.active.material()
+    c = compiler.compile_material(mat)
+    v = c.volume
+    assert v[:3] == pytest.approx([2, 2, 2]) and v[3] == pytest.approx(0.3)
+    assert v[4:7] == pytest.approx([0, 0, 0])      # white scatters everything
+    assert v[7] == 3.0                              # volume, no surface
+    assert len(c.core()) == 4 and not c.program
+    operators.call("material.node_set", node=vid, values={"Color": [0, 0, 0]}, raise_errors=True)
+    v = compiler.compile_material(mat).volume
+    assert v[:3] == pytest.approx([0, 0, 0]) and v[4:7] == pytest.approx([2, 2, 2])   # black absorbs
+    # glass with absorption keeps its surface
+    operators.call("material.set_volume", density=1.0, surface=True, raise_errors=True)
+    assert compiler.compile_material(mat).volume[7] == 1.0
+    operators.call("material.set_volume", density=0.0, raise_errors=True)
+    assert compiler.compile_material(mat).volume is None
+
+
+def test_add_and_mix_volume_shaders():
+    from easy3d.materials.nodes import NodeTree
+    mat = Material("v")
+    t = mat.node_tree
+    out = next(n for n in t.nodes if n.type.idname == "material_output")
+    a = t.add_node("volume_scatter")
+    a.values.update({"Density": 4.0, "Color": [1, 1, 1], "Anisotropy": 0.5})
+    b = t.add_node("volume_absorption")
+    b.values.update({"Density": 2.0, "Color": [0, 0, 0]})
+    add = t.add_node("add_shader")
+    t.link(a, 0, add, 0)
+    t.link(b, 0, add, 1)
+    t.link(add, 0, out, 1)
+    v = compiler.volume_of(mat)
+    assert v[:3] == pytest.approx([4, 4, 4]) and v[4:7] == pytest.approx([2, 2, 2]) and v[3] == pytest.approx(0.5)
+    assert v[7] == 1.0   # the default Principled BSDF surface is still linked
+    tex = t.add_node("noise_texture")
+    t.link(tex, 0, a, 1)
+    c = compiler.compile_material(mat)
+    assert c.volume is None and "constant" in c.error
+
+
+@rt
+def test_fog_scatters_light(ctx):
+    for o in list(ctx.scene.objects):
+        if o.type in ("MESH", "LIGHT"):
+            ctx.scene.unlink(o)
+    operators.call("object.add", kind="CUBE")
+    operators.call("material.set_volume", density=3.0, color=[1, 1, 1], surface=False, raise_errors=True)
+    operators.call("object.add", kind="LIGHT_SUN")
+    ctx.scene.world.color = (0, 0, 0)
+    r = ctx.scene.render
+    r.view_transform, r.samples, r.use_denoising = "Standard", 64, False
+    view = Mat4.look_at(Vec3(0, -6, 1), Vec3(0, 0, 1), Vec3(0, 0, 1))   # the cube rests on the floor: z 0..2
+    proj = Mat4.perspective(30, 1.0, 0.1, 100)
+    res = pathtracer.PathTracerEngine().render(ctx.scene, view, proj, 48, 48)
+    centre = res.rgba[(24 * 48 + 24) * 4]
+    corner = res.rgba[(2 * 48 + 2) * 4]
+    assert centre > 40 and corner < 5   # lit fog in the middle, black sky around

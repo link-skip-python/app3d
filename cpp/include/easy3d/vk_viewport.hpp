@@ -52,6 +52,9 @@ struct PTMaterial {
                                   1.0f, 0.2f, 0.1f, 0.05f, 0, 0.03f, 0, 0, 0, 0, 0, 0};
     std::vector<uint32_t> program;   // 8 words per instruction; empty = flat closure
     bool alpha_program = false;      // the program computes alpha (textured cut-outs)
+    // Homogeneous volume inside the mesh: scattering rgb (1/m), anisotropy g, absorption rgb (1/m),
+    // flags (1 = has a volume, 2 = no surface: the mesh only bounds the volume), emission rgb, -.
+    std::array<float, 12> volume{};
 };
 
 enum class LightType : int { Point = 0, Sun = 1, Spot = 2, Area = 3 };

@@ -100,6 +100,52 @@ def material_set_surface(ctx, object=None, **values):
     return mat
 
 
+@operator("material.set_volume", "Set Volume",
+          "Fill an object with a homogeneous volume (fog, smoke, murky water, coloured glass absorption): "
+          "a Principled Volume node on the material's Volume output. surface=false removes the surface so the "
+          "mesh only bounds the volume (fog boxes); keep it for glass with absorption. density 0 removes "
+          "the volume.",
+          params=schema(object=OBJ_NAME, density=described(NUMBER, "per metre (default 1)"),
+                        color=described(VEC3, "scattering colour, sRGB 0..1 (default 0.5 grey)"),
+                        absorption_color=described(VEC3, "sRGB 0..1 (default black)"),
+                        anisotropy=described(NUMBER, "-1 back .. 0 even .. 1 forward scattering"),
+                        emission_strength=NUMBER, emission_color=VEC3,
+                        surface={"type": "boolean"}))
+def material_set_volume(ctx, object=None, density=1.0, color=None, absorption_color=None, anisotropy=None,
+                        emission_strength=None, emission_color=None, surface=None):
+    _, mat = _material(ctx, object)
+    t = mat.node_tree
+    out = next((n for n in t.nodes if n.type.idname == "material_output"), None)
+    if out is None:
+        raise ValueError("The material has no Material Output node")
+    old = [l for l in t.links if l.to_node is out and l.to_socket == 1]
+    vol = old[0].from_node if old and old[0].from_node.type.idname == "principled_volume" else None
+    if float(density) <= 0.0:
+        if vol is not None:
+            t.remove_node(vol)
+        _changed()
+        return None
+    if vol is None:
+        for l in old:
+            t.links.remove(l)
+        vol = t.add_node("principled_volume", out.x - 260, out.y - 220)
+        t.link(vol, 0, out, 1)
+    vol.values["Density"] = float(density)
+    for key, value in (("Color", color), ("Absorption Color", absorption_color), ("Emission Color", emission_color)):
+        if value is not None:
+            vol.values[key] = [float(v) for v in value]
+    for key, value in (("Anisotropy", anisotropy), ("Emission Strength", emission_strength)):
+        if value is not None:
+            vol.values[key] = float(value)
+    if surface is False:
+        for l in [l for l in t.links if l.to_node is out and l.to_socket == 0]:
+            t.links.remove(l)
+    elif surface is True and not any(l.to_node is out and l.to_socket == 0 for l in t.links):
+        t.link(_principled(t), 0, out, 0)
+    _changed()
+    return vol.id
+
+
 # -- node trees -----------------------------------------------------------------------------
 
 @operator("material.nodes", "Material Nodes", "Describe the node tree of an object's active material.",

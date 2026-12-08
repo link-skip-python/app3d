@@ -77,6 +77,13 @@ _nt("SHADER", "glass_bsdf", "Glass BSDF", "Shader", [("Color", "color"), ("Rough
 _nt("SHADER", "transparent_bsdf", "Transparent BSDF", "Shader", [("Color", "color")], [("BSDF", "shader")])
 _nt("SHADER", "subsurface_scattering", "Subsurface Scattering", "Shader",
     [("Color", "color"), ("Scale", "float"), ("Radius", "vector"), ("Normal", "vector")], [("BSSRDF", "shader")])
+_nt("SHADER", "principled_volume", "Principled Volume", "Shader",
+    [("Color", "color"), ("Density", "float"), ("Anisotropy", "float"), ("Absorption Color", "color"),
+     ("Emission Strength", "float"), ("Emission Color", "color")], [("Volume", "shader")])
+_nt("SHADER", "volume_scatter", "Volume Scatter", "Shader",
+    [("Color", "color"), ("Density", "float"), ("Anisotropy", "float")], [("Volume", "shader")])
+_nt("SHADER", "volume_absorption", "Volume Absorption", "Shader",
+    [("Color", "color"), ("Density", "float")], [("Volume", "shader")])
 _nt("SHADER", "image_texture", "Image Texture", "Texture", [("Vector", "vector")], [("Color", "color"), ("Alpha", "float")])
 _nt("SHADER", "noise_texture", "Noise Texture", "Texture",
     [("Vector", "vector"), ("Scale", "float"), ("Detail", "float"), ("Roughness", "float"), ("Distortion", "float")],

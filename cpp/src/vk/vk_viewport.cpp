@@ -171,8 +171,9 @@ static_assert(sizeof(PTInst) == 16);
 struct PTMat {   // std430
     float closure[24];
     uint32_t prog[4];   // x: first instruction, y: count, z: 1 = program computes alpha
+    float volume[12];   // see PTMaterial::volume
 };
-static_assert(sizeof(PTMat) == 112);
+static_assert(sizeof(PTMat) == 160);
 
 struct PTLight {   // std430
     float pos_type[4];
@@ -1562,6 +1563,7 @@ struct VulkanViewport::Impl {
             g.prog[0] = static_cast<uint32_t>(prog.size() / 8);
             g.prog[1] = static_cast<uint32_t>(m.program.size() / 8);
             g.prog[2] = m.alpha_program ? 1u : 0u;
+            std::copy(m.volume.begin(), m.volume.end(), g.volume);
             prog.insert(prog.end(), m.program.begin(), m.program.end());
             mats.push_back(g);
         }
@@ -1599,7 +1601,8 @@ struct VulkanViewport::Impl {
                 mats.push_back(fm);
             }
             const PTMat& mat = mats[g.material];
-            const bool cutout = mat.closure[10] < 1.0f || mat.prog[2] != 0;
+            // non-opaque: alpha cut-outs, and volume bounds (shadow rays sum their optical depth)
+            const bool cutout = mat.closure[10] < 1.0f || mat.prog[2] != 0 || mat.volume[7] >= 2.0f;
             insts.push_back(g);
 
             VkAccelerationStructureInstanceKHR in{};

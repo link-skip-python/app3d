@@ -310,3 +310,79 @@ TEST_CASE("path tracer: HDRI environment", "[pathtracer]") {
     vp->clear_environment();
     CHECK_FALSE(vp->has_environment());
 }
+
+namespace {
+// Axis-aligned box from lo to hi, faces counter-clockwise seen from outside.
+void upload_box(VulkanViewport& vp, uint64_t key, Vec3 lo, Vec3 hi) {
+    std::vector<Vec3> v = {{lo.x, lo.y, lo.z}, {hi.x, lo.y, lo.z}, {hi.x, hi.y, lo.z}, {lo.x, hi.y, lo.z},
+                           {lo.x, lo.y, hi.z}, {hi.x, lo.y, hi.z}, {hi.x, hi.y, hi.z}, {lo.x, hi.y, hi.z}};
+    vp.upload_mesh(key, v, {{0, 3, 2, 1}, {4, 5, 6, 7}, {0, 1, 5, 4}, {2, 3, 7, 6}, {3, 0, 4, 7}, {1, 2, 6, 5}}, 0.0);
+}
+
+PTMaterial fog(Vec3 scatter, Vec3 absorb, double g = 0.0) {
+    PTMaterial m;
+    m.volume = {static_cast<float>(scatter.x), static_cast<float>(scatter.y), static_cast<float>(scatter.z),
+                static_cast<float>(g), static_cast<float>(absorb.x), static_cast<float>(absorb.y),
+                static_cast<float>(absorb.z), 3.0f, 0, 0, 0, 0};
+    return m;
+}
+}  // namespace
+
+TEST_CASE("path tracer: volumes absorb along camera and shadow rays (Beer-Lambert)", "[pathtracer][volume]") {
+    VulkanViewport* vp = rt_viewport();
+    if (!vp) SKIP("no Vulkan device with ray queries");
+    vp->clear_environment();
+    std::vector<DrawItem> items;
+    Mat4 view, proj;
+    floor_scene(*vp, items, view, proj, {0.5, 0.5, 0.5});
+    upload_box(*vp, 901, {-10, -10, 1}, {10, 10, 2});   // 1 m slab between the camera and the floor
+    DrawItem slab;
+    slab.mesh_key = 901;
+    slab.object_id = 2;
+    slab.material = 0;
+    items.push_back(slab);
+    Light sun;
+    sun.type = static_cast<int>(LightType::Sun);
+    sun.direction = {0, 0, -1};
+    sun.power = 2.0;
+    PathTraceSettings s = standard(512);
+    s.max_bounces = 0;
+    const double kPi = 3.14159265358979;
+    const double sigma = 0.7;
+    auto r = vp->path_trace(48, 48, view, proj, items, {sun}, s, true,
+                            {fog({0, 0, 0}, {sigma, sigma, sigma})});
+    // camera ray and sun ray each cross 1 m
+    const double expected = srgb_to_linear(0.5) / kPi * 2.0 * std::exp(-2 * sigma);
+    CHECK(centre_linear(r, 48, 48, 3) == Approx(expected).epsilon(0.08));
+
+    // chromatic absorption: red passes, blue is absorbed
+    r = vp->path_trace(48, 48, view, proj, items, {sun}, s, true, {fog({0, 0, 0}, {0.0, 0.5, 2.0})});
+    const double base = srgb_to_linear(0.5) / kPi * 2.0;
+    CHECK(centre_linear(r, 48, 48, 3, 0) == Approx(base).epsilon(0.08));
+    CHECK(centre_linear(r, 48, 48, 3, 1) == Approx(base * std::exp(-1.0)).epsilon(0.1));
+    CHECK(centre_linear(r, 48, 48, 3, 2) < base * 0.05);
+}
+
+TEST_CASE("path tracer: a scattering-only medium under a uniform sky is invisible", "[pathtracer][volume]") {
+    // White furnace for volumes: without absorption every path leaves the medium and sees the sky.
+    VulkanViewport* vp = rt_viewport();
+    if (!vp) SKIP("no Vulkan device with ray queries");
+    vp->clear_environment();
+    upload_box(*vp, 902, {-1, -1, -1}, {1, 1, 1});
+    DrawItem box;
+    box.mesh_key = 902;
+    box.object_id = 1;
+    box.material = 0;
+    Mat4 view = Mat4::look_at({0, -6, 0}, {0, 0, 0}, {0, 0, 1});
+    Mat4 proj = Mat4::perspective(20, 1.0, 0.1, 100);
+    PathTraceSettings s = standard(256);
+    s.world_color = {0.5, 0.5, 0.5};
+    s.max_bounces = 256;
+    for (double g : {0.0, 0.7}) {
+        auto r = vp->path_trace(32, 32, view, proj, {box}, {}, s, true, {fog({3, 3, 3}, {0, 0, 0}, g)});
+        CHECK(centre_linear(r, 32, 32, 3) == Approx(0.5).epsilon(0.05));
+    }
+    // with absorption the box goes dark
+    auto r = vp->path_trace(32, 32, view, proj, {box}, {}, s, true, {fog({1, 1, 1}, {2, 2, 2})});
+    CHECK(centre_linear(r, 32, 32, 3) < 0.25);
+}

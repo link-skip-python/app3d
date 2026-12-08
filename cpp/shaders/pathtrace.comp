@@ -36,6 +36,8 @@ struct Inst {
 struct Mat {
     vec4 c[6];
     uvec4 prog;        // x: first instruction, y: count, z: 1 = the program computes alpha
+    vec4 vol[3];       // homogeneous volume inside the mesh: scattering rgb (1/m), anisotropy g;
+                       // absorption rgb (1/m), flags (1 volume, 2 no surface); emission rgb, -
 };
 
 struct Light {
@@ -671,15 +673,79 @@ bool trace(vec3 o, vec3 d, inout uint rng, out Hit h) {
     return true;
 }
 
-bool occluded(vec3 o, vec3 d, float tmax, inout uint rng) {
+// -- volumes ------------------------------------------------------------------------------------
+// A mesh whose material has a volume holds a homogeneous medium. Without a surface it only bounds
+// the medium (fog, smoke boxes); with one (glass + absorption) rays refracted inside travel in it.
+// Nested media are not tracked: leaving any volume mesh returns to vacuum.
+bool has_volume(uint mi) { return (int(mats[mi].vol[1].w) & 1) != 0; }
+bool null_surface(uint mi) { return (int(mats[mi].vol[1].w) & 2) != 0; }
+vec3 sigma_s(int m) { return m < 0 ? vec3(0.0) : mats[m].vol[0].rgb; }
+vec3 sigma_t(int m) { return m < 0 ? vec3(0.0) : mats[m].vol[0].rgb + mats[m].vol[1].rgb; }
+
+// Weight for something found at distance t along a segment whose collisions were sampled with
+// per-channel probabilities `cprob`: transmittance over the probability of getting that far.
+vec3 segment_weight(float t, vec3 sig, vec3 cprob) {
+    if (max(sig.r, max(sig.g, sig.b)) <= 0.0) return vec3(1.0);
+    if (t >= INF) return vec3(0.0);
+    vec3 T = exp(-sig * t);
+    float P = dot(cprob, T);
+    return P > 0.0 ? T / P : vec3(0.0);
+}
+
+float hg_phase(float cos_t, float g) {
+    float d = 1.0 + g * g - 2.0 * g * cos_t;
+    return (1.0 - g * g) / (4.0 * PI * d * sqrt(max(d, 1e-12)));
+}
+
+// Henyey-Greenstein direction around `fwd` (the direction of travel); returns the pdf (= phase).
+vec3 sample_hg(vec3 fwd, float g, vec2 r, out float pdf) {
+    float c;
+    if (abs(g) < 1e-3) {
+        c = 1.0 - 2.0 * r.x;
+    } else {
+        float k = (1.0 - g * g) / (1.0 - g + 2.0 * g * r.x);
+        c = clamp((1.0 + g * g - k * k) / (2.0 * g), -1.0, 1.0);
+    }
+    float sn = sqrt(max(0.0, 1.0 - c * c)), phi = 2.0 * PI * r.y;
+    vec3 t, b;
+    onb(fwd, t, b);
+    pdf = hg_phase(c, g);
+    return normalize(sn * cos(phi) * t + sn * sin(phi) * b + c * fwd);
+}
+
+// Visibility along a shadow ray as a colour: 0 when a surface blocks it, else the transmittance
+// of the volumes it crosses. Optical depth is summed over boundary crossings in any order:
+// leaving a volume at t adds sigma * t, entering subtracts it, and whatever is still open at tmax
+// (counting the medium the ray starts in, `sig0`) runs to tmax.
+vec3 transmittance(vec3 o, vec3 d, float tmax, vec3 sig0, inout uint rng) {
     rayQueryEXT q;
     rayQueryInitializeEXT(q, tlas, gl_RayFlagsTerminateOnFirstHitEXT, 0xFF, o, 0.0, d, tmax);
+    vec3 depth = vec3(0.0), open = sig0;
     while (rayQueryProceedEXT(q)) {
-        if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
-            alpha_pass(q, d, rng))
-            rayQueryConfirmIntersectionEXT(q);
+        if (rayQueryGetIntersectionTypeEXT(q, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+        uint mi = insts[uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false))].material;
+        if (null_surface(mi)) {
+            float t = rayQueryGetIntersectionTEXT(q, false);
+            vec3 sg = sigma_t(int(mi));
+            if (rayQueryGetIntersectionFrontFaceEXT(q, false)) {
+                depth -= sg * t;
+                open += sg;
+            } else {
+                depth += sg * t;
+                open -= sg;
+            }
+            continue;
+        }
+        if (alpha_pass(q, d, rng)) rayQueryConfirmIntersectionEXT(q);
     }
-    return rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT) return vec3(0.0);
+    vec3 T;
+    for (int c = 0; c < 3; ++c) {
+        float od = depth[c];
+        if (abs(open[c]) > 1e-6) od = tmax >= INF ? INF : od + open[c] * tmax;
+        T[c] = exp(-max(od, 0.0));
+    }
+    return T;
 }
 
 // -- surfaces -----------------------------------------------------------------------------------
@@ -1197,7 +1263,7 @@ int pick_light(vec3 p, vec3 nrm, float x, out float pmf) {
 
 // Emission of analytic lights a BSDF-sampled ray hits before tmax, MIS-weighted against NEE from
 // `sp` (the vertex the ray left, whose light selection probabilities NEE used).
-vec3 lights_on_ray(vec3 o, vec3 d, float tmax, float bsdf_pdf, vec3 sp, vec3 sn) {
+vec3 lights_on_ray(vec3 o, vec3 d, float tmax, float bsdf_pdf, vec3 sp, vec3 sn, vec3 sig, vec3 cprob) {
     vec3 sum = vec3(0.0);
     float total = light_total(sp, sn);
     float inv_total = total > 0.0 ? 1.0 / total : 0.0;
@@ -1208,7 +1274,7 @@ vec3 lights_on_ray(vec3 o, vec3 d, float tmax, float bsdf_pdf, vec3 sp, vec3 sn)
         if (type == 1) {
             if (tmax < INF || l.params.y <= 1e-9 || dot(d, -l.dir.xyz) < l.params.x) continue;
             float pdf_l = 1.0 / (2.0 * PI * l.params.y);
-            sum += l.color.rgb * pdf_l * power_heuristic(bsdf_pdf, pdf_l * sel);
+            sum += l.color.rgb * pdf_l * power_heuristic(bsdf_pdf, pdf_l * sel) * segment_weight(INF, sig, cprob);
         } else if (type == 3) {
             float denom = dot(d, l.dir.xyz);
             if (denom >= -1e-6) continue;
@@ -1218,7 +1284,7 @@ vec3 lights_on_ray(vec3 o, vec3 d, float tmax, float bsdf_pdf, vec3 sp, vec3 sn)
             if (abs(dot(q, l.axis_u.xyz)) > dot(l.axis_u.xyz, l.axis_u.xyz) ||
                 abs(dot(q, l.axis_v.xyz)) > dot(l.axis_v.xyz, l.axis_v.xyz)) continue;
             float pdf_l = t * t / (l.params.x * -denom);
-            sum += l.color.rgb * power_heuristic(bsdf_pdf, pdf_l * sel);
+            sum += l.color.rgb * power_heuristic(bsdf_pdf, pdf_l * sel) * segment_weight(t, sig, cprob);
         } else {
             float rad = l.params.x;
             if (rad <= 1e-4) continue;
@@ -1235,7 +1301,8 @@ vec3 lights_on_ray(vec3 o, vec3 d, float tmax, float bsdf_pdf, vec3 sp, vec3 sn)
             float sin2 = rad * rad / dot(oc, oc);
             float om = sin2 / (1.0 + sqrt(max(0.0, 1.0 - sin2)));
             float pdf_l = 1.0 / (2.0 * PI * om);
-            sum += l.color.rgb * (mask / (PI * rad * rad)) * power_heuristic(bsdf_pdf, pdf_l * sel);
+            sum += l.color.rgb * (mask / (PI * rad * rad)) * power_heuristic(bsdf_pdf, pdf_l * sel) *
+                   segment_weight(t, sig, cprob);
         }
     }
     return sum;
@@ -1250,7 +1317,7 @@ vec3 clamp_indirect(vec3 c, int scatterings) {
 
 // Next-event estimation at s: one light (or the HDRI) picked by pick_light. `mis` = the BSDF ray
 // from this vertex will also look for lights (false at the last bounce).
-vec3 direct_light(Surface s, vec3 wo, bool mis, inout uint rng) {
+vec3 direct_light(Surface s, vec3 wo, bool mis, vec3 sig0, inout uint rng) {
     if (light_candidates() == 0) return vec3(0.0);
     float sel;
     int k = pick_light(s.p, s.n, rnd(rng), sel);
@@ -1277,10 +1344,44 @@ vec3 direct_light(Surface s, vec3 wo, bool mis, inout uint rng) {
     vec3 f = eval_bsdf(s, wo, wi, pdf_b);
     if (max(f.r, max(f.g, f.b)) <= 0.0) return vec3(0.0);
     vec3 o = offset_ray(s.p, dot(wi, s.ng) > 0.0 ? s.ng : -s.ng);
-    if (occluded(o, wi, dist < INF ? dist * 0.9999 : INF, rng)) return vec3(0.0);
-    if (delta) return Le * f / sel;
+    vec3 T = transmittance(o, wi, dist < INF ? dist * 0.9999 : INF, sig0, rng);
+    if (max(T.r, max(T.g, T.b)) <= 0.0) return vec3(0.0);
+    if (delta) return Le * f * T / sel;
     float w = mis ? power_heuristic(pdf_l * sel, pdf_b) : 1.0;
-    return Le * f * (w / (pdf_l * sel));
+    return Le * f * T * (w / (pdf_l * sel));
+}
+
+// The same at a scattering point in a medium (phase function instead of a BSDF; light selection
+// with no receiver normal, as lights_on_ray is called with for these vertices).
+vec3 direct_light_volume(vec3 p, vec3 fwd, float g, bool mis, vec3 sig0, inout uint rng) {
+    if (light_candidates() == 0) return vec3(0.0);
+    float sel;
+    int k = pick_light(p, vec3(0.0), rnd(rng), sel);
+    vec2 r = rnd2(rng);
+    if (k < 0 || sel <= 0.0) return vec3(0.0);
+    vec3 wi, Le;
+    float pdf_l, dist;
+    bool delta = false;
+    if (k == light_count()) {
+        wi = sample_env(r, pdf_l);
+        if (pdf_l <= 0.0) return vec3(0.0);
+        Le = env_radiance(wi);
+        dist = INF;
+    } else {
+        LightSample ls;
+        if (!sample_light(k, p, r, ls)) return vec3(0.0);
+        wi = ls.wi;
+        Le = ls.L;
+        pdf_l = ls.pdf;
+        dist = ls.dist;
+        delta = ls.pdf <= 0.0;
+    }
+    float ph = hg_phase(dot(fwd, wi), g);
+    vec3 T = transmittance(p, wi, dist < INF ? dist * 0.9999 : INF, sig0, rng);
+    if (max(T.r, max(T.g, T.b)) <= 0.0) return vec3(0.0);
+    if (delta) return Le * ph * T / sel;
+    float w = mis ? power_heuristic(pdf_l * sel, ph) : 1.0;
+    return Le * ph * T * (w / (pdf_l * sel));
 }
 
 // First-hit guides for the denoiser (Open Image Denoise wants albedo and normal of what the camera
@@ -1297,10 +1398,68 @@ vec3 trace_path(vec3 ro, vec3 rd, inout uint rng, out float alpha) {
     float last_pdf = 0.0;
     int maxb = max(u.frame.y, 0);
     vec3 last_p = ro, last_n = rd;   // vertex the current ray left (its light selection feeds MIS)
+    int medium = -1;                 // material whose volume the ray travels in (-1: vacuum)
     for (;;) {
         Hit h;
         bool hit = trace(ro, rd, rng, h);
-        if (depth > 0) L += clamp_indirect(thr * lights_on_ray(ro, rd, hit ? h.t : INF, last_pdf, last_p, last_n), depth);
+        float tmax = hit ? h.t : INF;
+        // In a medium: sample a collision distance with one colour channel picked in proportion to
+        // the throughput (as for subsurface scattering), weights averaged over the channels.
+        vec3 sig = sigma_t(medium), cprob = vec3(0.0);
+        float ts = INF;
+        if (max(sig.r, max(sig.g, sig.b)) > 0.0) {
+            float tsum = thr.r + thr.g + thr.b;
+            cprob = tsum > 0.0 ? thr / tsum : vec3(1.0 / 3.0);
+            float x = rnd(rng);
+            int ch = x < cprob.r ? 0 : (x < cprob.r + cprob.g ? 1 : 2);
+            if (sig[ch] > 0.0) ts = -log(max(1.0 - rnd(rng), 1e-12)) / sig[ch];
+        }
+        bool collide = ts < tmax;
+        if (depth > 0)
+            L += clamp_indirect(thr * lights_on_ray(ro, rd, collide ? ts : tmax, last_pdf, last_p, last_n, sig, cprob), depth);
+        if (collide) {
+            vec3 T = exp(-sig * ts);
+            float pdf = dot(cprob, sig * T);
+            if (pdf <= 0.0) break;
+            L += clamp_indirect(thr * mats[medium].vol[2].rgb * T / pdf, depth);   // emission
+            vec3 ss = sigma_s(medium);
+            if (depth == 0) g_albedo = clamp(ss / max(sig, vec3(1e-12)), 0.0, 1.0);
+            thr *= ss * T / pdf;
+            if (max(thr.r, max(thr.g, thr.b)) <= 0.0) break;
+            vec3 p = ro + rd * ts;
+            float g = clamp(mats[medium].vol[0].w, -0.99, 0.99);
+            bool lastv = depth >= maxb;
+            L += clamp_indirect(thr * direct_light_volume(p, rd, g, !lastv, sig, rng), depth + 1);
+            if (lastv) break;
+            float ppdf;
+            vec3 wi = sample_hg(rd, g, rnd2(rng), ppdf);
+            last_pdf = ppdf;
+            last_p = p;
+            last_n = vec3(0.0);
+            ro = p;
+            rd = wi;
+            ++depth;
+            if (depth >= 3) {
+                float q = clamp(max(thr.r, max(thr.g, thr.b)), 0.05, 0.95);
+                if (rnd(rng) > q) break;
+                thr /= q;
+            }
+            if (++passes > 1024) break;
+            continue;
+        }
+        if (medium >= 0) thr *= segment_weight(tmax, sig, cprob);
+        if (hit && null_surface(insts[h.inst].material)) {
+            // a volume's bounds: pass through, entering or leaving its medium
+            uint hm = insts[h.inst].material;
+            Ctx gc;
+            vec3 gn, gng;
+            geometry(h.inst, h.prim, h.bary, h.o2w, h.w2o, gc, gn, gng);
+            bool entering = dot(gng, rd) < 0.0;
+            medium = entering ? int(hm) : -1;
+            ro = offset_ray(gc.p, entering ? -normalize(gng) : normalize(gng));
+            if (++passes > 1024) break;
+            continue;
+        }
         if (!hit) {
             if (depth == 0 && u.film.z > 0.5) {
                 alpha = 0.0;
@@ -1325,7 +1484,7 @@ vec3 trace_path(vec3 ro, vec3 rd, inout uint rng, out float alpha) {
         L += clamp_indirect(thr * s.emission, depth);
         vec3 wo = -rd;
         bool last = depth >= maxb;
-        L += clamp_indirect(thr * direct_light(s, wo, !last, rng), depth + 1);
+        L += clamp_indirect(thr * direct_light(s, wo, !last, sig, rng), depth + 1);
         if (last) break;
         vec3 wi, f;
         float pdf;
@@ -1339,7 +1498,7 @@ vec3 trace_path(vec3 ro, vec3 rd, inout uint rng, out float alpha) {
             thr *= f * w;
             ++depth;
             if (depth >= maxb) break;
-            L += clamp_indirect(thr * direct_light(ex, ex.n, true, rng), depth + 1);
+            L += clamp_indirect(thr * direct_light(ex, ex.n, true, sig, rng), depth + 1);
             wi = cosine_dir(ex.n, rnd2(rng));
             pdf = max(dot(wi, ex.n), 0.0) / PI;
             if (pdf <= 0.0) break;
@@ -1353,6 +1512,10 @@ vec3 trace_path(vec3 ro, vec3 rd, inout uint rng, out float alpha) {
             last_pdf = pdf;
             last_p = s.p;
             last_n = s.n;
+            if (dot(wi, s.ng) < 0.0) {   // through the surface: into or out of its volume
+                uint hm = insts[h.inst].material;
+                medium = s.entering && has_volume(hm) ? int(hm) : -1;
+            }
             ro = offset_ray(s.p, dot(wi, s.ng) > 0.0 ? s.ng : -s.ng);
             rd = wi;
         }

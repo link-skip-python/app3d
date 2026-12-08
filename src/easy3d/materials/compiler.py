@@ -84,6 +84,11 @@ DEFAULTS = {
     "combine_xyz": {"X": 0.0, "Y": 0.0, "Z": 0.0},
     "separate_color": {"Color": (0.8, 0.8, 0.8)},
     "combine_color": {"Red": 0.0, "Green": 0.0, "Blue": 0.0},
+    "principled_volume": {"Color": (0.5, 0.5, 0.5), "Density": 1.0, "Anisotropy": 0.0,
+                          "Absorption Color": (0.0, 0.0, 0.0), "Emission Strength": 0.0,
+                          "Emission Color": (1.0, 1.0, 1.0)},
+    "volume_scatter": {"Color": (0.8, 0.8, 0.8), "Density": 1.0, "Anisotropy": 0.0},
+    "volume_absorption": {"Color": (0.8, 0.8, 0.8), "Density": 1.0},
 }
 # Principled inputs that fall back to the material's own fields (what the properties panel edits).
 MATERIAL_FIELDS = {"Base Color": "base_color", "Metallic": "metallic", "Roughness": "roughness", "IOR": "ior",
@@ -676,15 +681,113 @@ def flat_closure(mat):
 
 
 class Compiled:
-    __slots__ = ("closure", "program", "alpha_program", "textures", "error", "uses_generated")
+    __slots__ = ("closure", "program", "alpha_program", "textures", "error", "uses_generated", "volume")
 
-    def __init__(self, closure, program=b"", alpha_program=False, textures=(), error=None, uses_generated=False):
+    def __init__(self, closure, program=b"", alpha_program=False, textures=(), error=None, uses_generated=False,
+                 volume=None):
         self.closure, self.program, self.alpha_program = closure, program, alpha_program
         self.textures, self.error, self.uses_generated = list(textures), error, uses_generated
+        self.volume = volume
 
     def core(self):
         """The tuple VulkanViewport.path_trace takes per material."""
-        return (self.closure, self.program, self.alpha_program)
+        if self.volume is None:
+            return (self.closure, self.program, self.alpha_program)
+        return (self.closure, self.program, self.alpha_program, self.volume)
+
+
+# -- volumes -----------------------------------------------------------------------------------------
+VOLUME_NODES = {"principled_volume", "volume_scatter", "volume_absorption"}
+
+
+def _volume_value(node, name, links, color=False):
+    """Constant input of a volume node (unlinked value, or a Value / RGB node linked to it)."""
+    idx = next(i for i, (n, _) in enumerate(node.type.inputs) if n == name)
+    src = links.get((node.id, idx))
+    if src is not None:
+        from_node = src[0]
+        if from_node.type.idname == "rgb":
+            raw = from_node.values.get("color", (0.5, 0.5, 0.5))
+        elif from_node.type.idname == "value":
+            raw = from_node.values.get("value", 0.5)
+        else:
+            raise CompileError(f"{node.type.label}.{name}: only constant (or Value / RGB) inputs are supported")
+    else:
+        raw = node.values.get(name, DEFAULTS[node.type.idname][name])
+    if color:
+        if not isinstance(raw, (list, tuple)):
+            raw = (raw, raw, raw)
+        return [srgb_to_linear(float(c)) for c in raw[:3]]
+    return float(raw[0] if isinstance(raw, (list, tuple)) else raw)
+
+
+def _volume_terms(node, links, depth=0):
+    """(scattering rgb, absorption rgb, emission rgb, anisotropy) of a volume shader sub-tree,
+    with Cycles' definitions (Principled Volume: sigma_s = color * density, sigma_a = density *
+    (1 - color) * (1 - absorption color))."""
+    if depth > 16:
+        raise CompileError("volume shader tree too deep")
+    t = node.type.idname
+    zero = [0.0, 0.0, 0.0]
+    if t == "principled_volume":
+        col = _volume_value(node, "Color", links, True)
+        dens = max(0.0, _volume_value(node, "Density", links))
+        absc = _volume_value(node, "Absorption Color", links, True)
+        ss = [c * dens for c in col]
+        sa = [dens * max(0.0, 1.0 - c) * max(0.0, 1.0 - a) for c, a in zip(col, absc)]
+        em_s = _volume_value(node, "Emission Strength", links)
+        em = [c * em_s for c in _volume_value(node, "Emission Color", links, True)]
+        return ss, sa, em, _volume_value(node, "Anisotropy", links)
+    if t == "volume_scatter":
+        dens = max(0.0, _volume_value(node, "Density", links))
+        return [c * dens for c in _volume_value(node, "Color", links, True)], zero, zero, \
+            _volume_value(node, "Anisotropy", links)
+    if t == "volume_absorption":
+        dens = max(0.0, _volume_value(node, "Density", links))
+        return zero, [dens * max(0.0, 1.0 - c) for c in _volume_value(node, "Color", links, True)], zero, 0.0
+    if t == "emission":
+        strength = _volume_value(node, "Strength", links)
+        return zero, zero, [c * strength for c in _volume_value(node, "Color", links, True)], 0.0
+    if t in ("add_shader", "mix_shader"):
+        first = 1 if t == "mix_shader" else 0
+        fac = 0.5
+        if t == "mix_shader":
+            if (node.id, 0) in links:
+                raise CompileError("Mix Shader of volumes needs a constant Fac")
+            fac = min(1.0, max(0.0, float(node.values.get("Fac", 0.5))))
+        parts = []
+        for k, w in ((first, 1.0 - fac if t == "mix_shader" else 1.0), (first + 1, fac if t == "mix_shader" else 1.0)):
+            src = links.get((node.id, k))
+            if src is not None:
+                parts.append((w, _volume_terms(src[0], links, depth + 1)))
+        ss, sa, em, gsum, wsum = [0.0] * 3, [0.0] * 3, [0.0] * 3, 0.0, 0.0
+        for w, (s1, a1, e1, g1) in parts:
+            ss = [x + w * y for x, y in zip(ss, s1)]
+            sa = [x + w * y for x, y in zip(sa, a1)]
+            em = [x + w * y for x, y in zip(em, e1)]
+            weight = w * sum(s1)
+            gsum += g1 * weight
+            wsum += weight
+        return ss, sa, em, gsum / wsum if wsum > 0 else 0.0
+    raise CompileError(f"{node.type.label} is not a volume shader")
+
+
+def volume_of(mat):
+    """The 12 floats of a material's homogeneous volume (see PTMaterial::volume), or None.
+    Raises CompileError for trees the path tracer cannot represent."""
+    tree = getattr(mat, "node_tree", None) if mat is not None and getattr(mat, "use_nodes", True) else None
+    if tree is None:
+        return None
+    out = next((n for n in tree.nodes if n.type.idname == "material_output"), None)
+    if out is None:
+        return None
+    links = {(l.to_node.id, l.to_socket): (l.from_node, l.from_socket) for l in tree.links}
+    src = links.get((out.id, 1))
+    if src is None:
+        return None
+    ss, sa, em, g = _volume_terms(src[0], links)
+    flags = 1.0 + (2.0 if (out.id, 0) not in links else 0.0)
+    return [*ss, max(-0.99, min(0.99, g)), *sa, flags, *em, 0.0]
 
 
 def compile_material(mat, texture_slot=None, bounds=None):
@@ -694,16 +797,24 @@ def compile_material(mat, texture_slot=None, bounds=None):
     flat = flat_closure(mat)
     if mat is None or not getattr(mat, "use_nodes", True) or mat.node_tree is None:
         return Compiled(flat)
+    try:
+        volume = volume_of(mat)
+        vol_error = None
+    except CompileError as exc:
+        volume, vol_error = None, str(exc)
+    if volume is not None and volume[7] >= 2.0:
+        return Compiled(flat, volume=volume)   # only a volume: the mesh just bounds it
     c = Compiler(mat, texture_slot)
     if bounds is not None:
         c.bounds = bounds
     try:
         prog = c.compile()
     except CompileError as exc:
-        return Compiled(flat, error=str(exc))
+        return Compiled(flat, error=str(exc), volume=volume)
     if prog is None:
-        return Compiled(flat)
-    return Compiled(flat, prog, c.alpha_program, c.textures, uses_generated=c.uses_generated)
+        return Compiled(flat, error=vol_error, volume=volume)
+    return Compiled(flat, prog, c.alpha_program, c.textures, error=vol_error, uses_generated=c.uses_generated,
+                    volume=volume)
 
 
 def preview_color(mat, image_average=None):
