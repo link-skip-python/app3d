@@ -16,3 +16,4 @@ assets/sounds/**
 !assets/models/manifest.jsonl
 !assets/sounds/manifest.jsonl
 !assets/models/polyhaven_manifest.jsonl
+!assets/models/imported_manifest.jsonl
