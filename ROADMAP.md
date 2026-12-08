@@ -211,7 +211,8 @@ F3 search, presets and agents all go through the same path.
 - [x] Layered Principled BSDF: clear coat, metal, rough glass (pbrt-v4 microfacet dielectric, TIR), dielectric specular with F0 from the IOR, Lambert or random-walk subsurface scattering (Chiang albedo inversion, chromatic σt with throughput-weighted channel sampling, as in Cycles). Furnace tests: clear glass and white SSS return the sky within 5%
 - [x] Material operators for agents: `material.set_surface`, `material.nodes` / `node_add` / `node_set` / `node_link` / `node_remove`, `material.image`, `material.library_search` / `library_apply` (2,600+ CC0 texture sets). Properties panel: transmission / subsurface / coat / emission panels, Image… and Library… buttons
 - [ ] Volumes (the OpenVDB library), motion blur
-- [ ] ReSTIR / many-light sampling (lights are picked uniformly); solid-angle sampling for big area lights
+- [x] Many-light sampling: NEE picks a light per vertex by its estimated contribution there (power / d², spot cone, area side, receiver orientation; the HDRI by its mean irradiance), MIS uses the same probabilities. Test: 1 near + 40 far lamps exact at 4 spp
+- [ ] ReSTIR (spatiotemporal reservoir reuse) and a light BVH for thousands of lights (past 64 lights the pick is uniform); solid-angle sampling for big area lights
 - [ ] Golden-image tests (decision #89)
 - [ ] Render passes / EXR output from the path tracer; render on a worker thread
 

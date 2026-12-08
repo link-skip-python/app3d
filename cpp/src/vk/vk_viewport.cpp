@@ -157,8 +157,9 @@ struct PTParams {   // std140
     int32_t frame[4];
     float film[4];
     float adaptive[4];
+    float sampling[4];   // x: mean HDRI luminance (light selection)
 };
-static_assert(sizeof(PTParams) == 224);
+static_assert(sizeof(PTParams) == 240);
 
 struct PTInst {   // std430
     uint32_t vaddr[2];
@@ -1095,6 +1096,7 @@ struct VulkanViewport::Impl {
     bool last_ids = false;
     int pt_w = 0, pt_h = 0;
     int env_w = 1, env_h = 1;
+    float env_mean = 0.0f;   // mean luminance over the sphere
     bool env_loaded = false;
     bool pt_ready = false;   // accumulation + TLAS hold a valid state
     int pt_samples = 0;
@@ -1392,6 +1394,19 @@ struct VulkanViewport::Impl {
         vmaFlushAllocation(allocator, env_data.alloc, 0, VK_WHOLE_SIZE);
         env_w = w;
         env_h = h;
+        {
+            constexpr double PI_D = 3.14159265358979323846;
+            double sum = 0.0, weight = 0.0;
+            for (int y = 0; y < h; ++y) {
+                const double sin_t = std::sin(PI_D * (y + 0.5) / h);
+                for (int x = 0; x < w; ++x) {
+                    const float* c = &rgb[(static_cast<size_t>(y) * w + x) * 3];
+                    sum += sin_t * std::max(0.0, 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]);
+                    weight += sin_t;
+                }
+            }
+            env_mean = weight > 0.0 ? static_cast<float>(sum / weight) : 0.0f;
+        }
         env_loaded = true;
         pt_ready = false;
     }
@@ -1742,6 +1757,7 @@ struct VulkanViewport::Impl {
         pp.adaptive[0] = static_cast<float>(std::max(st.adaptive_threshold, 0.0));
         pp.adaptive[1] = static_cast<float>(std::max(st.adaptive_min_samples, 1));
         pp.adaptive[2] = static_cast<float>(max_samples);
+        pp.sampling[0] = env_mean;
         last_pp = pp;
         last_ids = ids;
         PathTraceResult res = dispatch(w, h, pp, ids, reset, instance_count, new_blas);

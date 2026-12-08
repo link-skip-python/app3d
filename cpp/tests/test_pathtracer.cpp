@@ -188,6 +188,45 @@ TEST_CASE("path tracer: point light follows the inverse square law", "[pathtrace
     CHECK(centre_linear(r, 48, 48, 1) == Approx(expected).epsilon(0.1));
 }
 
+TEST_CASE("path tracer: many lights are picked by what they deliver", "[pathtracer]") {
+    // One lamp 2 m above the floor and 40 dim ones 50 m away. Picking uniformly, 40 of 41 shadow rays
+    // would go to lights that barely matter and 4 samples would leave the floor speckled; picked by
+    // estimated contribution, every pixel is close to the exact irradiance already.
+    VulkanViewport* vp = rt_viewport();
+    if (!vp) SKIP("no Vulkan device with ray queries");
+    vp->clear_environment();
+    std::vector<DrawItem> items;
+    Mat4 view, proj;
+    floor_scene(*vp, items, view, proj, {0.5, 0.5, 0.5});
+    const double kPi = 3.14159265358979;
+    std::vector<Light> lights;
+    Light near_lamp;
+    near_lamp.type = static_cast<int>(LightType::Point);
+    near_lamp.position = {0, 0, 2};
+    near_lamp.power = 100.0;
+    lights.push_back(near_lamp);
+    double E = near_lamp.power / (4 * kPi) / 4.0;
+    for (int i = 0; i < 40; ++i) {
+        Light l = near_lamp;
+        const double a = 2 * kPi * i / 40;
+        l.position = {50 * std::cos(a), 50 * std::sin(a), 2};
+        l.power = 50.0;
+        lights.push_back(l);
+        const double d2 = 2500.0 + 4.0;
+        E += l.power / (4 * kPi) / d2 * (2.0 / std::sqrt(d2));
+    }
+    PathTraceSettings s = standard(4);
+    s.max_bounces = 0;
+    auto r = vp->path_trace(48, 48, view, proj, items, lights, s, true);
+    const double expected = srgb_to_linear(0.5) / kPi * E;
+    int off = 0;
+    for (int y = 22; y <= 26; ++y)
+        for (int x = 22; x <= 26; ++x)
+            if (std::abs(pixel_linear(r, 48, x, y) - expected) > 0.06 * expected) ++off;
+    CHECK(off == 0);
+    CHECK(centre_linear(r, 48, 48, 2) == Approx(expected).epsilon(0.05));
+}
+
 TEST_CASE("path tracer: sun and area lights", "[pathtracer]") {
     VulkanViewport* vp = rt_viewport();
     if (!vp) SKIP("no Vulkan device with ray queries");

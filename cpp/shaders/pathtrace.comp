@@ -64,6 +64,7 @@ layout(set = 0, binding = 8, std140) uniform Params {
     ivec4 frame;          // x: samples this call, y: max bounces, z: seed, w: outline scale (0 = none)
     vec4 film;            // x: exposure multiplier, y: 1 = AgX, z: transparent, w: indirect clamp (0 = off)
     vec4 adaptive;        // x: noise threshold (0 = off), y: min samples, z: max samples, w: 1 = show `denoised`
+    vec4 sampling;        // x: mean luminance of the HDRI (strength not applied)
 } u;
 layout(set = 0, binding = 9, std430) buffer Stats { uint active_pixels; } stats;
 layout(set = 0, binding = 10) uniform usampler2D idTex;
@@ -1138,11 +1139,71 @@ bool sample_light(int k, vec3 p, vec2 r, out LightSample ls) {
     return true;
 }
 
-// Emission of analytic lights a BSDF-sampled ray hits before tmax, MIS-weighted against NEE.
-vec3 lights_on_ray(vec3 o, vec3 d, float tmax, float bsdf_pdf, float sel) {
+// -- many-light selection --------------------------------------------------------------------------
+// Next-event estimation picks one light per vertex in proportion to a cheap estimate of what it
+// delivers there (power over squared distance, the spot cone, the side an area light faces; the HDRI
+// by its mean irradiance), so a dim far light no longer takes samples from the lamp next to the
+// object. Past MAX_WEIGHTED candidates the loop would cost too much and lights are picked uniformly.
+const int MAX_WEIGHTED = 64;
+
+// `n`: the receiver's normal; |cos| with a floor (any positive weight keeps the estimate unbiased,
+// the floor covers big lights whose centre is at a grazing angle and both sides cover transmission).
+float facing(vec3 n, vec3 w) { return max(abs(dot(n, w)), 0.1); }
+
+float light_weight(int k, vec3 p, vec3 n) {
+    if (light_candidates() > MAX_WEIGHTED) return 1.0;
+    if (k == light_count()) return PI * u.sampling.x * u.world.w;
+    Light l = lights[k];
+    int type = int(l.pos_type.w);
+    float power = luminance(l.color.rgb);
+    if (type == 1) return power * facing(n, -l.dir.xyz);    // sun: irradiance
+    vec3 d = l.pos_type.xyz - p;
+    float d2 = dot(d, d);
+    vec3 w = d * inversesqrt(max(d2, 1e-12));
+    if (type == 3) {                             // area: radiance * area * cos / d^2, front side only
+        float side = -dot(d, l.dir.xyz);
+        if (side <= 0.0) return 0.0;
+        float area = l.params.x;
+        return power * area * max(side * inversesqrt(max(d2, 1e-12)), 0.1) * facing(n, w) / max(d2, area);
+    }
+    float r = max(l.params.x, 1e-2);             // point / spot: intensity / d^2 inside the cone
+    return power * spot_mask(l, -w) * facing(n, w) / max(d2, r * r);
+}
+
+float light_total(vec3 p, vec3 n) {
+    float t = 0.0;
+    for (int k = 0; k < light_candidates(); ++k) t += light_weight(k, p, n);
+    return t;
+}
+
+// Picks a candidate with probability weight / total; -1 when nothing can light p.
+int pick_light(vec3 p, vec3 nrm, float x, out float pmf) {
+    int n = light_candidates();
+    pmf = 0.0;
+    float total = light_total(p, nrm);
+    if (total <= 0.0) return -1;
+    float target = x * total, acc = 0.0;
+    int last = -1;
+    for (int k = 0; k < n; ++k) {
+        float w = light_weight(k, p, nrm);
+        if (w <= 0.0) continue;
+        last = k;
+        pmf = w / total;
+        acc += w;
+        if (target < acc) return k;
+    }
+    return last;   // rounding at the top end
+}
+
+// Emission of analytic lights a BSDF-sampled ray hits before tmax, MIS-weighted against NEE from
+// `sp` (the vertex the ray left, whose light selection probabilities NEE used).
+vec3 lights_on_ray(vec3 o, vec3 d, float tmax, float bsdf_pdf, vec3 sp, vec3 sn) {
     vec3 sum = vec3(0.0);
+    float total = light_total(sp, sn);
+    float inv_total = total > 0.0 ? 1.0 / total : 0.0;
     for (int k = 0; k < light_count(); ++k) {
         Light l = lights[k];
+        float sel = light_weight(k, sp, sn) * inv_total;
         int type = int(l.pos_type.w);
         if (type == 1) {
             if (tmax < INF || l.params.y <= 1e-9 || dot(d, -l.dir.xyz) < l.params.x) continue;
@@ -1187,14 +1248,14 @@ vec3 clamp_indirect(vec3 c, int scatterings) {
     return m > u.film.w ? c * (u.film.w / m) : c;
 }
 
-// Next-event estimation at s: one light (or the HDRI) picked uniformly. `mis` = the BSDF ray
+// Next-event estimation at s: one light (or the HDRI) picked by pick_light. `mis` = the BSDF ray
 // from this vertex will also look for lights (false at the last bounce).
 vec3 direct_light(Surface s, vec3 wo, bool mis, inout uint rng) {
-    int n = light_candidates();
-    if (n == 0) return vec3(0.0);
-    float sel = 1.0 / float(n);
-    int k = min(int(rnd(rng) * float(n)), n - 1);
+    if (light_candidates() == 0) return vec3(0.0);
+    float sel;
+    int k = pick_light(s.p, s.n, rnd(rng), sel);
     vec2 r = rnd2(rng);
+    if (k < 0 || sel <= 0.0) return vec3(0.0);
     vec3 wi, Le;
     float pdf_l, dist;
     bool delta = false;
@@ -1235,11 +1296,11 @@ vec3 trace_path(vec3 ro, vec3 rd, inout uint rng, out float alpha) {
     int passes = 0;           // loop guard
     float last_pdf = 0.0;
     int maxb = max(u.frame.y, 0);
-    float sel = light_candidates() > 0 ? 1.0 / float(light_candidates()) : 0.0;
+    vec3 last_p = ro, last_n = rd;   // vertex the current ray left (its light selection feeds MIS)
     for (;;) {
         Hit h;
         bool hit = trace(ro, rd, rng, h);
-        if (depth > 0) L += clamp_indirect(thr * lights_on_ray(ro, rd, hit ? h.t : INF, last_pdf, sel), depth);
+        if (depth > 0) L += clamp_indirect(thr * lights_on_ray(ro, rd, hit ? h.t : INF, last_pdf, last_p, last_n), depth);
         if (!hit) {
             if (depth == 0 && u.film.z > 0.5) {
                 alpha = 0.0;
@@ -1247,7 +1308,11 @@ vec3 trace_path(vec3 ro, vec3 rd, inout uint rng, out float alpha) {
             }
             if (depth == 0) g_albedo = clamp(env_radiance(rd), 0.0, 1.0);
             float w = 1.0;
-            if (depth > 0 && has_env()) w = power_heuristic(last_pdf, env_pdf(rd) * sel);
+            if (depth > 0 && has_env()) {
+                float total = light_total(last_p, last_n);
+                float sel = total > 0.0 ? light_weight(light_count(), last_p, last_n) / total : 0.0;
+                w = power_heuristic(last_pdf, env_pdf(rd) * sel);
+            }
             L += clamp_indirect(thr * env_radiance(rd) * w, depth);
             break;
         }
@@ -1279,11 +1344,15 @@ vec3 trace_path(vec3 ro, vec3 rd, inout uint rng, out float alpha) {
             pdf = max(dot(wi, ex.n), 0.0) / PI;
             if (pdf <= 0.0) break;
             last_pdf = pdf;
+            last_p = ex.p;
+            last_n = ex.n;
             ro = offset_ray(ex.p, ex.ng);
             rd = wi;
         } else {
             thr *= f / pdf;
             last_pdf = pdf;
+            last_p = s.p;
+            last_n = s.n;
             ro = offset_ray(s.p, dot(wi, s.ng) > 0.0 ? s.ng : -s.ng);
             rd = wi;
         }
