@@ -5,7 +5,7 @@ from .nodes import NodeTree, default_tree
 # Plain attributes saved in files and undo snapshots (the node tree is handled separately).
 FIELDS = ("name", "base_color", "metallic", "roughness", "emission", "emission_strength", "alpha", "use_nodes",
           "ior", "transmission", "subsurface_weight", "subsurface_radius", "subsurface_scale", "coat_weight",
-          "coat_roughness")
+          "coat_roughness", "nested_priority")
 TUPLES = ("base_color", "emission", "subsurface_radius")
 
 
@@ -25,6 +25,7 @@ class Material:
         self.subsurface_scale = 0.05
         self.coat_weight = 0.0
         self.coat_roughness = 0.03
+        self.nested_priority = 0         # > 0: a nested medium (water in a glass): higher wins overlaps
         self.use_nodes = True
         self.node_tree = default_tree("SHADER")
         # The flat fields above drive the solid/material preview and are the defaults of the

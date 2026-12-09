@@ -115,7 +115,9 @@ void read_data(Reader& r, const GridContext& g, float* dst, size_t n) {
             if (decoded.size() != want) fail("Blosc block has the wrong size");
             bytes = decoded.data();
         } else {
-            fail("ZIP-compressed grids are not supported yet (re-save with Blosc or no compression)");
+            decoded = zlib_decompress(r.take(static_cast<size_t>(size)), static_cast<size_t>(size), want);
+            if (decoded.size() != want) fail("ZIP block has the wrong size");
+            bytes = decoded.data();
         }
     } else {
         bytes = r.take(want);
@@ -334,6 +336,175 @@ size_t lz4_decompress_block(const uint8_t* src, size_t src_size, uint8_t* dst, s
         op += len;
     }
     return static_cast<size_t>(op - dst);
+}
+
+namespace {
+
+// Deflate decoder (RFC 1951): canonical Huffman tables decoded bit by bit through per-length
+// counts, which is plenty for volume blocks of a few hundred kilobytes.
+struct Huffman {
+    uint16_t count[16] = {};
+    uint16_t symbol[320] = {};
+    void build(const uint8_t* lengths, int n) {
+        std::fill(std::begin(count), std::end(count), uint16_t(0));
+        for (int i = 0; i < n; ++i) ++count[lengths[i]];
+        count[0] = 0;
+        uint16_t offs[16] = {};
+        for (int len = 1; len < 16; ++len) offs[len] = static_cast<uint16_t>(offs[len - 1] + count[len - 1]);
+        for (int i = 0; i < n; ++i)
+            if (lengths[i]) symbol[offs[lengths[i]]++] = static_cast<uint16_t>(i);
+    }
+};
+
+struct BitReader {
+    const uint8_t* p;
+    const uint8_t* end;
+    uint32_t bitbuf = 0;
+    int bitcnt = 0;
+    uint32_t bits(int need) {
+        uint32_t v = bitbuf;
+        while (bitcnt < need) {
+            if (p >= end) throw std::runtime_error("VDB: ZIP block ends early");
+            v |= static_cast<uint32_t>(*p++) << bitcnt;
+            bitcnt += 8;
+        }
+        bitbuf = v >> need;
+        bitcnt -= need;
+        return v & ((need == 32) ? 0xFFFFFFFFu : ((1u << need) - 1u));
+    }
+    int decode(const Huffman& h) {
+        int code = 0, first = 0, index = 0;
+        for (int len = 1; len < 16; ++len) {
+            code |= static_cast<int>(bits(1));
+            const int c = h.count[len];
+            if (code - c < first) return h.symbol[index + (code - first)];
+            index += c;
+            first = (first + c) << 1;
+            code <<= 1;
+        }
+        throw std::runtime_error("VDB: bad Huffman code in a ZIP block");
+    }
+};
+
+constexpr uint16_t LEN_BASE[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+                                   35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+constexpr uint8_t LEN_EXTRA[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+constexpr uint16_t DIST_BASE[30] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+                                    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+constexpr uint8_t DIST_EXTRA[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+
+void inflate_block(BitReader& br, const Huffman& lit, const Huffman& dist, std::vector<uint8_t>& out, size_t limit) {
+    for (;;) {
+        int sym = br.decode(lit);
+        if (sym < 256) {
+            if (out.size() >= limit) fail("ZIP block is larger than its node");
+            out.push_back(static_cast<uint8_t>(sym));
+        } else if (sym == 256) {
+            return;
+        } else {
+            sym -= 257;
+            if (sym >= 29) fail("bad length code in a ZIP block");
+            const size_t len = LEN_BASE[sym] + br.bits(LEN_EXTRA[sym]);
+            const int ds = br.decode(dist);
+            if (ds >= 30) fail("bad distance code in a ZIP block");
+            const size_t d = DIST_BASE[ds] + br.bits(DIST_EXTRA[ds]);
+            if (d > out.size()) fail("ZIP distance before the start");
+            if (out.size() + len > limit) fail("ZIP block is larger than its node");
+            const size_t from = out.size() - d;
+            for (size_t k = 0; k < len; ++k) out.push_back(out[from + k]);   // overlapping copies repeat
+        }
+    }
+}
+
+}  // namespace
+
+std::vector<uint8_t> zlib_decompress(const uint8_t* src, size_t size, size_t expected) {
+    if (size < 6) fail("ZIP block too short");
+    const uint8_t cmf = src[0], flg = src[1];
+    if ((cmf & 0x0F) != 8 || ((cmf << 8) | flg) % 31 != 0) fail("not a zlib stream");
+    if (flg & 0x20) fail("zlib preset dictionaries are not supported");
+    const size_t limit = expected ? expected : size_t(1) << 31;
+    std::vector<uint8_t> out;
+    out.reserve(expected ? expected : size * 4);
+    BitReader br{src + 2, src + size};
+    bool last = false;
+    while (!last) {
+        last = br.bits(1) != 0;
+        const uint32_t type = br.bits(2);
+        if (type == 0) {   // stored
+            br.bitbuf = 0;
+            br.bitcnt = 0;   // to the byte boundary (whole bytes are never left in the buffer)
+            if (br.end - br.p < 4) fail("ZIP block ends early");
+            const uint16_t len = static_cast<uint16_t>(br.p[0] | (br.p[1] << 8));
+            const uint16_t nlen = static_cast<uint16_t>(br.p[2] | (br.p[3] << 8));
+            if (len != static_cast<uint16_t>(~nlen)) fail("bad stored block in a ZIP block");
+            br.p += 4;
+            if (static_cast<size_t>(br.end - br.p) < len) fail("ZIP block ends early");
+            if (out.size() + len > limit) fail("ZIP block is larger than its node");
+            out.insert(out.end(), br.p, br.p + len);
+            br.p += len;
+        } else if (type == 1) {   // fixed Huffman codes
+            static const auto tables = [] {
+                std::pair<Huffman, Huffman> t;
+                uint8_t l[288];
+                for (int i = 0; i < 288; ++i) l[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8;
+                t.first.build(l, 288);
+                uint8_t d[30];
+                std::fill(d, d + 30, uint8_t(5));
+                t.second.build(d, 30);
+                return t;
+            }();
+            inflate_block(br, tables.first, tables.second, out, limit);
+        } else if (type == 2) {   // dynamic Huffman codes
+            const int hlit = static_cast<int>(br.bits(5)) + 257, hdist = static_cast<int>(br.bits(5)) + 1;
+            const int hclen = static_cast<int>(br.bits(4)) + 4;
+            static constexpr uint8_t order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+            uint8_t cl[19] = {};
+            for (int i = 0; i < hclen; ++i) cl[order[i]] = static_cast<uint8_t>(br.bits(3));
+            Huffman clh;
+            clh.build(cl, 19);
+            uint8_t lengths[320] = {};
+            int n = 0;
+            while (n < hlit + hdist) {
+                const int sym = br.decode(clh);
+                int rep = 0;
+                uint8_t val = 0;
+                if (sym < 16) {
+                    lengths[n++] = static_cast<uint8_t>(sym);
+                    continue;
+                } else if (sym == 16) {
+                    if (n == 0) fail("bad code lengths in a ZIP block");
+                    val = lengths[n - 1];
+                    rep = 3 + static_cast<int>(br.bits(2));
+                } else if (sym == 17) {
+                    rep = 3 + static_cast<int>(br.bits(3));
+                } else {
+                    rep = 11 + static_cast<int>(br.bits(7));
+                }
+                if (n + rep > hlit + hdist) fail("bad code lengths in a ZIP block");
+                while (rep--) lengths[n++] = val;
+            }
+            Huffman lit, dist;
+            lit.build(lengths, hlit);
+            dist.build(lengths + hlit, hdist);
+            inflate_block(br, lit, dist, out, limit);
+        } else {
+            fail("bad block type in a ZIP block");
+        }
+    }
+    // Adler-32 trailer (big-endian), after the byte boundary
+    br.bitbuf = 0;
+    br.bitcnt = 0;
+    if (br.end - br.p >= 4) {
+        uint32_t a = 1, b = 0;
+        for (uint8_t c : out) {
+            a = (a + c) % 65521;
+            b = (b + a) % 65521;
+        }
+        const uint32_t want = (uint32_t(br.p[0]) << 24) | (uint32_t(br.p[1]) << 16) | (uint32_t(br.p[2]) << 8) | br.p[3];
+        if (((b << 16) | a) != want) fail("ZIP block checksum mismatch");
+    }
+    return out;
 }
 
 std::vector<uint8_t> blosc_decompress(const uint8_t* src, size_t size) {

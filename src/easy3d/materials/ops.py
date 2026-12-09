@@ -89,7 +89,9 @@ def _changed():
                         roughness=NUMBER, ior=NUMBER, alpha=NUMBER, transmission=NUMBER,
                         subsurface_weight=NUMBER, subsurface_radius=described(VEC3, "mean free path per RGB, m"),
                         subsurface_scale=NUMBER, coat_weight=NUMBER, coat_roughness=NUMBER,
-                        emission=described(VEC3, "RGB 0..1"), emission_strength=NUMBER))
+                        emission=described(VEC3, "RGB 0..1"), emission_strength=NUMBER,
+                        nested_priority=described(INTEGER, "> 0 makes the mesh a nested medium: where it overlaps "
+                                                  "another, the higher priority wins (glass 2 holding water 1)")))
 def material_set_surface(ctx, object=None, **values):
     obj, mat = _material(ctx, object)
     for key, value in values.items():

@@ -42,5 +42,8 @@ VdbVolume read_vdb_like(const std::string& path, const std::string& grid, const 
 // Exposed for tests.
 std::vector<uint8_t> blosc_decompress(const uint8_t* src, size_t size);
 size_t lz4_decompress_block(const uint8_t* src, size_t src_size, uint8_t* dst, size_t dst_size);
+// zlib stream (RFC 1950 header + deflate, RFC 1951; Adler-32 checked), as OpenVDB's ZIP compression
+// writes it. `expected` (when > 0) is the decoded size, which is also the output limit.
+std::vector<uint8_t> zlib_decompress(const uint8_t* src, size_t size, size_t expected = 0);
 
 }  // namespace easy3d

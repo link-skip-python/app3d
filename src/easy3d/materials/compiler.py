@@ -841,6 +841,11 @@ def compile_material(mat, texture_slot=None, bounds=None, grid_slot=None):
         vol_error = None
     except CompileError as exc:
         volume, vol_error = None, str(exc)
+    prio = float(getattr(mat, "nested_priority", 0) or 0)
+    if prio > 0:   # nesting priority rides in the volume block (vol[5].z); an empty one if needed
+        if volume is None:
+            volume = [0.0] * 12 + [0.0, 0.0, 0.0, -1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 0.0, 0.0]
+        volume[22] = prio
     if volume is not None and volume[7] >= 2.0:
         return Compiled(flat, volume=volume)   # only a volume: the mesh just bounds it
     c = Compiler(mat, texture_slot)

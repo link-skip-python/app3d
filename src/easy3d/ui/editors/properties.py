@@ -695,6 +695,11 @@ class PropertiesEditor(QWidget):
         lay.addWidget(p)
         tr = CollapsiblePanel("Transmission", expanded=mat.transmission > 0)
         field(tr, "transmission", 0, 1, label="Weight")
+        prio = FloatField(float(getattr(mat, "nested_priority", 0)), 1.0, 0, 0, 100)
+        prio.setToolTip("Nested media: where this mesh overlaps another (water in a glass), the higher "
+                        "priority wins. 0 = not nested")
+        prio.valueChanged.connect(lambda v: (setattr(mat, "nested_priority", int(v)), events.emit("material")))
+        tr.add_row("Nested Priority", prio)
         lay.addWidget(tr)
         sss = CollapsiblePanel("Subsurface", expanded=mat.subsurface_weight > 0)
         field(sss, "subsurface_weight", 0, 1, label="Weight")

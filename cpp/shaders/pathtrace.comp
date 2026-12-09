@@ -686,7 +686,7 @@ bool trace(vec3 o, vec3 d, inout uint rng, out Hit h) {
 // -- volumes ------------------------------------------------------------------------------------
 // A mesh whose material has a volume holds a homogeneous medium. Without a surface it only bounds
 // the medium (fog, smoke boxes); with one (glass + absorption) rays refracted inside travel in it.
-// Nested media are not tracked: leaving any volume mesh returns to vacuum.
+// Nested media are tracked on a small stack (see Nest below).
 bool has_volume(uint mi) { return (int(mats[mi].vol[1].w) & 1) != 0; }
 bool null_surface(uint mi) { return (int(mats[mi].vol[1].w) & 2) != 0; }
 vec3 sigma_s(int m) { return m < 0 ? vec3(0.0) : mats[m].vol[0].rgb; }
@@ -694,6 +694,77 @@ vec3 sigma_t(int m) { return m < 0 ? vec3(0.0) : mats[m].vol[0].rgb + mats[m].vo
 
 // Heterogeneous media: a density grid scales the coefficients. Its box (object space) bounds it.
 bool hetero(int m) { return m >= 0 && mats[m].vol[3].w >= 0.0; }
+
+// -- nested media ---------------------------------------------------------------------------------
+// The meshes a path is inside, innermost last. Members are materials with a volume or a nesting
+// priority (vol[5].z > 0). The medium in effect is the member with the highest priority (0 counts
+// as highest: no priority set), ties going to the latest entered. Entering a member whose priority
+// is lower than the one in effect, or leaving a member that is not in effect, is a false hit: the
+// ray passes on unchanged (water's surface inside the glass that holds it). Surfaces see their IOR
+// relative to the medium beyond them, so glass in water refracts less than glass in air.
+const int NEST = 4;
+struct Nest {
+    int mat[NEST];
+    float ior[NEST];
+    mat4x3 w2o[NEST];
+    int n;
+};
+
+float nest_priority(uint mi) {
+    float p = mats[mi].vol[5].z;
+    return p > 0.0 ? p : 1e30;
+}
+bool nest_member(uint mi) { return has_volume(mi) || mats[mi].vol[5].z > 0.0; }
+
+int nest_top(Nest st, int skip) {   // index of the medium in effect (-1: vacuum), ignoring `skip`
+    int best = -1;
+    float bp = -1.0;
+    for (int i = 0; i < st.n; ++i) {
+        if (i == skip) continue;
+        float p = nest_priority(uint(st.mat[i]));
+        if (p >= bp) {
+            bp = p;
+            best = i;
+        }
+    }
+    return best;
+}
+
+int nest_find(Nest st, uint mi) {
+    for (int i = st.n - 1; i >= 0; --i)
+        if (st.mat[i] == int(mi)) return i;
+    return -1;
+}
+
+void nest_push(inout Nest st, uint mi, float ior, mat4x3 w2o) {
+    if (st.n >= NEST) return;
+    st.mat[st.n] = int(mi);
+    st.ior[st.n] = ior;
+    st.w2o[st.n] = w2o;
+    ++st.n;
+}
+
+void nest_remove(inout Nest st, int idx) {
+    if (idx < 0) return;
+    for (int i = idx; i + 1 < st.n; ++i) {
+        st.mat[i] = st.mat[i + 1];
+        st.ior[i] = st.ior[i + 1];
+        st.w2o[i] = st.w2o[i + 1];
+    }
+    --st.n;
+}
+
+float nest_ior(Nest st, int skip) {
+    int t = nest_top(st, skip);
+    return t < 0 ? 1.0 : st.ior[t];
+}
+
+// The participating medium in effect (-1: none) and its world -> object transform.
+int nest_medium(Nest st, out mat4x3 w2o) {
+    int t = nest_top(st, -1);
+    w2o = t < 0 ? mat4x3(1.0) : st.w2o[t];
+    return t >= 0 && has_volume(uint(st.mat[t])) ? st.mat[t] : -1;
+}
 
 float grid_lookup(int m, float slot, vec3 p, mat4x3 w2o) {
     vec3 po = w2o * vec4(p, 1.0);
@@ -1470,6 +1541,8 @@ vec3 trace_path(vec3 ro, vec3 rd, inout uint rng, out float alpha) {
     vec3 last_p = ro, last_n = rd;   // vertex the current ray left (its light selection feeds MIS)
     int medium = -1;                 // material whose volume the ray travels in (-1: vacuum)
     mat4x3 med_w2o = mat4x3(1.0);    // world -> object of the mesh bounding it (grid lookups)
+    Nest nest;
+    nest.n = 0;
     for (;;) {
         Hit h;
         bool hit = trace(ro, rd, rng, h);
@@ -1558,8 +1631,9 @@ vec3 trace_path(vec3 ro, vec3 rd, inout uint rng, out float alpha) {
             vec3 gn, gng;
             geometry(h.inst, h.prim, h.bary, h.o2w, h.w2o, gc, gn, gng);
             bool entering = dot(gng, rd) < 0.0;
-            medium = entering ? int(hm) : -1;
-            med_w2o = h.w2o;
+            if (entering) nest_push(nest, hm, nest_ior(nest, -1), h.w2o);
+            else nest_remove(nest, nest_find(nest, hm));
+            medium = nest_medium(nest, med_w2o);
             ro = offset_ray(gc.p, entering ? -normalize(gng) : normalize(gng));
             if (++passes > 1024) break;
             continue;
@@ -1580,6 +1654,26 @@ vec3 trace_path(vec3 ro, vec3 rd, inout uint rng, out float alpha) {
             break;
         }
         Surface s = surface(h, rd);
+        uint hm = insts[h.inst].material;
+        int nidx = nest_find(nest, hm), ntop = nest_top(nest, -1);
+        if (s.entering && ntop >= 0 && nest_member(hm) && mats[hm].vol[5].z > 0.0
+            && nest_priority(hm) < nest_priority(uint(nest.mat[ntop]))) {
+            nest_push(nest, hm, s.ior, h.w2o);   // false hit: a weaker medium inside a stronger one
+            ro = offset_ray(s.p, -s.ng);
+            if (++passes > 1024) break;
+            continue;
+        }
+        if (!s.entering && nidx >= 0 && nidx != ntop) {
+            nest_remove(nest, nidx);             // false hit: leaving a medium that is not in effect
+            medium = nest_medium(nest, med_w2o);
+            ro = offset_ray(s.p, -s.ng);
+            if (++passes > 1024) break;
+            continue;
+        }
+        float ior_abs = s.ior;
+        float beyond = s.entering ? nest_ior(nest, -1) : nest_ior(nest, nidx);
+        s.ior = s.ior / beyond;
+        if (abs(s.ior - 1.0) < 1e-4) s.ior = 1.0001;   // index-matched: keep the dielectric maths finite
         if (depth == 0) {
             bool mirror = s.a < 0.01 && (s.metallic > 0.5 || s.transmission > 0.5);
             g_albedo = mirror ? vec3(1.0) : clamp(mix(s.base, vec3(1.0), s.transmission * (1.0 - s.metallic)), 0.0, 1.0);
@@ -1616,10 +1710,13 @@ vec3 trace_path(vec3 ro, vec3 rd, inout uint rng, out float alpha) {
             last_pdf = pdf;
             last_p = s.p;
             last_n = s.n;
-            if (dot(wi, s.ng) < 0.0) {   // through the surface: into or out of its volume
-                uint hm = insts[h.inst].material;
-                medium = s.entering && has_volume(hm) ? int(hm) : -1;
-                med_w2o = h.w2o;
+            if (dot(wi, s.ng) < 0.0) {   // through the surface: into or out of its medium
+                if (s.entering) {
+                    if (nest_member(hm)) nest_push(nest, hm, ior_abs, h.w2o);
+                } else {
+                    nest_remove(nest, nidx);
+                }
+                medium = nest_medium(nest, med_w2o);
             }
             ro = offset_ray(s.p, dot(wi, s.ng) > 0.0 ? s.ng : -s.ng);
             rd = wi;
