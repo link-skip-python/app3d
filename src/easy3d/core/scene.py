@@ -127,6 +127,7 @@ class Scene:
         self.fps = 24
         self.cursor = Vec3()            # 3D cursor - new objects are added here
         self.gravity = Vec3(0, 0, -9.81)
+        self.time_scale = 1.0           # physics seconds per real second: 0.01 = bullets in slow motion
         self.unit_system = "Metric"
         self.render = RenderSettings()
         self.world = WorldSettings()

@@ -33,11 +33,13 @@ namespace {
 
 using JPH::uint;
 
-// Two object layers: things that never move, and everything else (dynamic and kinematic).
+// Object layers: things that never move, everything else (dynamic and kinematic), and ray-only
+// scenery that bullets hit but bodies pass through (sim/ballistics.py).
 namespace layers {
 constexpr JPH::ObjectLayer STATIC = 0;
 constexpr JPH::ObjectLayer MOVING = 1;
-constexpr JPH::ObjectLayer COUNT = 2;
+constexpr JPH::ObjectLayer RAY_ONLY = 2;
+constexpr JPH::ObjectLayer COUNT = 3;
 }  // namespace layers
 
 namespace bp {
@@ -49,6 +51,7 @@ constexpr uint COUNT = 2;
 class PairFilter final : public JPH::ObjectLayerPairFilter {
 public:
     bool ShouldCollide(JPH::ObjectLayer a, JPH::ObjectLayer b) const override {
+        if (a == layers::RAY_ONLY || b == layers::RAY_ONLY) return false;
         return a == layers::MOVING || b == layers::MOVING;
     }
 };
@@ -57,7 +60,7 @@ class BroadPhaseLayers final : public JPH::BroadPhaseLayerInterface {
 public:
     uint GetNumBroadPhaseLayers() const override { return bp::COUNT; }
     JPH::BroadPhaseLayer GetBroadPhaseLayer(JPH::ObjectLayer l) const override {
-        return l == layers::STATIC ? bp::STATIC : bp::MOVING;
+        return l == layers::MOVING ? bp::MOVING : bp::STATIC;
     }
 #if defined(JPH_EXTERNAL_PROFILE) || defined(JPH_PROFILE_ENABLED)
     const char* GetBroadPhaseLayerName(JPH::BroadPhaseLayer l) const override {
@@ -69,6 +72,7 @@ public:
 class ObjectVsBroadPhase final : public JPH::ObjectVsBroadPhaseLayerFilter {
 public:
     bool ShouldCollide(JPH::ObjectLayer l, JPH::BroadPhaseLayer b) const override {
+        if (l == layers::RAY_ONLY) return false;
         return l == layers::MOVING || b == bp::MOVING;
     }
 };
@@ -202,7 +206,8 @@ int PhysicsWorld::add_body(const BodyDesc& d) {
                                     : d.motion == BodyMotion::Kinematic ? JPH::EMotionType::Kinematic
                                                                         : JPH::EMotionType::Dynamic;
     JPH::BodyCreationSettings s(shape, jr(d.position), jq(d.rotation), motion,
-                                d.motion == BodyMotion::Static ? layers::STATIC : layers::MOVING);
+                                d.ray_only ? layers::RAY_ONLY
+                                : d.motion == BodyMotion::Static ? layers::STATIC : layers::MOVING);
     s.mFriction = static_cast<float>(std::max(d.friction, 0.0));
     s.mRestitution = static_cast<float>(std::clamp(d.restitution, 0.0, 1.0));
     s.mLinearDamping = static_cast<float>(std::max(d.linear_damping, 0.0));

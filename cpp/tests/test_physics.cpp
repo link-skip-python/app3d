@@ -137,3 +137,21 @@ TEST_CASE("physics: kinematic pushers, impulses, ray casts and mesh colliders", 
     CHECK(w.transforms()[static_cast<size_t>(pusher) * 7] == Approx(0.0).margin(1e-3));
     CHECK(w.linear_velocity(pusher).x == Approx(3.0).margin(0.01));
 }
+
+TEST_CASE("physics: ray-only scenery is hit by rays but not by bodies", "[physics]") {
+    PhysicsWorld w(Vec3(0, 0, -9.81));
+    BodyDesc floor = ground();
+    floor.ray_only = true;
+    const int f = w.add_body(floor);
+    BodyDesc b;
+    b.shape = BodyShape::Box;
+    b.verts = cube(0.5);
+    b.position = {0, 0, 2};
+    const int id = w.add_body(b);
+    for (int i = 0; i < 60; ++i) w.step(1.0 / 60, 2);
+    CHECK(z_of(w, id) < -1.0);                       // fell straight through
+    const RayHit hit = w.raycast(Vec3(5, 5, 10), Vec3(0, 0, -1), 100);
+    CHECK(hit.body == f);
+    CHECK(hit.position.z == Approx(0).margin(1e-3));
+    CHECK(hit.normal.z == Approx(1).margin(1e-3));
+}

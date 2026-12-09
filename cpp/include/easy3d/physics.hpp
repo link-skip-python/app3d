@@ -33,6 +33,7 @@ struct BodyDesc {
     Vec3 linear_velocity{0, 0, 0};
     Vec3 angular_velocity{0, 0, 0};                // rad/s
     bool start_asleep = false;                     // sleeping until something hits it (pre-fractured walls)
+    bool ray_only = false;                         // static scenery for raycasts only: bodies pass through
 };
 
 struct RayHit {

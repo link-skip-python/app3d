@@ -357,7 +357,7 @@ PYBIND11_MODULE(_core, m) {
                         const std::array<double, 3>& position, const std::array<double, 4>& rotation, double mass,
                         double friction, double restitution, double linear_damping, double angular_damping,
                         const std::array<double, 3>& linear_velocity, const std::array<double, 3>& angular_velocity,
-                        bool start_asleep) {
+                        bool start_asleep, bool ray_only) {
                  BodyDesc d;
                  static const std::pair<const char*, BodyShape> shapes[] = {
                      {"BOX", BodyShape::Box}, {"SPHERE", BodyShape::Sphere}, {"CAPSULE", BodyShape::Capsule},
@@ -385,6 +385,8 @@ PYBIND11_MODULE(_core, m) {
                  d.linear_velocity = v3(linear_velocity);
                  d.angular_velocity = v3(angular_velocity);
                  d.start_asleep = start_asleep;
+                 d.ray_only = ray_only;
+                 if (ray_only) d.motion = BodyMotion::Static;
                  return w.add_body(d);
              },
              py::arg("shape"), py::arg("motion"), py::arg("verts"), py::arg("tris") = std::vector<int>{},
@@ -392,7 +394,7 @@ PYBIND11_MODULE(_core, m) {
              py::arg("rotation") = std::array<double, 4>{0, 0, 0, 1}, py::arg("mass") = 1.0,
              py::arg("friction") = 0.5, py::arg("restitution") = 0.0, py::arg("linear_damping") = 0.04,
              py::arg("angular_damping") = 0.1, py::arg("linear_velocity") = std::array<double, 3>{0, 0, 0},
-             py::arg("angular_velocity") = std::array<double, 3>{0, 0, 0}, py::arg("start_asleep") = false,
+             py::arg("angular_velocity") = std::array<double, 3>{0, 0, 0}, py::arg("start_asleep") = false, py::arg("ray_only") = false,
              "Add a body (verts: flat xyz in the body's frame, scale applied; tris for MESH). Returns its index.")
         .def_property_readonly("body_count", &PhysicsWorld::body_count)
         .def("step", &PhysicsWorld::step, py::arg("dt"), py::arg("substeps") = 1,

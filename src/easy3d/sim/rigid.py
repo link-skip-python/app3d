@@ -89,6 +89,20 @@ def rigid_objects(scene):
     return [o for o in scene.objects if "rigid_body" in o.simulations and isinstance(o.data, Mesh) and o.data.faces]
 
 
+def scenery(scene, rigid, guns):
+    """Visible meshes that are neither rigid bodies, guns nor bullets: ray-only targets for bullets."""
+    from .ballistics import is_bullet
+    skip = set(rigid) | set(guns)
+    return [o for o in scene.objects if isinstance(o.data, Mesh) and o.data.faces and o.visible
+            and o not in skip and not is_bullet(o)]
+
+
+def active(scene):
+    """Does the world have anything to simulate (rigid bodies or guns)?"""
+    from .ballistics import emitters
+    return bool(rigid_objects(scene)) or bool(emitters(scene))
+
+
 def _transform(obj):
     return (tuple(obj.location), tuple(obj.rotation))
 
@@ -109,6 +123,8 @@ class RigidWorld:
         self.prev_frame = None
         self.baked = False
         self.euler = {}         # object -> last Euler written (continuity)
+        self.gunfire = None     # ballistics.Gunfire when the scene has guns
+        self.bullet_cache = {}  # frame -> [(state, position, direction)] per round
 
     # -- bookkeeping ---------------------------------------------------------------------
     def _signature(self, scene, objs):
@@ -117,10 +133,23 @@ class RigidWorld:
             sim = o.simulations["rigid_body"]
             parts.append((id(o), self.rest.get(o), tuple(sorted((k, repr(v)) for k, v in sim.settings.items())),
                           o.data.version, len(o.data.verts), tuple(o.scale), anim.is_animated(o)))
-        return (tuple(parts), tuple(scene.gravity), scene.fps, scene.frame_start)
+        from .ballistics import emitters
+        guns = emitters(scene)
+        for o in guns:   # a gun's aim (keys included), its settings and its shape (the muzzle)
+            sim = o.simulations["ballistics"]
+            parts.append((id(o), _transform(o), tuple(o.scale), repr(anim.curves(o)) if anim.is_animated(o) else None,
+                          tuple(sorted((k, repr(v)) for k, v in sim.settings.items())),
+                          getattr(o.data, "version", None), repr(o.props.get("gun_model"))))
+        if guns:
+            for o in scenery(scene, objs, guns):
+                parts.append((id(o), _transform(o), tuple(o.scale), o.data.version, len(o.data.verts)))
+        return (tuple(parts), tuple(scene.gravity), scene.fps, scene.frame_start,
+                float(getattr(scene, "time_scale", 1.0)))
 
     def invalidate(self):
         self.cache.clear()
+        self.bullet_cache.clear()
+        self.gunfire = None
         self.world = None
         self.last = None
         self.baked = False
@@ -177,31 +206,59 @@ class RigidWorld:
             self.order.append(o)
             if animated:
                 self.kinematic.add(len(self.order) - 1)
+        from . import ballistics
+        guns = ballistics.emitters(scene)
+        if guns:
+            body_objects = dict(enumerate(self.order))
+            for o in scenery(scene, objs, guns):
+                mesh = modifiers.evaluated(o, scene)
+                sx, sy, sz = o.scale
+                verts = [c for v in mesh.verts for c in (v.x * sx, v.y * sy, v.z * sz)]
+                tris = [i for f in mesh.faces for k in range(1, len(f) - 1) for i in (f[0], f[k], f[k + 1])]
+                try:
+                    i = self.world.add_body("MESH", "STATIC", verts, tris, tuple(o.location),
+                                            quat_from_euler(*o.rotation), ray_only=True)
+                except (ValueError, RuntimeError) as exc:
+                    log.warn(f"Ballistics: {o.name} cannot be hit ({exc})")
+                    continue
+                body_objects[i] = o
+            self.gunfire = ballistics.Gunfire(scene, guns, body_objects)
+            self.gunfire.dynamic = {i for i, o in enumerate(self.order)
+                                    if o.simulations["rigid_body"].settings.get("type", "Active") != "Passive"}
+            self.bullet_cache[scene.frame_start] = self.gunfire.snapshot(self.world)
         self.last = scene.frame_start
         self.cache[scene.frame_start] = {o: (self.rest[o][0], quat_from_euler(*self.rest[o][1])) for o in objs}
 
     def _step_to(self, scene, frame):
         fps = max(1, int(scene.fps))
-        dt = 1.0 / fps
-        substeps = max(1, round(120 / fps))   # ~120 Hz collision steps
+        scale = max(1e-6, float(getattr(scene, "time_scale", 1.0)))
+        dt = scale / fps                       # physics seconds per frame (slow motion below 1)
+        substeps = max(1, round(120 / fps))   # ~120 collision steps per second of animation
+        sub = dt / substeps
         while self.last < frame:
             nxt = self.last + 1
             for i in self.kinematic:   # animated passive bodies follow their keys
                 loc, rot = _keyed(self.order[i], nxt)
                 self.world.move_kinematic(i, loc, quat_from_euler(*rot), dt)
-            self.world.step(dt, substeps)
+            t0 = (self.last - scene.frame_start) * dt
+            for k in range(substeps):
+                if self.gunfire is not None:   # bullets fly through the world as it is, then it steps
+                    self.gunfire.advance(self.world, scene, t0 + k * sub, sub)
+                self.world.step(sub, 1)
             t = self.world.transforms()
             self.cache[nxt] = {o: (tuple(t[7 * i:7 * i + 3]), tuple(t[7 * i + 3:7 * i + 7]))
                                for i, o in enumerate(self.order)}
+            if self.gunfire is not None:
+                self.bullet_cache[nxt] = self.gunfire.snapshot(self.world)
             self.last = nxt
 
     # -- frames ---------------------------------------------------------------------------------
     def moves(self, scene):
-        return bool(rigid_objects(scene))
+        return active(scene)
 
     def evaluate(self, scene, frame):
         objs = rigid_objects(scene)
-        if not objs:
+        if not active(scene):
             if self.rest:
                 self.rest.clear()
                 self.invalidate()
@@ -244,12 +301,57 @@ class RigidWorld:
             o.rotation = Vec3(*rot)
             self.euler[o] = tuple(rot)
             self.applied[o] = _transform(o)
+        self._place_bullets(scene, lo, hi, t)
         self.prev_frame = frame
+
+    def _place_bullets(self, scene, lo, hi, t):
+        from . import ballistics
+        a, b = self.bullet_cache.get(lo), self.bullet_cache.get(hi)
+        if self.gunfire is None or a is None or b is None:
+            return
+        objects = {g: ballistics.bullets_of(scene, g) for g in {r.gun for r in self.gunfire.rounds}}
+        for n, rnd in enumerate(self.gunfire.rounds):
+            o = objects[rnd.gun].get(rnd.index)
+            if o is None or n >= len(a) or n >= len(b):
+                continue
+            (sa, pa, da), (sb, pb, db) = a[n], b[n]
+            state = sa if t == 0 else sb
+            if state == ballistics.UNFIRED:
+                o.visible = False
+                continue
+            if sa != ballistics.UNFIRED and t > 0:
+                pos = tuple(x + (y - x) * t for x, y in zip(pa, pb))
+                d = tuple(x + (y - x) * t for x, y in zip(da, db))
+            else:
+                pos, d = (pa, da) if t == 0 else (pb, db)
+            o.visible = True
+            o.location = Vec3(*pos)
+            o.rotation = Vec3(*ballistics.rotation_along(d))
+
+    def impacts(self, scene, upto=None):
+        """Impact events simulated so far (the world steps to `upto` first, default the last frame)."""
+        end = max(scene.frame_start, scene.frame_end) if upto is None else int(upto)
+        end = min(max(end, scene.frame_start), max(scene.frame_start, scene.frame_end))
+        if not active(scene):
+            return []
+        objs = rigid_objects(scene)
+        self._track_edits(scene, objs)
+        sig = self._signature(scene, objs)
+        if sig != self.sig:
+            self.invalidate()
+            self.sig = sig
+        if self.world is None:
+            self.cache.clear()
+            self._build(scene, objs)
+        self._step_to(scene, end)
+        if self.gunfire is None:
+            return []
+        return [e for e in self.gunfire.impacts if e["frame"] <= end + 1e-6]
 
     def bake(self, scene):
         """Fill the cache to the last frame. Returns the number of frames simulated."""
         objs = rigid_objects(scene)
-        if not objs:
+        if not active(scene):
             return 0
         self._track_edits(scene, objs)
         sig = self._signature(scene, objs)
@@ -291,12 +393,12 @@ class _Evaluator:
 
     @staticmethod
     def evaluate(scene, frame):
-        if available() and (rigid_objects(scene) or scene in _worlds):
+        if available() and (active(scene) or scene in _worlds):
             world(scene).evaluate(scene, frame)
 
     @staticmethod
     def moves(scene):
-        return available() and bool(rigid_objects(scene))
+        return available() and active(scene)
 
 
 if not any(isinstance(e, _Evaluator) for e in anim.EVALUATORS):

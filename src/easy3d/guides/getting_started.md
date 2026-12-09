@@ -79,6 +79,13 @@ To make something shatter, `rigidbody.fracture` it (`pieces`, and `impact=[x, y,
 for small shards where it is hit): the pieces sleep until something hits them, e.g. a sphere added
 with `rigidbody.add` and `initial_velocity` aimed at the wall.
 
+## Guns and bullets
+`object.add kind=GUN` (or RIFLE, or any mesh) then `ballistics.add aim_at=[x, y, z]` makes it fire
+along its +X at `fire_frame` (`rounds`, `fire_rate`, `spread_deg`, `muzzle_velocity`). Rounds drop
+and slow down, push rigid bodies, shatter fractured walls, stop in other meshes and ricochet off
+shallow surfaces. Bullets are far too fast to see at real speed: `scene.physics_set time_scale=0.001`
+puts the whole physics world in slow motion. `ballistics.impacts` lists every hit.
+
 ## Things to know
 - Tools whose description says **NOT IMPLEMENTED YET** are placeholders. They only log a message.
 - Destructive tools (delete, bake all, open file) **ask the user** in the app first and may be

@@ -1,0 +1,19 @@
+{
+  "name": "Pistol Hero Shot",
+  "category": "VFX",
+  "tags": ["gun", "pistol", "muzzle flash", "close-up", "studio"],
+  "description": "A 9 mm pistol on studio lighting with a close side-on camera; it fires on frame 24 in 1000x slow motion, so the round is seen leaving the barrel (flash, sparks and smoke to come).",
+  "steps": [
+    {"op": "object.add", "args": {"kind": "GUN", "name": "Pistol", "location": [0, 0, 1.2]}},
+    {"op": "sim.set", "args": {"object": "$last", "sim": "ballistics", "settings": {"fire_frame": 24, "muzzle_velocity": 370.0, "caliber_mm": 9.0, "projectile_mass_g": 8.0}}},
+    {"op": "sim.set", "args": {"object": "$0", "sim": "muzzle_flash", "settings": {"duration_frames": 3, "flash_intensity": 80.0, "smoke_amount": 0.8, "spark_count": 60}}},
+    {"op": "object.add", "args": {"kind": "LIGHT_AREA", "name": "Key Light", "location": [0.8, -1.6, 2.6]}},
+    {"op": "object.add", "args": {"kind": "LIGHT_AREA", "name": "Fill Light", "location": [-1.4, -1.2, 2.0]}},
+    {"op": "object.add", "args": {"kind": "LIGHT_SPOT", "name": "Rim Light", "location": [-0.4, 1.5, 2.4]}},
+    {"op": "object.add", "args": {"kind": "CAMERA", "name": "Hero Camera", "location": [0.055, -0.65, 1.235]}},
+    {"op": "object.transform_set", "args": {"name": "$last", "rotation": [90, 0, 0]}},
+    {"op": "scene.frame_range_set", "args": {"start": 1, "end": 48, "fps": 24}},
+    {"op": "ballistics.add", "args": {"object": "$0"}},
+    {"op": "scene.physics_set", "args": {"time_scale": 0.001}}
+  ]
+}

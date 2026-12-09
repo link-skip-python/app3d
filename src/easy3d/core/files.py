@@ -88,7 +88,7 @@ def _fresh_scene(settings):
     if not settings:
         return scene
     scene.name = settings.get("name", scene.name)
-    for key in ("frame_start", "frame_end", "fps", "unit_system"):
+    for key in ("frame_start", "frame_end", "fps", "unit_system", "time_scale"):
         if key in settings:
             setattr(scene, key, settings[key])
     scene.frame_current = int(settings.get("frame_current", scene.frame_start))

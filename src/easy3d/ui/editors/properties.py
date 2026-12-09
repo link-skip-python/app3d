@@ -297,10 +297,15 @@ class PropertiesEditor(QWidget):
         p.add_row("Units", self._combo(["Metric", "Imperial", "None"], scene.unit_system,
                                        lambda v: setattr(scene, "unit_system", v)))
         lay.addWidget(p)
-        g = CollapsiblePanel("Gravity")
+        g = CollapsiblePanel("Physics")
         grav = Vec3Field(tuple(scene.gravity))
         grav.valueChanged.connect(lambda v: setattr(scene, "gravity", Vec3(*v)))
         g.add_row("Gravity", grav)
+        ts = FloatField(scene.time_scale, 0.01, 4, 0.0001, 10)
+        ts.setToolTip("Physics seconds per second of animation: 1 = real time, 0.01 = 100x slow motion "
+                      "(bullets, rigid bodies)")
+        ts.valueChanged.connect(lambda v: setattr(scene, "time_scale", float(v)))
+        g.add_row("Time Scale", ts)
         lay.addWidget(g)
         a = CollapsiblePanel("Audio")
         a.add_row("Sample Rate", self._combo(["44100 Hz", "48000 Hz", "96000 Hz"], "48000 Hz"))

@@ -1,10 +1,9 @@
 """Gunshot VFX simulation: ballistics, fracture/destruction and muzzle flash.
 
-Intended pipeline (all TODO):
-    Ballistics  -> trajectory + impact events (frame, position, normal, energy)
-    Fracture    -> listens to impact events, shatters the target (Voronoi)
-    MuzzleFlash -> spawns flash light + feeds a Fire+Smoke flow for N frames
-    Every event can trigger the Sound maker (audio.synth.SfxSynth.from_sim_event)
+    Ballistics  -> trajectory + impact events (frame, position, normal, energy): sim/ballistics.py
+    Fracture    -> pre-fracture with rigidbody.fracture (sim/fracture.py); rounds wake the pieces
+    MuzzleFlash -> TODO: flash light + a Fire+Smoke flow for N frames
+    TODO: impact events trigger the Sound maker (audio.synth.SfxSynth.from_sim_event)
 """
 
 from .base import Simulation, register
@@ -12,23 +11,36 @@ from .base import Simulation, register
 
 @register
 class Ballistics(Simulation):
+    """A gun: rounds fired along its local +X, flown in the rigid body world (sim/ballistics.py)."""
     idname = "ballistics"
     label = "Ballistics"
     category = "Gunshot"
-    description = "Projectile trajectory, drop, penetration and impact events."
-    native_solver = "BallisticsSolver"
+    description = "Fire bullets along the object's +X: drop, drag, ricochets, impacts that push rigid bodies."
+    native_solver = "PhysicsWorld"
     settings_schema = [
         ("fire_frame", 10),
-        ("muzzle_velocity", 900.0),
+        ("rounds", 1),
+        ("fire_rate", 600.0),           # rounds per minute (physics time)
+        ("muzzle_velocity", 370.0),     # m/s: 9 mm pistol ~370, rifle ~900
         ("projectile_mass_g", 8.0),
         ("caliber_mm", 9.0),
         ("drag_coefficient", 0.3),
         ("use_gravity", True),
-        ("penetration", True),
-        ("impact_decals", True),
-        ("debris_amount", 20),
-        ("trigger_sound", True),
+        ("spread_deg", 0.0),            # cone for rounds after the first
+        ("ricochet_angle", 12.0),       # glances off surfaces met flatter than this (degrees)
+        ("impulse_scale", 1.0),         # bullet momentum x this pushes what it hits (cinematic > 1)
     ]
+
+    def bake(self, scene):
+        from . import rigid
+        if rigid.available():
+            rigid.world(scene).bake(scene)
+
+    def free_bake(self):
+        from . import rigid
+        for w in list(rigid._worlds.values()):
+            w.invalidate()
+        super().free_bake()
 
 
 @register

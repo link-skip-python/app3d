@@ -130,7 +130,7 @@ def capture(scene):
         "materials": tuple((m, _material_state(m)) for m in mats),
         "selected": tuple(scene.selected), "active": scene.active,
         "frame_start": scene.frame_start, "frame_end": scene.frame_end, "fps": scene.fps,
-        "gravity": _vec(scene.gravity), "unit_system": scene.unit_system,
+        "gravity": _vec(scene.gravity), "unit_system": scene.unit_system, "time_scale": scene.time_scale,
         "render": dict(vars(scene.render)), "world": _plain(dict(vars(scene.world))),
         "node_trees": tuple((k, t, t.to_dict()) for k, t in scene.node_trees.items()),
         "sequencer": (seq, [dataclasses.asdict(t) for t in seq.tracks]) if seq is not None else None,
@@ -195,6 +195,7 @@ def restore(scene, state):
     scene.frame_start, scene.frame_end, scene.fps = state["frame_start"], state["frame_end"], state["fps"]
     scene.gravity = Vec3(*state["gravity"])
     scene.unit_system = state["unit_system"]
+    scene.time_scale = state.get("time_scale", 1.0)
     vars(scene.render).update(state["render"])
     vars(scene.world).update(_unplain(copy.deepcopy(state["world"])))
     scene.node_trees = {}

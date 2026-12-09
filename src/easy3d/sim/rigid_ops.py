@@ -114,3 +114,91 @@ def _rigid_world_reset(ctx):
     w = rigid.world(ctx.scene)
     w.sig = None
     w.invalidate()
+
+
+# -- ballistics --------------------------------------------------------------------------------------
+@operator("scene.physics_set", "Physics Settings",
+          "Scene-wide physics: gravity (m/s^2, default [0, 0, -9.81]) and time_scale (physics seconds per second of "
+          "animation: 1 real time, 0.01 = 100x slow motion, 0.001 to watch a bullet leave the barrel).",
+          params=schema(gravity=VEC3, time_scale=NUMBER))
+def op_physics_set(ctx, gravity=None, time_scale=None):
+    from ..core.mathutils import Vec3
+    scene = ctx.scene
+    if gravity is not None:
+        scene.gravity = Vec3(*(float(c) for c in gravity))
+    if time_scale is not None:
+        if not 0 < float(time_scale) <= 100:
+            raise ValueError("time_scale must be above 0 (and at most 100)")
+        scene.time_scale = float(time_scale)
+    events.emit("simulation")
+    return {"gravity": list(scene.gravity), "time_scale": scene.time_scale}
+
+
+@operator("ballistics.add", "Add Gun",
+          "Make a mesh object a gun that fires along its local +X from its muzzle (the guns from the asset presets "
+          "already point that way), and add the bullet objects. aim_at=[x,y,z] turns it to hit that point. Rounds "
+          "fly with gravity and air drag through the rigid body world: they push and wake rigid bodies (shatter "
+          "rigidbody.fracture pieces), stop in other visible meshes, and glance off at shallow angles. Pair with "
+          "scene.physics_set time_scale for slow motion; ballistics.impacts lists the hits.",
+          params=schema(object=OBJ, aim_at=VEC3, fire_frame=INTEGER, rounds=INTEGER,
+                        fire_rate=described(NUMBER, "rounds per minute"),
+                        muzzle_velocity=described(NUMBER, "m/s (pistol ~370, rifle ~900)"),
+                        caliber_mm=NUMBER, projectile_mass_g=NUMBER, spread_deg=NUMBER,
+                        impulse_scale=described(NUMBER, "x the bullet's momentum on what it hits (1 = real)"),
+                        ricochet_angle=described(NUMBER, "degrees; flatter hits glance off"),
+                        muzzle_offset=described(VEC3, "muzzle in the object's space; default: front of the mesh")))
+def op_gun_add(ctx, object=None, aim_at=None, **settings):
+    from . import ballistics
+    from ..core.mathutils import Vec3
+    from ..core.scene import Object
+    from ..core import models
+    from ..materials.material import Material
+    gun = ctx.scene.active if object is None else next((o for o in ctx.scene.objects if o.name == object), None)
+    if gun is None:
+        raise ValueError(f"No object named {object}" if object else "No active object")
+    if not isinstance(gun.data, Mesh) and not models.has_model(gun):
+        raise ValueError(f"{gun.name} cannot be a gun (use a mesh, or object.add kind=GUN / RIFLE)")
+    if ballistics.is_bullet(gun):
+        raise ValueError(f"{gun.name} is a bullet")
+    sim = base.add_simulation(gun, "ballistics")
+    for k, v in settings.items():
+        if v is not None:
+            sim.settings[k] = tuple(float(c) for c in v) if k == "muzzle_offset" else v
+    if aim_at is not None:
+        target = Vec3(*(float(c) for c in aim_at))
+        for _ in range(3):   # the muzzle sits off the pivot: settle on the line from the muzzle
+            m = gun.matrix_world()
+            muzzle = m.transform3(ballistics.muzzle_local(gun, ctx.scene))
+            gun.rotation = Vec3(*ballistics.rotation_along(tuple(target - muzzle)))
+    existing = ballistics.bullets_of(ctx.scene, gun)
+    rounds = max(1, int(sim.settings.get("rounds", 1)))
+    for i, o in existing.items():
+        if i >= rounds:
+            ctx.scene.unlink(o)
+    copper = None
+    for i in range(rounds):
+        if i in existing:
+            continue
+        if copper is None:
+            copper = Material("Bullet Copper", (0.85, 0.48, 0.30))
+            copper.metallic, copper.roughness = 1.0, 0.3
+        o = Object(f"{gun.name}_round_{i + 1:03d}", "MESH",
+                   ballistics.bullet_mesh(float(sim.settings.get("caliber_mm", 9.0))))
+        o.materials = [copper]
+        o.props.update(bullet_of=gun.name, round=i)
+        o.visible = False
+        ctx.scene.link(o, select=False)
+    rigid.world(ctx.scene).invalidate()
+    events.emit("scene")
+    return {"gun": gun.name, "rotation": list(gun.rotation), "rounds": rounds,
+            "bullets": [o.name for o in sorted(ballistics.bullets_of(ctx.scene, gun).values(), key=lambda b: b.name)],
+            "settings": {k: v for k, v in sim.settings.items()}}
+
+
+@operator("ballistics.impacts", "List Impacts",
+          "Simulate to the last frame (or to `frame`) and list every bullet hit: frame, gun, round, object, position, "
+          "normal, speed (m/s), energy (J), ricochet.", params=schema(frame=INTEGER))
+def op_impacts(ctx, frame=None):
+    if not rigid.available():
+        raise RuntimeError("Ballistics needs the native core (easy3d._core)")
+    return rigid.world(ctx.scene).impacts(ctx.scene, frame)
