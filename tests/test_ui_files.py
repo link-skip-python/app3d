@@ -174,3 +174,22 @@ def test_edit_mode_face_click_and_knife(ctx, win):
     finally:
         ctx.edit_select_mode = "VERT"
         operators.call("object.mode_set", mode="OBJECT")
+
+
+def test_modifier_page(ctx, win):
+    from easy3d.core import modifiers
+    from easy3d.ui.editors.properties import PAGES, PropertiesEditor
+    from easy3d.ui.widgets import IntField
+    props = win.findChild(PropertiesEditor)
+    cube = operators.call("object.add", kind="CUBE")
+    props.tabs.setCurrentIndex([p[0] for p in PAGES].index("modifiers"))
+    props._mod_op("object.modifier_add", cube, type="SUBSURF")
+    pump()
+    props.rebuild()
+    levels = [f for f in props.pages["modifiers"].findChildren(IntField)]
+    assert levels, "the Subdivision panel shows its level fields"
+    levels[0].setValue(3)
+    assert cube.modifiers[0]["levels"] == 3
+    assert len(modifiers.evaluated(cube).faces) == 6 * 4 ** 3
+    props._mod_op("object.modifier_apply", cube, modifier=0)
+    assert cube.modifiers == [] and len(cube.data.faces) == 384

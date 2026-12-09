@@ -25,7 +25,7 @@ import os
 
 from PySide6.QtGui import QColor, QImage
 
-from ...core import log, models
+from ...core import log, models, modifiers
 from ...core.native import core
 from ...core.scene import Mesh
 from ...render import device, pathtracer
@@ -87,8 +87,11 @@ class GpuRenderer:
         for obj in scene.objects:
             if not obj.visible:
                 continue
-            if isinstance(obj.data, Mesh) and obj.data.faces:
-                parts = [(obj.data, tuple(viewport._object_color(obj)), self._mesh_material(viewport, obj))]
+            mesh = obj.data
+            if isinstance(mesh, Mesh) and not (ctx.mode == "EDIT" and obj is scene.active):
+                mesh = modifiers.evaluated(obj, scene)   # Edit Mode shows the cage being edited
+            if isinstance(mesh, Mesh) and mesh.faces:
+                parts = [(mesh, tuple(viewport._object_color(obj)), self._mesh_material(viewport, obj))]
             elif models.has_model(obj):
                 parts = [(p.mesh, p.color, [p.metallic, p.roughness, *p.emission])
                          for p in models.display_parts(obj)]

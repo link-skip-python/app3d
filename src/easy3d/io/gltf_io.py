@@ -29,6 +29,7 @@ import subprocess
 import tempfile
 from array import array
 
+from ..core import modifiers
 from ..core.mathutils import Mat4
 from ..core.scene import Mesh, Object
 from ..materials.material import Material
@@ -510,7 +511,7 @@ def save(path, objects, binary=None):
         return len(views) - 1
 
     for o in meshes:
-        mesh = o.data
+        mesh = modifiers.evaluated(o, render=True)   # exports carry the modifier results
         pts = [zup_to_yup(tuple(v)) for v in mesh.verts]
         normals = corner_normals([tuple(v) for v in mesh.verts], mesh.faces, mesh.smooth_angle)
         out_p, out_n, out_i, seen = [], [], [], {}

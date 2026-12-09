@@ -19,7 +19,7 @@ import math
 import os
 import time
 
-from ..core import log, models
+from ..core import log, models, modifiers
 from ..core.mathutils import Mat4, Vec3
 from ..core.native import core
 from ..core.scene import Mesh
@@ -96,7 +96,7 @@ def compiled_material(mat, mesh=None):
     return comp
 
 
-def scene_items(scene, materials=None):
+def scene_items(scene, materials=None, render=False):
     """Draw items for every visible renderable object (see module docstring). With a list in
     `materials`, mesh objects get compiled node materials appended to it (item field 6 indexes it)."""
     items = []
@@ -105,10 +105,11 @@ def scene_items(scene, materials=None):
         if not obj.visible or obj.type in HELPERS:
             continue
         if isinstance(obj.data, Mesh):
-            if not obj.data.faces:
+            mesh = modifiers.evaluated(obj, scene, render)   # the modifier stack's result
+            if not mesh.faces:
                 continue
             color, material = material_values(obj)
-            parts = [(obj.data, color, material)]
+            parts = [(mesh, color, material)]
         elif models.has_model(obj):
             parts = [(p.mesh, p.color, [p.metallic, p.roughness, *p.emission, 1.0])
                      for p in models.display_parts(obj)]
@@ -130,10 +131,10 @@ def scene_items(scene, materials=None):
     return items
 
 
-def scene_materials(scene):
+def scene_materials(scene, render=True):
     """(items, [Compiled]) for a render; frees image textures no material uses any more."""
     mats = []
-    items = scene_items(scene, mats)
+    items = scene_items(scene, mats, render=render)
     textures.collect([t for m in mats for t in m.textures])
     return items, mats
 
@@ -347,7 +348,7 @@ def motion_slices(scene, view, width, height, base_items, samples):
         for i in _shutter_order(n):
             t = frame + shutter * ((i + 0.5) / n - 0.5)
             anim.evaluate_scene(scene, t)
-            moved = scene_items(scene)
+            moved = scene_items(scene, render=True)
             if len(moved) == len(base_items):   # same objects visible: keep materials, take matrices
                 items = [b[:1] + (m[1],) + b[2:] for b, m in zip(base_items, moved)]
             else:
@@ -550,7 +551,7 @@ class ViewportTracer:
         if _active_job is not None and not _active_job.done and self.rgba is not None                 and len(self.rgba) == w * h * 4:
             return self.rgba   # a final render owns the accumulation: keep showing the last image
         env_changed = ensure_environment(scene)
-        items, mats = scene_materials(scene)
+        items, mats = scene_materials(scene, render=False)
         materials = [m.core() for m in mats]
         lights = light_params(scene)
         params = settings_params(scene, preview=True)

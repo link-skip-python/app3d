@@ -7,6 +7,7 @@ gradient image so the whole render pipeline (F12 -> window) can be exercised.
 
 import time
 
+from ..core import modifiers
 from ..core.native import HAS_NATIVE, core
 from ..core.scene import Mesh
 from .engine import RenderEngine, RenderResult, register
@@ -28,8 +29,9 @@ class RasterEngine(RenderEngine):
         for obj in scene.objects:
             if obj.visible and isinstance(obj.data, Mesh):
                 m = core.Mesh()
-                m.verts = [tuple(v) for v in obj.data.verts]
-                m.faces = [list(f) for f in obj.data.faces]
+                mesh = modifiers.evaluated(obj, scene, render=True)
+                m.verts = [tuple(v) for v in mesh.verts]
+                m.faces = [list(f) for f in mesh.faces]
                 data.add(m, core.Mat4(obj.matrix_world().to_list()))
         settings = core.RenderSettings()
         settings.width, settings.height = width, height

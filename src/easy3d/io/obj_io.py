@@ -8,6 +8,7 @@ object, per-corner normals from the auto smooth angle, an .mtl with the material
 
 import os
 
+from ..core import modifiers
 from ..core.scene import Mesh, Object
 from ..materials.material import Material
 from .meshutil import corner_normals, yup_to_zup, zup_to_yup
@@ -142,7 +143,7 @@ def save(path, objects):
         if mats:
             f.write(f"mtllib {os.path.basename(mtl_path)}\n")
         for o in meshes:
-            mesh, mw = o.data, o.matrix_world()
+            mesh, mw = modifiers.evaluated(o, render=True), o.matrix_world()
             world = [tuple(mw.transform3(v)) for v in mesh.verts]
             f.write(f"o {o.name}\n")
             for p in world:

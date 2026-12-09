@@ -34,18 +34,8 @@ PAGES = [
     ("texture", "▦", "Texture"),
 ]
 
-MODIFIERS = {
-    "Subdivision Surface": [("levels_viewport", 1), ("levels_render", 2), ("quality", 3)],
-    "Mirror": [("axis", ("X", ["X", "Y", "Z"])), ("clipping", False), ("merge", True)],
-    "Array": [("count", 2), ("relative_offset", 1.0), ("merge", False)],
-    "Bevel": [("width", 0.1), ("segments", 1), ("limit_method", ("Angle", ["None", "Angle", "Weight"]))],
-    "Boolean": [("operation", ("Difference", ["Intersect", "Union", "Difference"])), ("object", "")],
-    "Solidify": [("thickness", 0.01), ("offset", -1.0), ("even_thickness", False)],
-    "Displace": [("strength", 1.0), ("midlevel", 0.5), ("direction", ("Normal", ["X", "Y", "Z", "Normal"]))],
-    "Remesh": [("mode", ("Voxel", ["Blocks", "Smooth", "Sharp", "Voxel"])), ("voxel_size", 0.1)],
-    "Decimate": [("ratio", 1.0), ("method", ("Collapse", ["Collapse", "Un-Subdivide", "Planar"]))],
-    "Armature": [("object", ""), ("preserve_volume", False)],
-    "Geometry Nodes": [("node_group", "Geometry Nodes")],
+MODIFIER_CHOICES = {   # settings shown as drop-downs
+    "operation": ["DIFFERENCE", "UNION", "INTERSECT"],
 }
 
 
@@ -346,40 +336,106 @@ class PropertiesEditor(QWidget):
 
     # -- Modifiers ---------------------------------------------------------------------
     def _page_modifiers(self, lay):
+        from ...core import modifiers as mods
         obj = self._need_object(lay)
         if obj is None:
+            return
+        if not isinstance(obj.data, Mesh):
+            lay.addWidget(_label("Modifiers work on mesh objects."))
             return
         add = QToolButton()
         add.setText("+  Add Modifier")
         add.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         menu = QMenu(add)
-        for name in MODIFIERS:
-            menu.addAction(name).triggered.connect(lambda _=False, n=name: self._add_modifier(obj, n))
+        for t, (label, _, _) in mods.TYPES.items():
+            menu.addAction(label).triggered.connect(lambda _=False, t=t: self._mod_op("object.modifier_add", obj, type=t))
         add.setMenu(menu)
         lay.addWidget(add)
         if not obj.modifiers:
-            lay.addWidget(_label("No modifiers. Evaluation of the modifier stack is TODO(impl)."))
+            lay.addWidget(_label("No modifiers. They change the mesh non-destructively; Apply bakes one in."))
+            return
+        ev = mods.evaluated(obj)
+        lay.addWidget(_label(f"Result: {len(ev.verts)} vertices, {len(ev.faces)} faces"))
         for i, mod in enumerate(obj.modifiers):
-            p = CollapsiblePanel(f"⚙  {mod['type']}")
-            build_schema_form(p, MODIFIERS[mod["type"]], mod["settings"],
-                              lambda *_ , t=mod["type"]: not_implemented(f"{t} modifier evaluation"))
-            rm = QPushButton("Remove")
-            rm.clicked.connect(lambda _=False, m=mod: (obj.modifiers.remove(m), self.schedule_rebuild()))
-            apply_ = QPushButton("Apply  •")
-            apply_.clicked.connect(lambda _=False, t=mod["type"]: not_implemented(f"Apply {t} modifier"))
+            label = mods.TYPES.get(mod.get("type"), (mod.get("type"),))[0]
+            p = CollapsiblePanel(f"⚙  {mod.get('name', label)}")
+            vis = QWidget()
+            h = QHBoxLayout(vis)
+            h.setContentsMargins(0, 0, 0, 0)
+            for key, text in (("show_viewport", "Viewport"), ("show_render", "Render")):
+                c = QCheckBox(text)
+                c.setChecked(bool(mod.get(key, True)))
+                c.toggled.connect(lambda v, k=key, i=i: self._mod_set(obj, i, k, v))
+                h.addWidget(c)
+            p.add_row("Show", vis)
+            defaults = mods.TYPES.get(mod.get("type"), (None, {}))[1]
+            for key, default in defaults.items():
+                p.add_row(key.replace("_", " ").title(), self._mod_field(obj, i, key, default, mod.get(key, default)))
             row = QWidget()
             h = QHBoxLayout(row)
             h.setContentsMargins(0, 0, 0, 0)
-            h.addWidget(apply_)
-            h.addWidget(rm)
+            for text, op, kw in (("Apply", "object.modifier_apply", {}),
+                                 ("▲", "object.modifier_move", {"direction": "UP"}),
+                                 ("▼", "object.modifier_move", {"direction": "DOWN"}),
+                                 ("Remove", "object.modifier_remove", {})):
+                b = QPushButton(text)
+                b.clicked.connect(lambda _=False, op=op, kw=kw, i=i: self._mod_op(op, obj, modifier=i, **kw))
+                h.addWidget(b)
             p.add_row("", row)
             lay.addWidget(p)
 
-    def _add_modifier(self, obj, name):
-        settings = {}
-        for key, default in MODIFIERS[name]:
-            settings[key] = default[0] if isinstance(default, tuple) and isinstance(default[-1], list) else default
-        obj.modifiers.append({"type": name, "settings": settings})
+    def _mod_field(self, obj, i, key, default, value):
+        from PySide6.QtWidgets import QComboBox
+        set_ = lambda v, k=key: self._mod_set(obj, i, k, v)  # noqa: E731
+        if key in MODIFIER_CHOICES:
+            w = QComboBox()
+            w.addItems(MODIFIER_CHOICES[key])
+            w.setCurrentText(str(value))
+            w.currentTextChanged.connect(set_)
+        elif key == "object":
+            w = QComboBox()
+            w.addItems([""] + [o.name for o in self.ctx.scene.objects if o is not obj and isinstance(o.data, Mesh)])
+            w.setCurrentText(str(value))
+            w.currentTextChanged.connect(set_)
+        elif isinstance(default, list) and default and isinstance(default[0], bool):
+            w = QWidget()
+            h = QHBoxLayout(w)
+            h.setContentsMargins(0, 0, 0, 0)
+            boxes = []
+            for axis, on in zip("XYZ", value):
+                c = QCheckBox(axis)
+                c.setChecked(bool(on))
+                c.toggled.connect(lambda _v: set_([b.isChecked() for b in boxes]))
+                boxes.append(c)
+                h.addWidget(c)
+        elif isinstance(default, list) and len(default) == 3:
+            w = Vec3Field(tuple(value))
+            w.valueChanged.connect(lambda v: set_(list(v)))
+        elif isinstance(default, bool):
+            w = QCheckBox()
+            w.setChecked(bool(value))
+            w.toggled.connect(set_)
+        elif isinstance(default, int):
+            w = IntField(int(value))
+            w.valueChanged.connect(set_)
+        else:
+            w = FloatField(float(value))
+            w.valueChanged.connect(set_)
+        return w
+
+    def _mod_set(self, obj, i, key, value):
+        try:
+            operators.call("object.modifier_set", object=obj.name, modifier=i, settings={key: value})
+        except Exception as exc:  # noqa: BLE001 - shown, not fatal
+            from ...core import log
+            log.warn(str(exc))
+
+    def _mod_op(self, op, obj, **kw):
+        try:
+            operators.call(op, object=obj.name, **kw)
+        except Exception as exc:  # noqa: BLE001
+            from ...core import log
+            log.warn(str(exc))
         self.schedule_rebuild()
 
     # -- Particles / Physics -------------------------------------------------------------
