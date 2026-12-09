@@ -65,23 +65,28 @@ class UndoCheckpoints(QObject):
     def eventFilter(self, obj, ev):
         if ev.type() in (QEvent.Type.MouseButtonRelease, QEvent.Type.KeyRelease) and isinstance(obj, QWidget):
             if self._pending is None:
-                self._pending = obj
+                # the label now, while the widget exists: a click can rebuild the panel it was in
+                # (Bake, Add, ...), deleting the widget before the deferred flush runs
+                self._pending = (self._label(obj), id(obj))
                 self._timer.start(0)
         return False
 
-    def _flush(self):
-        widget, self._pending = self._pending, None
-        label = "Edit"
-        w = widget
+    def _label(self, w):
         while w is not None:
             name = type(w).__name__
             hit = next((lab for cls, lab in self.LABELS if cls == name), None)
             if hit:
-                label = hit
-                break
+                return hit
             w = w.parentWidget()
+        return "Edit"
+
+    def _flush(self):
+        pending, self._pending = self._pending, None
+        if pending is None:
+            return
+        label, key = pending
         try:
-            stack.checkpoint(f"{label} edit" if label != "Viewport" else "Viewport edit", merge=(label, id(widget)))
+            stack.checkpoint(f"{label} edit" if label != "Viewport" else "Viewport edit", merge=(label, key))
         except Exception as exc:   # noqa: BLE001 - never break input handling
             log.warn(f"Undo checkpoint failed: {exc}")
 

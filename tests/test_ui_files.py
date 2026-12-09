@@ -247,3 +247,24 @@ def test_sculpt_and_paint_strokes_in_the_viewport(ctx, win):
         assert cube.data.active_group == "Group" and max(cube.data.vertex_groups["Group"]) > 0.5
     finally:
         operators.call("object.mode_set", mode="OBJECT")
+
+
+
+def test_widget_deleted_before_the_undo_checkpoint(ctx, win):
+    """A click can rebuild the panel it was in (Bake in Physics), deleting the button before the
+    deferred undo checkpoint runs; that used to raise 'Internal C++ object already deleted'."""
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtWidgets import QPushButton
+    from easy3d.ui.editors.properties import PropertiesEditor
+    from easy3d.ui.file_ui import UndoCheckpoints
+    f = UndoCheckpoints()
+    props = win.findChildren(PropertiesEditor)[0]
+    button = QPushButton("Bake", props)
+    release = QMouseEvent(QEvent.Type.MouseButtonRelease, QPointF(1, 1), QPointF(1, 1),
+                          Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier)
+    f.eventFilter(button, release)
+    shiboken = pytest.importorskip("shiboken6")
+    shiboken.delete(button)
+    f._flush()                                   # must not touch the deleted widget
+    assert f._pending is None
