@@ -63,6 +63,14 @@ def _sync(mesh, sm, idx):
     _sessions[id(mesh)][0] = _sig(mesh)
 
 
+def mark_synced(mesh):
+    """The mesh changed in ways the SculptMesh already has (or does not care about: colours,
+    weights): keep the session instead of rebuilding it."""
+    entry = _sessions.get(id(mesh))
+    if entry is not None and entry[2] is mesh and entry[0][1:] == _sig(mesh)[1:]:
+        entry[0] = _sig(mesh)
+
+
 def _mirrors(p, symmetry):
     """p and its mirror images across the enabled local axes."""
     out = [tuple(p)]

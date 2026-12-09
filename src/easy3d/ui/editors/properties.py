@@ -131,7 +131,42 @@ class PropertiesEditor(QWidget):
             p.add_row("Symmetry", sym)
             p.add_row("", _label("Drag on the mesh. Ctrl inverts, Shift smooths, [ ] radius, Shift [ ] strength. "
                                  "Sculpting needs vertices: subdivide or add a Subdivision modifier and apply it."))
-        elif self.ctx.mode in ("VERTEX_PAINT", "WEIGHT_PAINT", "TEXTURE_PAINT"):
+        elif self.ctx.mode in ("VERTEX_PAINT", "WEIGHT_PAINT"):
+            from ...core import paint
+            st = paint.settings
+            rad = FloatField(st["radius_px"], 1.0, 0, 2, 800, " px")
+            rad.valueChanged.connect(lambda v: st.__setitem__("radius_px", float(v)))
+            p.add_row("Radius", rad)
+            strength = FloatField(st["strength"], 0.05, 2, 0, 1)
+            strength.valueChanged.connect(lambda v: st.__setitem__("strength", float(v)))
+            p.add_row("Strength", strength)
+            if self.ctx.mode == "VERTEX_PAINT":
+                col = ColorButton(st["color"])
+                col.colorChanged.connect(lambda v: st.__setitem__("color", tuple(v)))
+                p.add_row("Colour", col)
+            else:
+                wt = FloatField(st["weight"], 0.05, 3, 0, 1)
+                wt.valueChanged.connect(lambda v: st.__setitem__("weight", float(v)))
+                p.add_row("Weight", wt)
+            blend = self._combo(paint.BLENDS)
+            blend.setCurrentText(st["blend"])
+            blend.currentTextChanged.connect(lambda v: st.__setitem__("blend", v))
+            p.add_row("Blend", blend)
+            sym = QWidget()
+            h = QHBoxLayout(sym)
+            h.setContentsMargins(0, 0, 0, 0)
+            for i, axis in enumerate("XYZ"):
+                c = QCheckBox(axis)
+                c.setChecked(bool(st["symmetry"][i]))
+                c.toggled.connect(lambda v, i=i: st["symmetry"].__setitem__(i, bool(v)))
+                h.addWidget(c)
+            p.add_row("Symmetry", sym)
+            obj = self.ctx.scene.active
+            if self.ctx.mode == "WEIGHT_PAINT" and obj is not None and isinstance(obj.data, Mesh):
+                lay.addWidget(p)
+                self._vertex_groups_panel(lay, obj)
+                return
+        elif self.ctx.mode == "TEXTURE_PAINT":
             p.add_row("Radius", FloatField(50.0, 1.0, 0, 1, 500, " px"))
             p.add_row("Strength", FloatField(0.5, 0.05, 2, 0, 1))
             p.add_row("Falloff", self._combo(["Smooth", "Sphere", "Root", "Sharp", "Linear", "Constant"]))
@@ -458,6 +493,33 @@ class PropertiesEditor(QWidget):
             log.warn(str(exc))
         self.schedule_rebuild()
 
+    def _vertex_groups_panel(self, lay, obj):
+        m = obj.data
+        p = CollapsiblePanel("Vertex Groups", expanded=bool(m.vertex_groups) or self.ctx.mode == "WEIGHT_PAINT")
+        lst = QListWidget()
+        lst.setMaximumHeight(110)
+        names = list(m.vertex_groups)
+        lst.addItems(names)
+        if m.active_group in names:
+            lst.setCurrentRow(names.index(m.active_group))
+        lst.currentTextChanged.connect(
+            lambda t: t and t != m.active_group and self._mod_op("object.vertex_group_set_active", obj, name=t))
+        p.add_row("", lst)
+        row = QWidget()
+        h = QHBoxLayout(row)
+        h.setContentsMargins(0, 0, 0, 0)
+        add = QPushButton("+")
+        add.clicked.connect(lambda: self._mod_op("object.vertex_group_add", obj))
+        rm = QPushButton("−")
+        rm.clicked.connect(lambda: m.vertex_groups and self._mod_op("object.vertex_group_remove", obj))
+        assign = QPushButton("Assign Selected")
+        assign.setToolTip("Edit Mode: give the selected vertices weight 1 in the active group")
+        assign.clicked.connect(lambda: self._mod_op("object.vertex_group_assign", obj))
+        for b in (add, rm, assign):
+            h.addWidget(b)
+        p.add_row("", row)
+        lay.addWidget(p)
+
     # -- Particles / Physics -------------------------------------------------------------
     def _page_particles(self, lay):
         obj = self._need_object(lay)
@@ -537,7 +599,18 @@ class PropertiesEditor(QWidget):
             p.add_row("Edges", _label(str(len(obj.data.edges())), False))
             p.add_row("Faces", _label(str(len(obj.data.faces)), False))
             lay.addWidget(p)
-            for title in ("Vertex Groups", "Shape Keys", "UV Maps", "Color Attributes", "Normals"):
+            self._vertex_groups_panel(lay, obj)
+            m = obj.data
+            uvp = CollapsiblePanel("UV Maps", expanded=False)
+            uvp.add_row("UVs", _label("UVMap" if m.uvs is not None else "None (U unwraps in Edit Mode)", False))
+            lay.addWidget(uvp)
+            cp = CollapsiblePanel("Color Attributes", expanded=m.colors_valid())
+            cp.add_row("Colors", _label("Painted (Vertex Paint)" if m.colors_valid() else "None", False))
+            use = QPushButton("Use in Material")
+            use.clicked.connect(lambda: self._mod_op("material.use_vertex_colors", obj))
+            cp.add_row("", use)
+            lay.addWidget(cp)
+            for title in ("Shape Keys", "Normals"):
                 sub = CollapsiblePanel(title, expanded=False)
                 sub.add_row("", _label("TODO(impl)"))
                 lay.addWidget(sub)

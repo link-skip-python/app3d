@@ -17,8 +17,9 @@ class Mesh:
         self.uvs = None                 # per face: ((u, v) per corner), parallel to faces (core/uvs.py)
         self.selected_verts: set[int] = set()   # Edit Mode selection
         self.selected_faces: set[int] = set()   # Face select (explicit: see core/editmesh.py)
-        self.vertex_colors = None       # TODO(impl): Vertex Paint layer
-        self.vertex_groups = {}         # TODO(impl): Weight Paint groups
+        self.vertex_colors = None       # Vertex Paint: (r, g, b, a) sRGB per vertex, or None
+        self.vertex_groups = {}         # Weight Paint: group name -> weight (0..1) per vertex
+        self.active_group = None        # the group Weight Paint draws into
         self.version = 0                # bump with touch() after editing verts/faces (GPU re-upload)
         # Shading: faces meeting at less than this angle (degrees) are smoothed; 0 = flat,
         # 180 = fully smooth. Auto smooth by default so curved shapes never look faceted.
@@ -40,7 +41,13 @@ class Mesh:
         m = Mesh(self.verts, self.faces, self.name)
         m.smooth_angle = self.smooth_angle
         m.uvs = list(self.uvs) if self.uvs is not None else None
+        m.vertex_colors = list(self.vertex_colors) if self.vertex_colors is not None else None
+        m.vertex_groups = {k: list(v) for k, v in self.vertex_groups.items()}
+        m.active_group = self.active_group
         return m
+
+    def colors_valid(self):
+        return self.vertex_colors is not None and len(self.vertex_colors) == len(self.verts)
 
 
 class Object:

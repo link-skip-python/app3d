@@ -273,6 +273,20 @@ std::vector<int> SculptMesh::snake(const Vec3& from, const Vec3& to, double radi
     return a.idx;
 }
 
+void SculptMesh::brush_weights(const Vec3& c, double radius, std::vector<int>& idx, std::vector<double>& w) const {
+    idx.clear();
+    w.clear();
+    if (radius <= 0) return;
+    const double r2 = radius * radius;
+    for (size_t i = 0; i < p_.size(); ++i) {
+        Vec3 d = p_[i] - c;
+        double l2 = d.dot(d);
+        if (l2 >= r2) continue;
+        idx.push_back(static_cast<int>(i));
+        w.push_back(falloff(std::sqrt(l2) / radius));
+    }
+}
+
 std::vector<double> SculptMesh::positions(const std::vector<int>& idx) const {
     std::vector<double> out;
     auto put = [&](size_t i) {

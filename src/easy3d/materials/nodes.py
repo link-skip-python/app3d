@@ -110,6 +110,7 @@ _nt("SHADER", "tex_coord", "Texture Coordinate", "Input", [],
     [("Generated", "vector"), ("UV", "vector"), ("Object", "vector"), ("Normal", "vector"), ("Reflection", "vector")])
 _nt("SHADER", "geometry", "Geometry", "Input", [], [("Position", "vector"), ("Normal", "vector"), ("Incoming", "vector")])
 _nt("SHADER", "value", "Value", "Input", [], [("Value", "float")])
+_nt("SHADER", "color_attribute", "Color Attribute", "Input", [], [("Color", "color"), ("Alpha", "float")])
 _nt("SHADER", "rgb", "RGB", "Input", [], [("Color", "color")])
 _nt("SHADER", "fresnel", "Fresnel", "Input", [("IOR", "float"), ("Normal", "vector")], [("Fac", "float")])
 _nt("SHADER", "layer_weight", "Layer Weight", "Input", [("Blend", "float"), ("Normal", "vector")],

@@ -52,7 +52,8 @@ def mesh_key(mesh):
     """Upload `mesh` if needed and return its key on the device."""
     global _next_key
     angle = float(getattr(mesh, "smooth_angle", 0.0))
-    sig = (mesh.version, len(mesh.verts), len(mesh.faces), angle, uvs.valid(mesh))
+    shown = display_colors_key(mesh)
+    sig = (mesh.version, len(mesh.verts), len(mesh.faces), angle, uvs.valid(mesh), shown)
     entry = _meshes.get(id(mesh))
     if entry is not None and entry[1] == sig:
         return entry[0]
@@ -62,9 +63,49 @@ def mesh_key(mesh):
     key = entry[0] if entry else _next_key
     if entry is None:
         _next_key += 1
-    vp.upload_mesh(key, [tuple(v) for v in mesh.verts], [list(f) for f in mesh.faces], angle, uvs.flat(mesh))
+    vp.upload_mesh(key, [tuple(v) for v in mesh.verts], [list(f) for f in mesh.faces], angle, uvs.flat(mesh),
+                   display_colors(mesh))
     _meshes[id(mesh)] = (key, sig, mesh)
     return key
+
+
+def display_colors_key(mesh):
+    group = getattr(mesh, "show_weights", None)
+    if group is not None:
+        return ("weights", group)
+    return "colors" if getattr(mesh, "colors_valid", lambda: False)() else None
+
+
+def heat(w):
+    """Weight -> display colour (blue 0, green 0.5, red 1), as Weight Paint shows it."""
+    w = max(0.0, min(1.0, w))
+    if w < 0.25:
+        return (0.0, w * 4.0, 1.0)
+    if w < 0.5:
+        return (0.0, 1.0, 1.0 - (w - 0.25) * 4.0)
+    if w < 0.75:
+        return ((w - 0.5) * 4.0, 1.0, 0.0)
+    return (1.0, 1.0 - (w - 0.75) * 4.0, 0.0)
+
+
+def display_colors(mesh):
+    """Per-corner colours to upload (flat rgba list), or None: the weights of the group being
+    weight-painted, else the vertex colours."""
+    group = getattr(mesh, "show_weights", None)
+    if group is not None:
+        w = mesh.vertex_groups.get(group)
+        if w is None or len(w) != len(mesh.verts):
+            w = [0.0] * len(mesh.verts)
+        per_vert = [(*heat(x), 1.0) for x in w]
+    elif getattr(mesh, "colors_valid", lambda: False)():
+        per_vert = mesh.vertex_colors
+    else:
+        return None
+    out = []
+    for f in mesh.faces:
+        for v in f:
+            out.extend(per_vert[v])
+    return out
 
 
 def collect_garbage(live):

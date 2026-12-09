@@ -88,10 +88,18 @@ class GpuRenderer:
             if not obj.visible:
                 continue
             mesh = obj.data
-            if isinstance(mesh, Mesh) and not (ctx.mode == "EDIT" and obj is scene.active):
-                mesh = modifiers.evaluated(obj, scene)   # Edit Mode shows the cage being edited
+            raw = obj is scene.active and ctx.mode in ("EDIT", "VERTEX_PAINT", "WEIGHT_PAINT", "TEXTURE_PAINT")
+            if isinstance(mesh, Mesh):
+                # Weight Paint shows the active group's weights as a heat map
+                weights = ctx.mode == "WEIGHT_PAINT" and obj is scene.active
+                mesh.show_weights = (mesh.active_group or "") if weights else None
+            if isinstance(mesh, Mesh) and not raw:
+                mesh = modifiers.evaluated(obj, scene)   # Edit / paint modes show the mesh being edited
             if isinstance(mesh, Mesh) and mesh.faces:
-                parts = [(mesh, tuple(viewport._object_color(obj)), self._mesh_material(viewport, obj))]
+                color = tuple(viewport._object_color(obj))
+                if getattr(mesh, "show_weights", None) is not None or mesh.colors_valid():
+                    color = (1.0, 1.0, 1.0)   # the colour layer is the colour
+                parts = [(mesh, color, self._mesh_material(viewport, obj))]
             elif models.has_model(obj):
                 parts = [(p.mesh, p.color, [p.metallic, p.roughness, *p.emission])
                          for p in models.display_parts(obj)]

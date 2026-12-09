@@ -334,6 +334,12 @@ PYBIND11_MODULE(_core, m) {
         .def("snake", [v3](SculptMesh& s, const std::array<double, 3>& a, const std::array<double, 3>& b, double r, double k) {
                  return s.snake(v3(a), v3(b), r, k);
              }, py::arg("from_"), py::arg("to"), py::arg("radius"), py::arg("strength") = 1.0)
+        .def("brush_weights", [v3](const SculptMesh& s, const std::array<double, 3>& c, double r) {
+                 std::vector<int> idx;
+                 std::vector<double> w;
+                 s.brush_weights(v3(c), r, idx, w);
+                 return py::make_tuple(idx, w);
+             }, py::arg("center"), py::arg("radius"), "(indices, falloff weights) of the vertices under a brush.")
         .def("positions", &SculptMesh::positions, py::arg("indices") = std::vector<int>{},
              "Flat xyz of the given vertices (all when empty).")
         .def("set_positions", &SculptMesh::set_positions, py::arg("indices"), py::arg("xyz"))
@@ -475,19 +481,21 @@ PYBIND11_MODULE(_core, m) {
         .def_property_readonly("ray_tracing_supported", &VulkanViewport::ray_tracing_supported)
         .def("upload_mesh",
              [](VulkanViewport& vp, uint32_t key, const std::vector<Tuple3>& verts,
-                const std::vector<std::vector<int>>& faces, double smooth_angle, const py::object& uvs) {
+                const std::vector<std::vector<int>>& faces, double smooth_angle, const py::object& uvs,
+                const py::object& colors) {
                  std::vector<Vec3> vs;
                  vs.reserve(verts.size());
                  for (const auto& [x, y, z] : verts) vs.emplace_back(x, y, z);
-                 std::vector<float> uv;
+                 std::vector<float> uv, col;
                  if (!uvs.is_none()) uv = uvs.cast<std::vector<float>>();
+                 if (!colors.is_none()) col = colors.cast<std::vector<float>>();
                  py::gil_scoped_release release;
-                 vp.upload_mesh(key, vs, faces, smooth_angle, uv);
+                 vp.upload_mesh(key, vs, faces, smooth_angle, uv, col);
              },
              py::arg("key"), py::arg("verts"), py::arg("faces"), py::arg("smooth_angle") = 0.0,
-             py::arg("uvs") = py::none(),
+             py::arg("uvs") = py::none(), py::arg("colors") = py::none(),
              "smooth_angle <= 0: flat shading; otherwise auto smooth up to that angle in degrees (180 = smooth). "
-             "uvs: flat list, 2 floats per face corner in face order.")
+             "uvs: flat list, 2 floats per face corner in face order. colors: 4 floats (sRGB, alpha) per face corner.")
         .def("remove_mesh", &VulkanViewport::remove_mesh)
         .def("has_mesh", &VulkanViewport::has_mesh)
         .def("clear_meshes", &VulkanViewport::clear_meshes)

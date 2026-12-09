@@ -43,6 +43,8 @@ def _copy(mesh):
     m = Mesh([v.copy() for v in mesh.verts], list(mesh.faces), mesh.name)
     m.uvs = list(mesh.uvs) if mesh.uvs is not None else None
     m.smooth_angle = mesh.smooth_angle
+    if mesh.colors_valid():
+        m.vertex_colors = list(mesh.vertex_colors)
     return m
 
 
@@ -110,6 +112,7 @@ def evaluated(obj, scene=None, render=False):
             log.warn(f"{obj.name}: modifier {m.get('name')} skipped ({exc})")
     out = entry[1] if entry is not None else Mesh(name=obj.data.name)
     out.verts, out.faces, out.uvs = mesh.verts, mesh.faces, mesh.uvs
+    out.vertex_colors = mesh.vertex_colors if mesh.colors_valid() else None
     out.smooth_angle = mesh.smooth_angle
     out.touch()
     _cache[(id(obj), render)] = (key, out)

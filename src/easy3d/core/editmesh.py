@@ -121,6 +121,40 @@ def _clean_face(face, uv=None):
     return tuple(out), (out_uv if uv is not None else None)
 
 
+def _carry_vertex_attrs(mesh, source, new_verts):
+    """Per-vertex layers (colours, weights) follow the vertices: index `source[i]` of the old
+    numbering becomes vertex i. Vertices made by the operation copy their nearest old vertex."""
+    old_n = len(mesh.verts)
+    layers = []
+    if mesh.vertex_colors is not None and len(mesh.vertex_colors) == old_n:
+        layers.append(("c", None, mesh.vertex_colors))
+    for name, w in mesh.vertex_groups.items():
+        if len(w) == old_n:
+            layers.append(("g", name, w))
+    if not layers:
+        return
+    if any(i >= old_n for i in source) and old_n:
+        old = mesh.verts
+        cell = {}
+        for i, v in enumerate(old):
+            cell.setdefault((round(v.x, 3), round(v.y, 3), round(v.z, 3)), i)
+
+        def nearest(p):
+            hit = cell.get((round(p[0], 3), round(p[1], 3), round(p[2], 3)))
+            if hit is not None:
+                return hit
+            return min(range(old_n), key=lambda k: (old[k].x - p[0]) ** 2 + (old[k].y - p[1]) ** 2 + (old[k].z - p[2]) ** 2)
+        src = [i if i < old_n else nearest(tuple(new_verts[k])) for k, i in enumerate(source)]
+    else:
+        src = [min(i, old_n - 1) for i in source] if old_n else []
+    for kind, name, vals in layers:
+        new = [vals[i] for i in src]
+        if kind == "c":
+            mesh.vertex_colors = new
+        else:
+            mesh.vertex_groups[name] = new
+
+
 def _set(mesh, verts, faces, uvs, sel_verts=None, sel_faces=None, compact=True):
     """Install new geometry: drops degenerate faces and duplicate faces, then unused vertices
     (renumbering the selection), and bumps the mesh version."""
@@ -138,14 +172,17 @@ def _set(mesh, verts, faces, uvs, sel_verts=None, sel_faces=None, compact=True):
         keep_f.append(f)
         keep_uv.append(uv)
     sel_faces = {face_map[i] for i in (sel_faces or ()) if i in face_map}
+    source = list(range(len(verts)))
     if compact:
         used = sorted({v for f in keep_f for v in f})
         remap = {old: new for new, old in enumerate(used)}
         verts = [verts[i] for i in used]
+        source = used
         keep_f = [tuple(remap[v] for v in f) for f in keep_f]
         sel_verts = {remap[v] for v in (sel_verts or ()) if v in remap}
     else:
         sel_verts = set(sel_verts or ())
+    _carry_vertex_attrs(mesh, source, verts)
     mesh.verts = [_v(p) for p in verts]
     mesh.faces = keep_f
     mesh.uvs = [tuple(tuple(c) for c in uv) for uv in keep_uv] if uvs is not None else None

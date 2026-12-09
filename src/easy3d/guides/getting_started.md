@@ -55,6 +55,12 @@ Then `sculpt_stroke(object=..., brush="DRAW", points=[[x, y, z], ...], radius=0.
 points are world space and snap to the surface. `sculpt_raycast` finds surface points. GRAB and
 SNAKE_HOOK drag from the first point along the rest. X symmetry is on unless `symmetry=[false,false,false]`.
 
+## Painting
+`paint_stroke(object=..., target="COLOR", points=[[x, y, z]], radius=0.2, color=[1, 0, 0])` paints vertex
+colours (brushes DRAW, BLUR, AVERAGE, SMEAR; blend MIX, ADD, MULTIPLY...). `paint_fill` fills.
+`material_use_vertex_colors` makes renders show them. Weights: `object_vertex_group_add(name="Arm")`, then
+`paint_stroke(target="WEIGHT", weight=1.0, ...)`, `paint_weight_gradient`, `object_vertex_group_assign`.
+
 ## Things to know
 - Tools whose description says **NOT IMPLEMENTED YET** are placeholders. They only log a message.
 - Destructive tools (delete, bake all, open file) **ask the user** in the app first and may be

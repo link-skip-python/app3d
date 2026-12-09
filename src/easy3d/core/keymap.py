@@ -77,6 +77,8 @@ VIEWPORT_KEYMAP = {
     },
     "SCULPT": {"Ctrl+R": "op:sculpt.remesh", "[": "brush:smaller", "]": "brush:bigger",
                "Shift+[": "brush:weaker", "Shift+]": "brush:stronger"},
+    "VERTEX_PAINT": {"[": "brush:smaller", "]": "brush:bigger", "Shift+[": "brush:weaker", "Shift+]": "brush:stronger"},
+    "WEIGHT_PAINT": {"[": "brush:smaller", "]": "brush:bigger", "Shift+[": "brush:weaker", "Shift+]": "brush:stronger"},
     "POSE": {"Shift+I": "op:pose.ik_add", "Alt+G": "op:pose.rest"},
 }
 

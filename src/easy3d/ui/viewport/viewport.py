@@ -112,6 +112,7 @@ class Viewport(QWidget):
         self._box = None            # (QPointF start, QPointF end)
         self._stroke_logged = False
         self._sculpt = None         # (Stroke, object, inverse matrix, anchor (world), view forward)
+        self._gradient = None       # Weight Paint gradient: (object, start point (world))
         self._hover = None
 
         self._V = Mat4()
@@ -262,9 +263,9 @@ class Viewport(QWidget):
             self._draw_gizmo(p)
         self._draw_nav_gizmo(p)
         self._draw_hud(p)
-        if self.ctx.mode == "SCULPT" and self._hover is not None:
-            from ...core import sculpt
-            rad = sculpt.settings["radius_px"]
+        if self.ctx.mode in ("SCULPT", "VERTEX_PAINT", "WEIGHT_PAINT") and self._hover is not None:
+            from ...core import paint, sculpt
+            rad = (sculpt.settings if self.ctx.mode == "SCULPT" else paint.settings)["radius_px"]
             p.setPen(QPen(QColor(255, 255, 255, 170), 1.5))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawEllipse(self._hover, rad, rad)
@@ -594,8 +595,10 @@ class Viewport(QWidget):
                 lines.append(f"Rendered: {eng.label} preview")
         if self.ctx.mode == "SCULPT":
             lines.append("Sculpt: drag on the mesh - Ctrl inverts, Shift smooths, [ ] radius, Shift [ ] strength")
-        elif self.ctx.mode in ("VERTEX_PAINT", "WEIGHT_PAINT", "TEXTURE_PAINT"):
-            lines.append("Brush tools are placeholders")
+        elif self.ctx.mode in ("VERTEX_PAINT", "WEIGHT_PAINT"):
+            lines.append("Paint: drag on the mesh - Ctrl inverts, Shift blurs, [ ] radius, Shift [ ] strength")
+        elif self.ctx.mode == "TEXTURE_PAINT":
+            lines.append("Texture Paint brushes are placeholders")
         for i, text in enumerate(lines):
             p.drawText(QPointF(14, 22 + i * 18), text)
         if self.modal:
@@ -648,16 +651,16 @@ class Viewport(QWidget):
                 self._start_modal(self._gizmo_kind(), pos, axis, release_confirms=True)
                 self._button = None
                 return
-            if self.ctx.mode == "SCULPT":
+            if self.ctx.mode in ("SCULPT", "VERTEX_PAINT", "WEIGHT_PAINT"):
                 self._sculpt_begin(pos, shift, ctrl)
-            elif self.ctx.mode in ("VERTEX_PAINT", "WEIGHT_PAINT", "TEXTURE_PAINT"):
+            elif self.ctx.mode == "TEXTURE_PAINT":
                 label = dict((t[0], t[2]) for t in TOOLS[self.ctx.mode]).get(self.ctx.tool, self.ctx.tool)
                 not_implemented(f"{label} brush stroke")   # TODO(impl): paint brushes
                 self._stroke_logged = True
 
     def mouseMoveEvent(self, e):
         pos = e.position()
-        if self.ctx.mode == "SCULPT":
+        if self.ctx.mode in ("SCULPT", "VERTEX_PAINT", "WEIGHT_PAINT"):
             self._hover = QPointF(pos)
             if self._sculpt is not None:
                 self._sculpt_move(pos)
@@ -700,7 +703,17 @@ class Viewport(QWidget):
                 self._finish_modal(True)
             return
         shift = bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier)
-        if self._sculpt is not None and btn == Qt.MouseButton.LeftButton:
+        if self._gradient is not None and btn == Qt.MouseButton.LeftButton:
+            obj, start = self._gradient
+            self._gradient = None
+            o, d = self._screen_ray(pos)
+            f, _, _ = self.cam.basis()
+            denom = d.dot(f)
+            if abs(denom) > 1e-9:
+                end = o + d * ((start - o).dot(f) / denom)
+                operators.call("paint.weight_gradient", object=obj.name, start=list(start), end=list(end),
+                               start_weight=1.0, end_weight=0.0)
+        elif self._sculpt is not None and btn == Qt.MouseButton.LeftButton:
             obj = self._sculpt[1]
             self._sculpt = None
             events.emit("geometry", obj)
@@ -847,10 +860,10 @@ class Viewport(QWidget):
 
     # -- sculpting ------------------------------------------------------------------------------
     def _sculpt_begin(self, pos, shift, ctrl):
-        from ...core import sculpt
+        from ...core import paint, sculpt
         obj = self.ctx.scene.active
         if obj is None or not isinstance(obj.data, Mesh):
-            events.emit("status", "Sculpt: select a mesh object")
+            events.emit("status", "Select a mesh object to paint or sculpt")
             return False
         if not sculpt.available():
             log.warn("Sculpting needs the native core")
@@ -865,20 +878,43 @@ class Viewport(QWidget):
         anchor = mw.transform3(Vec3(*hit["position"]))
         depth = (anchor - self.cam.eye()).dot(f)
         scale = max(1e-9, (abs(obj.scale[0]) + abs(obj.scale[1]) + abs(obj.scale[2])) / 3.0)
-        radius = sculpt.settings["radius_px"] * self.cam.world_per_pixel(depth, self.height()) / scale
-        brush = "SMOOTH" if shift else sculpt.TOOL_BRUSH.get(self.ctx.tool, "DRAW")
-        stroke = sculpt.Stroke(obj.data, brush, radius, sculpt.settings["strength"], invert=ctrl,
-                               symmetry=sculpt.settings["symmetry"], spacing=sculpt.settings["spacing"])
+        st = sculpt.settings if self.ctx.mode == "SCULPT" else paint.settings
+        radius = st["radius_px"] * self.cam.world_per_pixel(depth, self.height()) / scale
+        if self.ctx.mode == "SCULPT":
+            brush = "SMOOTH" if shift else sculpt.TOOL_BRUSH.get(self.ctx.tool, "DRAW")
+            stroke = sculpt.Stroke(obj.data, brush, radius, st["strength"], invert=ctrl,
+                                   symmetry=st["symmetry"], spacing=st["spacing"])
+        else:
+            if self.ctx.tool in ("gradient", "sample"):
+                return self._weight_tool(obj, hit, mw)
+            brush = "BLUR" if shift else paint.TOOL_BRUSH.get(self.ctx.tool, "DRAW")
+            stroke = paint.PaintStroke(obj.data, "COLOR" if self.ctx.mode == "VERTEX_PAINT" else "WEIGHT", brush,
+                                       radius, st["strength"], color=st["color"], weight=st["weight"],
+                                       blend=st["blend"], invert=ctrl, symmetry=st["symmetry"],
+                                       spacing=st["spacing"])
         stroke.add(hit["position"])
         self._sculpt = (stroke, obj, inv, anchor, f)
         self._button = None
         self.update()
         return True
 
+    def _weight_tool(self, obj, hit, mw):
+        """Weight Paint's Sample (pick the weight under the cursor) and Gradient (drag a line)."""
+        from ...core import paint
+        if self.ctx.tool == "sample":
+            res = operators.call("paint.sample", object=obj.name, point=list(mw.transform3(Vec3(*hit["position"]))))
+            if res and res.get("weight") is not None:
+                paint.settings["weight"] = res["weight"]
+                events.emit("status", f"Weight {res['weight']:.3f}")
+                events.emit("tool")
+            return False
+        self._gradient = (obj, mw.transform3(Vec3(*hit["position"])))
+        return False
+
     def _sculpt_move(self, pos):
         stroke, obj, inv, anchor, f = self._sculpt
         o, d = self._screen_ray(pos)
-        if stroke.brush in ("GRAB", "SNAKE_HOOK"):
+        if self.ctx.mode == "SCULPT" and stroke.brush in ("GRAB", "SNAKE_HOOK"):
             denom = d.dot(f)
             if abs(denom) < 1e-9:
                 return
@@ -1048,9 +1084,9 @@ class Viewport(QWidget):
             self.knife = []
             events.emit("status", "Knife: click points • Enter cut • Esc cancel")
         elif action.startswith("brush:"):      # [ ] radius, Shift [ ] strength
-            from ...core import sculpt
+            from ...core import paint, sculpt
             what = action.split(":", 1)[1]
-            st = sculpt.settings
+            st = sculpt.settings if self.ctx.mode == "SCULPT" else paint.settings
             if what in ("smaller", "bigger"):
                 st["radius_px"] = max(2.0, min(800.0, st["radius_px"] * (0.8 if what == "smaller" else 1.25)))
             else:

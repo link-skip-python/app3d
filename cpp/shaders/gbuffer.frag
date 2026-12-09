@@ -1,5 +1,6 @@
 #version 450
 layout(location = 0) in vec3 vNormal;
+layout(location = 1) in vec4 vColor;
 
 layout(push_constant) uniform Push {
     mat4 mvp;
@@ -16,7 +17,7 @@ layout(location = 2) out uint outId;         // objectId | flags << 24  (0 = bac
 layout(location = 3) out vec4 outEmission;   // rgb = linear emission
 
 void main() {
-    outAlbedo = vec4(pc.colorId.rgb, pc.nrm0.w);
+    outAlbedo = vec4(pc.colorId.rgb * vColor.rgb, pc.nrm0.w);
     outNormal = vec4(normalize(vNormal), pc.nrm1.w);
     outId = floatBitsToUint(pc.colorId.a);
     outEmission = vec4(pc.emission.rgb, 1.0);

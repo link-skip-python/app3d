@@ -32,7 +32,7 @@ OP = dict(CONST=1, COORD=2, TEX=3, NOISE=4, CHECKER=5, VORONOI=6, RAMP=7, MATH=8
           SWIZZLE=11, PACK=12, INVERT=13, MAPPING=14, NORMAL_MAP=15, OFFSET=16, BUMP=17, MIX_CLOSURE=18,
           OUTPUT=19, GRADIENT=20, HSV=21, BRIGHT=22, GAMMA=23, MAP_RANGE=24, CLAMP=25)
 
-COORD = {"UV": 0, "OBJECT": 1, "POSITION": 2, "NORMAL": 3, "INCOMING": 4, "TANGENT": 5}
+COORD = {"UV": 0, "OBJECT": 1, "POSITION": 2, "NORMAL": 3, "INCOMING": 4, "TANGENT": 5, "COLOR": 6}
 
 MATH_OPS = ["ADD", "SUBTRACT", "MULTIPLY", "DIVIDE", "POWER", "LOGARITHM", "SQRT", "ABSOLUTE", "MINIMUM",
             "MAXIMUM", "LESS_THAN", "GREATER_THAN", "ROUND", "FLOOR", "CEIL", "FRACT", "MODULO", "SINE",
@@ -407,6 +407,11 @@ class Compiler:
 
     def node_value(self, n):
         return self.const(float(n.values.get("value", 0.5)))
+
+    def node_color_attribute(self, n):
+        """The mesh's painted vertex colours (white where it has none)."""
+        c = self.new("COORD", COORD["COLOR"], kind="color")
+        return [c, self.swizzle(c, 3)]
 
     def node_rgb(self, n):
         c = n.values.get("color", (0.5, 0.5, 0.5))

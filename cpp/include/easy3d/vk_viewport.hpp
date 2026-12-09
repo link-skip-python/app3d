@@ -149,8 +149,11 @@ public:
     // smooth_angle_deg <= 0: flat; otherwise faces meeting at less than this angle share smooth
     // normals (auto smooth; 180 = fully smooth). Polygons are fan-triangulated.
     // uvs: 2 floats per face corner, in face order (empty = no UVs).
+    // colors: colour attribute, 4 floats (sRGB rgb, alpha) per face corner (empty = white). The
+    // raster view multiplies the base colour by it; the path tracer reads it via OP_COORD mode 6.
     void upload_mesh(uint32_t key, const std::vector<Vec3>& verts, const std::vector<std::vector<int>>& faces,
-                     double smooth_angle_deg = 0.0, const std::vector<float>& uvs = {});
+                     double smooth_angle_deg = 0.0, const std::vector<float>& uvs = {},
+                     const std::vector<float>& colors = {});
     void remove_mesh(uint32_t key);
     bool has_mesh(uint32_t key) const;
     void clear_meshes();

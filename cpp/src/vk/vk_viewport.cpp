@@ -119,8 +119,9 @@ struct Vertex {
     float pos[3];
     float normal[3];
     float uv[2];
+    float color[4];   // colour attribute (sRGB, alpha); white when the mesh has none
 };
-static_assert(sizeof(Vertex) == 32);   // pathtrace.comp reads 8 floats per vertex
+static_assert(sizeof(Vertex) == 48);   // pathtrace.comp reads 12 floats per vertex
 
 struct Image {
     VkImage image = VK_NULL_HANDLE;
@@ -660,14 +661,15 @@ struct VulkanViewport::Impl {
         // G-buffer
         gb_layout = make_layout(VK_NULL_HANDLE, sizeof(GBufferPush), VK_SHADER_STAGE_VERTEX_BIT | FRAG);
         VkVertexInputBindingDescription bind{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
-        VkVertexInputAttributeDescription attrs[2] = {
+        VkVertexInputAttributeDescription attrs[3] = {
             {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, pos)},
             {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, normal)},
+            {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, color)},
         };
         VkPipelineVertexInputStateCreateInfo vin{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
         vin.vertexBindingDescriptionCount = 1;
         vin.pVertexBindingDescriptions = &bind;
-        vin.vertexAttributeDescriptionCount = 2;
+        vin.vertexAttributeDescriptionCount = 3;
         vin.pVertexAttributeDescriptions = attrs;
         VkShaderModule gvs = module(gbuffer_vert, sizeof(gbuffer_vert));
         VkShaderModule gfs = module(gbuffer_frag, sizeof(gbuffer_frag));
@@ -1988,12 +1990,14 @@ struct VulkanViewport::Impl {
 
     // -- meshes ------------------------------------------------------------------------------------
     void upload(uint32_t key, const std::vector<Vec3>& verts, const std::vector<std::vector<int>>& faces,
-                double smooth_angle_deg, const std::vector<float>& uvs) {
+                double smooth_angle_deg, const std::vector<float>& uvs, const std::vector<float>& colors) {
         const int nv = static_cast<int>(verts.size());
         size_t corner_total = 0;
         for (const auto& f : faces) corner_total += f.size();
         if (!uvs.empty() && uvs.size() != corner_total * 2)
             throw std::invalid_argument("uvs need 2 values per face corner");
+        if (!colors.empty() && colors.size() != corner_total * 4)
+            throw std::invalid_argument("colors need 4 values per face corner");
         std::vector<Vec3> face_area_n(faces.size());   // Newell vector: direction = normal, length = 2 * area
         std::vector<Vec3> face_n(faces.size());
         for (size_t fi = 0; fi < faces.size(); ++fi) {
@@ -2046,9 +2050,13 @@ struct VulkanViewport::Impl {
                 const Vec3 n = corner_normal(fi, v);
                 const float u = uvs.empty() ? 0.0f : uvs[(first + k) * 2];
                 const float w = uvs.empty() ? 0.0f : uvs[(first + k) * 2 + 1];
-                corners.push_back({{static_cast<float>(p.x), static_cast<float>(p.y), static_cast<float>(p.z)},
-                                   {static_cast<float>(n.x), static_cast<float>(n.y), static_cast<float>(n.z)},
-                                   {u, w}});
+                Vertex cv{{static_cast<float>(p.x), static_cast<float>(p.y), static_cast<float>(p.z)},
+                          {static_cast<float>(n.x), static_cast<float>(n.y), static_cast<float>(n.z)},
+                          {u, w},
+                          {1.0f, 1.0f, 1.0f, 1.0f}};
+                if (!colors.empty())
+                    for (int ch = 0; ch < 4; ++ch) cv.color[ch] = colors[(first + k) * 4 + static_cast<size_t>(ch)];
+                corners.push_back(cv);
             }
             for (size_t i = 1; i + 1 < corners.size(); ++i) {
                 tris.push_back(corners[0]);
@@ -2100,9 +2108,9 @@ bool VulkanViewport::ray_tracing_supported() const { return impl_->rt; }
 
 void VulkanViewport::upload_mesh(uint32_t key, const std::vector<Vec3>& verts,
                                  const std::vector<std::vector<int>>& faces, double smooth_angle_deg,
-                                 const std::vector<float>& uvs) {
+                                 const std::vector<float>& uvs, const std::vector<float>& colors) {
     std::lock_guard lock(impl_->mutex);
-    impl_->upload(key, verts, faces, smooth_angle_deg, uvs);
+    impl_->upload(key, verts, faces, smooth_angle_deg, uvs, colors);
 }
 
 void VulkanViewport::remove_mesh(uint32_t key) {

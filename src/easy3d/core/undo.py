@@ -40,7 +40,7 @@ MERGE_SECONDS = 1.5
 
 class Geometry:
     """Frozen mesh geometry. Equal when it is the same mesh at the same version."""
-    __slots__ = ("key", "verts", "faces", "uvs")
+    __slots__ = ("key", "verts", "faces", "uvs", "colors", "groups")
 
     def __init__(self, mesh):
         self.key = (id(mesh), mesh.version, len(mesh.verts), len(mesh.faces))
@@ -48,6 +48,10 @@ class Geometry:
         self.faces = tuple(tuple(f) for f in mesh.faces)
         uvs = getattr(mesh, "uvs", None)
         self.uvs = None if uvs is None else tuple(tuple((float(u), float(v)) for u, v in c) for c in uvs)
+        cols = getattr(mesh, "vertex_colors", None)
+        self.colors = None if cols is None else tuple(tuple(c) for c in cols)
+        self.groups = (tuple((k, tuple(v)) for k, v in mesh.vertex_groups.items()),
+                       mesh.active_group) if getattr(mesh, "vertex_groups", None) or getattr(mesh, "active_group", None) else None
 
     def __eq__(self, other):
         return isinstance(other, Geometry) and self.key == other.key
@@ -149,6 +153,10 @@ def restore(scene, state):
                 mesh.verts = [Vec3(*v) for v in g.verts]
                 mesh.faces = [tuple(f) for f in g.faces]
                 mesh.uvs = None if g.uvs is None else list(g.uvs)
+                mesh.vertex_colors = None if g.colors is None else list(g.colors)
+                groups, active = g.groups if g.groups is not None else ((), None)
+                mesh.vertex_groups = {k: list(v) for k, v in groups}
+                mesh.active_group = active
                 mesh.touch()
                 # the restored geometry is the snapshot's: reuse it under the new version
                 # (and the snapshot takes the new key, so the restored scene compares equal to it:
@@ -199,6 +207,7 @@ def _rekey(g, mesh):
     new = Geometry.__new__(Geometry)
     new.key = (id(mesh), mesh.version, len(g.verts), len(g.faces))
     new.verts, new.faces, new.uvs = g.verts, g.faces, g.uvs
+    new.colors, new.groups = g.colors, g.groups
     return new
 
 

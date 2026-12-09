@@ -174,6 +174,7 @@ def write(path, scene, objects=None, native=True):
                 hi = [max(v[i] for v in mesh.verts) for i in range(3)]
                 g.CreateExtentAttr(Vt.Vec3fArray([Gf.Vec3f(*lo), Gf.Vec3f(*hi)]))
             xf, prim = g, g.GetPrim()
+            _write_layers(g, mesh, UsdGeom, Sdf, Vt, Gf)
             prim.CreateAttribute("easy3d:smoothAngle", Sdf.ValueTypeNames.Float).Set(float(mesh.smooth_angle))
             prim.CreateAttribute("easy3d:meshName", Sdf.ValueTypeNames.String).Set(mesh.name)
         elif o.type == "CAMERA":
@@ -376,6 +377,61 @@ def _gf_to_mat4(gm):
     return Mat4([gm[c][r] for r in range(4) for c in range(4)])
 
 
+def _write_layers(g, mesh, UsdGeom, Sdf, Vt, Gf):
+    """UVs (primvar st, face-varying), vertex colours (displayColor / displayOpacity, vertex) and
+    vertex groups (primvars easy3d_group_<i>, vertex; names in easy3d:vertexGroups)."""
+    from ..core import uvs as uvmod
+    pv = UsdGeom.PrimvarsAPI(g)
+    if uvmod.valid(mesh):
+        st = pv.CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.faceVarying)
+        st.Set(Vt.Vec2fArray([Gf.Vec2f(float(u), float(v)) for c in mesh.uvs for u, v in c]))
+    if mesh.colors_valid():
+        g.CreateDisplayColorPrimvar(UsdGeom.Tokens.vertex).Set(
+            Vt.Vec3fArray([Gf.Vec3f(*[float(x) for x in c[:3]]) for c in mesh.vertex_colors]))
+        g.CreateDisplayOpacityPrimvar(UsdGeom.Tokens.vertex).Set(
+            Vt.FloatArray([float(c[3]) if len(c) > 3 else 1.0 for c in mesh.vertex_colors]))
+    names = [k for k, w in mesh.vertex_groups.items() if len(w) == len(mesh.verts)]
+    if names:
+        for i, k in enumerate(names):
+            pv.CreatePrimvar(f"easy3d_group_{i}", Sdf.ValueTypeNames.FloatArray, UsdGeom.Tokens.vertex).Set(
+                Vt.FloatArray([float(x) for x in mesh.vertex_groups[k]]))
+        g.GetPrim().CreateAttribute("easy3d:vertexGroups", Sdf.ValueTypeNames.StringArray).Set(Vt.StringArray(names))
+    if mesh.active_group:
+        g.GetPrim().CreateAttribute("easy3d:activeGroup", Sdf.ValueTypeNames.String).Set(mesh.active_group)
+
+
+def _read_layers(g, prim, mesh, UsdGeom):
+    pv = UsdGeom.PrimvarsAPI(g)
+    n_corners = sum(len(f) for f in mesh.faces)
+    st = pv.GetPrimvar("st")
+    if st and st.HasValue() and st.GetInterpolation() == UsdGeom.Tokens.faceVarying:
+        vals = st.ComputeFlattened()
+        if vals is not None and len(vals) == n_corners:
+            out, k = [], 0
+            for f in mesh.faces:
+                out.append(tuple((float(vals[k + i][0]), float(vals[k + i][1])) for i in range(len(f))))
+                k += len(f)
+            mesh.uvs = out
+    dc = g.GetDisplayColorPrimvar()
+    if dc and dc.HasValue() and dc.GetInterpolation() in (UsdGeom.Tokens.vertex, UsdGeom.Tokens.varying):
+        cols = dc.ComputeFlattened()
+        if cols is not None and len(cols) == len(mesh.verts):
+            op = g.GetDisplayOpacityPrimvar()
+            alpha = op.ComputeFlattened() if op and op.HasValue() else None
+            if alpha is None or len(alpha) != len(cols):
+                alpha = [1.0] * len(cols)
+            mesh.vertex_colors = [(float(c[0]), float(c[1]), float(c[2]), float(a)) for c, a in zip(cols, alpha)]
+    names = _attr(prim, "easy3d:vertexGroups")
+    for i, k in enumerate(names or []):
+        p = pv.GetPrimvar(f"easy3d_group_{i}")
+        vals = p.ComputeFlattened() if p and p.HasValue() else None
+        if vals is not None and len(vals) == len(mesh.verts):
+            mesh.vertex_groups[str(k)] = [float(x) for x in vals]
+    active = _attr(prim, "easy3d:activeGroup")
+    if active:
+        mesh.active_group = str(active)
+
+
 def _read_mesh(prim, UsdGeom, native):
     g = UsdGeom.Mesh(prim)
     pts = g.GetPointsAttr().Get() or []
@@ -389,6 +445,8 @@ def _read_mesh(prim, UsdGeom, native):
         faces = [tuple(reversed(f)) for f in faces]
     name = _attr(prim, "easy3d:name", prim.GetName())
     mesh = Mesh([tuple(p) for p in pts], [f for f in faces if len(f) >= 3], _attr(prim, "easy3d:meshName", name))
+    if g.GetOrientationAttr().Get() != UsdGeom.Tokens.leftHanded:
+        _read_layers(g, prim, mesh, UsdGeom)
     sa = _attr(prim, "easy3d:smoothAngle")
     if sa is not None:
         mesh.smooth_angle = float(sa)

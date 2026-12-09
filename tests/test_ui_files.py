@@ -214,3 +214,36 @@ def test_node_editor_edits_geometry_nodes(ctx, win):
     assert em.volume(modifiers.evaluated(cube)) == pytest.approx(16)
     ed._new_group()
     assert ed.tree.name.startswith("Geometry Nodes.") and ed.group_combo.isVisibleTo(ed)
+
+
+def test_sculpt_and_paint_strokes_in_the_viewport(ctx, win):
+    from easy3d.core import sculpt
+    if not sculpt.available():
+        pytest.skip("native core missing")
+    cube = operators.call("object.add", kind="CUBE")
+    operators.call("sculpt.remesh", object=cube.name, voxel_size=0.1)
+    vp = win.viewport
+    vp.cam.set_view("TOP")
+    vp.frame_objects([cube])
+    c = QPointF(vp.rect().center())
+    try:
+        operators.call("object.mode_set", mode="SCULPT")
+        ctx.tool = "draw"
+        top = max(v.z for v in cube.data.verts)
+        assert vp._sculpt_begin(c, False, False)
+        vp._sculpt_move(QPointF(c.x() + 30, c.y()))
+        vp._sculpt = None
+        assert max(v.z for v in cube.data.verts) > top
+        operators.call("object.mode_set", mode="VERTEX_PAINT")
+        ctx.tool = "draw"
+        assert vp._sculpt_begin(c, False, False)
+        vp._sculpt = None
+        assert cube.data.colors_valid()
+        operators.call("object.mode_set", mode="WEIGHT_PAINT")
+        vp.grab()                                     # the heat map is uploaded / drawn
+        assert cube.data.show_weights == ""
+        assert vp._sculpt_begin(c, False, False)
+        vp._sculpt = None
+        assert cube.data.active_group == "Group" and max(cube.data.vertex_groups["Group"]) > 0.5
+    finally:
+        operators.call("object.mode_set", mode="OBJECT")

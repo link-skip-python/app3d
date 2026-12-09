@@ -45,6 +45,9 @@ public:
     std::vector<int> grab_update(const Vec3& delta, double strength);   // delta from the begin centre
     std::vector<int> snake(const Vec3& from, const Vec3& to, double radius, double strength);
 
+    // Vertices within `radius` of `center` and their falloff (1 at the centre, 0 at the rim; mask ignored).
+    void brush_weights(const Vec3& center, double radius, std::vector<int>& idx, std::vector<double>& w) const;
+
     std::vector<double> positions(const std::vector<int>& idx) const;   // xyz per index; all if empty
     void set_positions(const std::vector<int>& idx, const std::vector<double>& xyz);
     std::vector<float>& mask() { return mask_; }
