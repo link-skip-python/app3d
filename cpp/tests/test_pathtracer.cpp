@@ -469,3 +469,59 @@ TEST_CASE("path tracer: density grids (delta and ratio tracking)", "[pathtracer]
     vp->remove_volume_grid(0);
     vp->remove_volume_grid(1);
 }
+
+TEST_CASE("path tracer: thousands of lights through the light BVH", "[pathtracer]") {
+    // 40 x 40 lamps on a 3 m high ceiling grid, 0.5 m apart: past MAX_WEIGHTED the picks walk the
+    // light tree. The floor's irradiance is summed exactly; 16 spp must already be close.
+    VulkanViewport* vp = rt_viewport();
+    if (!vp) SKIP("no Vulkan device with ray queries");
+    vp->clear_environment();
+    std::vector<DrawItem> items;
+    Mat4 view, proj;
+    floor_scene(*vp, items, view, proj, {0.5, 0.5, 0.5});
+    const double kPi = 3.14159265358979;
+    std::vector<Light> lights;
+    double E = 0;
+    for (int i = 0; i < 40; ++i)
+        for (int j = 0; j < 40; ++j) {
+            Light l;
+            l.type = static_cast<int>(LightType::Point);
+            l.position = {(i - 19.5) * 0.5, (j - 19.5) * 0.5, 3.0};
+            l.power = 2.0;
+            l.radius = 0.02;
+            lights.push_back(l);
+            const double d2 = l.position.x * l.position.x + l.position.y * l.position.y + 9.0;
+            E += l.power / (4 * kPi) / d2 * (3.0 / std::sqrt(d2));
+        }
+    PathTraceSettings s = standard(16);
+    s.max_bounces = 0;
+    auto r = vp->path_trace(48, 48, view, proj, items, lights, s, true);
+    const double expected = srgb_to_linear(0.5) / kPi * E;
+    CHECK(centre_linear(r, 48, 48, 4) == Approx(expected).epsilon(0.05));
+}
+
+TEST_CASE("path tracer: a big near area light is sampled by solid angle", "[pathtracer]") {
+    // 4 m x 4 m at 0.5 m: area sampling would be noisy from the 1 / d^2 near the floor; by solid
+    // angle only the receiver's cosine varies, and 4 spp over a few pixels land within 3%.
+    VulkanViewport* vp = rt_viewport();
+    if (!vp) SKIP("no Vulkan device with ray queries");
+    vp->clear_environment();
+    std::vector<DrawItem> items;
+    Mat4 view, proj;
+    floor_scene(*vp, items, view, proj, {0.5, 0.5, 0.5});
+    const double kPi = 3.14159265358979;
+    Light area;
+    area.type = static_cast<int>(LightType::Area);
+    area.position = {0, 0, 0.5};
+    area.direction = {0, 0, -1};
+    area.size_x = area.size_y = 4.0;
+    area.power = 16.0 * kPi * 0.5;   // radiance 0.5
+    // form factor from a point under the centre: four 2 x 2 corner rectangles at h = 0.5 (x = y = 4)
+    const double x = 4.0, a = x / std::sqrt(1 + x * x);
+    const double F = 4.0 / (2 * kPi) * 2.0 * a * std::atan(x / std::sqrt(1 + x * x));
+    PathTraceSettings s = standard(4);
+    s.max_bounces = 0;
+    auto r = vp->path_trace(48, 48, view, proj, items, {area}, s, true);
+    const double expected = srgb_to_linear(0.5) * 0.5 * F;
+    CHECK(centre_linear(r, 48, 48) == Approx(expected).epsilon(0.03));
+}

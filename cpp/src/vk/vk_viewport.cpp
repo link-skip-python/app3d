@@ -2,6 +2,7 @@
 #include "easy3d/vk_viewport.hpp"
 
 #include "easy3d/hdr.hpp"
+#include "easy3d/light_tree.hpp"
 
 #include <volk.h>
 
@@ -1124,6 +1125,8 @@ struct VulkanViewport::Impl {
     bool pt_ready = false;   // accumulation + TLAS hold a valid state
     int pt_samples = 0;
     int light_count = 0;
+    int sun_count = 0;    // suns lead the light buffer
+    int tree_nodes = 0;   // light BVH nodes after the lights
 
     VkDeviceAddress address(VkBuffer b) {
         VkBufferDeviceAddressInfo i{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
@@ -1641,6 +1644,16 @@ struct VulkanViewport::Impl {
         }
     }
 
+    static void pack_tree_node(const LightTreeNode& n, PTLight& g) {
+        std::memset(&g, 0, sizeof(g));
+        put3(g.pos_type, n.b.lo, static_cast<float>(n.b.phi));
+        put3(g.dir, n.b.hi, static_cast<float>(n.b.cos_o));
+        put3(g.color, n.b.w, static_cast<float>(n.b.cos_e));
+        const int32_t ints[3] = {n.child[0], n.child[1], n.light};
+        std::memcpy(g.params, ints, 12);
+        g.params[3] = n.b.two_sided ? 1.0f : 0.0f;
+    }
+
     static VkAccelerationStructureGeometryKHR triangle_geometry(const GpuMesh& m, VkDeviceAddress vaddr) {
         VkAccelerationStructureGeometryKHR geom{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
         geom.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
@@ -1795,11 +1808,27 @@ struct VulkanViewport::Impl {
         if (!prog.empty()) std::memcpy(prog_buf.mapped, prog.data(), prog.size() * 4);
         vmaFlushAllocation(allocator, prog_buf.alloc, 0, VK_WHOLE_SIZE);
 
-        ensure_host_buffer(light_buf, lights.size() * sizeof(PTLight), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        // Suns first (picked beside the light tree's root), then the rest; the light BVH's nodes
+        // follow the lights in the same buffer (see light_tree.hpp, pack_tree_node).
+        std::vector<Light> ordered;
+        ordered.reserve(lights.size());
+        for (const Light& l : lights)
+            if (l.type == static_cast<int>(LightType::Sun)) ordered.push_back(l);
+        sun_count = static_cast<int>(ordered.size());
+        for (const Light& l : lights)
+            if (l.type != static_cast<int>(LightType::Sun)) ordered.push_back(l);
+        const LightTree tree = build_light_tree(ordered);
+        const size_t slots = std::max<size_t>(ordered.size() + tree.nodes.size(), 1);
+        ensure_host_buffer(light_buf, slots * sizeof(PTLight), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         auto* lg = static_cast<PTLight*>(light_buf.mapped);
-        for (size_t i = 0; i < lights.size(); ++i) pack_light(lights[i], lg[i]);
+        for (size_t i = 0; i < ordered.size(); ++i) {
+            pack_light(ordered[i], lg[i]);
+            std::memcpy(&lg[i].axis_u[3], &tree.trail[i], 4);
+        }
+        for (size_t i = 0; i < tree.nodes.size(); ++i) pack_tree_node(tree.nodes[i], lg[ordered.size() + i]);
         vmaFlushAllocation(allocator, light_buf.alloc, 0, VK_WHOLE_SIZE);
-        light_count = static_cast<int>(lights.size());
+        light_count = static_cast<int>(ordered.size());
+        tree_nodes = static_cast<int>(tree.nodes.size());
 
         ensure_host_buffer(tlas_instances, instances.size() * sizeof(VkAccelerationStructureInstanceKHR),
                            VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
@@ -1928,6 +1957,8 @@ struct VulkanViewport::Impl {
         pp.adaptive[1] = static_cast<float>(std::max(st.adaptive_min_samples, 1));
         pp.adaptive[2] = static_cast<float>(max_samples);
         pp.sampling[0] = env_mean;
+        pp.sampling[1] = static_cast<float>(tree_nodes);
+        pp.sampling[2] = static_cast<float>(sun_count);
         last_pp = pp;
         last_ids = ids;
         PathTraceResult res = dispatch(w, h, pp, ids, reset, instance_count, new_blas, reset && !keep);

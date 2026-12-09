@@ -1286,6 +1286,71 @@ float spot_mask(Light l, vec3 from_light) {
     return l.params.z > 0.0 ? smoothstep(0.0, 1.0, (t - l.params.y) / l.params.z) : 1.0;
 }
 
+// Area lights are sampled by solid angle (Urena et al. 2013, spherical rectangles): big or near
+// lights get no noise from the 1 / d^2 of area sampling. Tiny solid angles, where the spherical
+// maths loses precision, fall back to sampling the area. area_light_pdf makes the same choice.
+const float SPHQUAD_MIN = 1e-4;
+
+struct SphQuad {
+    vec3 o, x, y, z;
+    float z0, x0, y0, x1, y1, b0, b1, k, S;
+};
+
+SphQuad sphquad(Light l, vec3 o) {
+    SphQuad q;
+    vec3 ex = 2.0 * l.axis_u.xyz, ey = 2.0 * l.axis_v.xyz;
+    vec3 s0 = l.pos_type.xyz - l.axis_u.xyz - l.axis_v.xyz;
+    float exl = length(ex), eyl = length(ey);
+    q.o = o;
+    q.x = ex / exl;
+    q.y = ey / eyl;
+    q.z = cross(q.x, q.y);
+    vec3 d = s0 - o;
+    q.z0 = dot(d, q.z);
+    if (q.z0 > 0.0) {
+        q.z = -q.z;
+        q.z0 = -q.z0;
+    }
+    q.x0 = dot(d, q.x);
+    q.y0 = dot(d, q.y);
+    q.x1 = q.x0 + exl;
+    q.y1 = q.y0 + eyl;
+    vec3 v00 = vec3(q.x0, q.y0, q.z0), v01 = vec3(q.x0, q.y1, q.z0);
+    vec3 v10 = vec3(q.x1, q.y0, q.z0), v11 = vec3(q.x1, q.y1, q.z0);
+    vec3 n0 = normalize(cross(v00, v10)), n1 = normalize(cross(v10, v11));
+    vec3 n2 = normalize(cross(v11, v01)), n3 = normalize(cross(v01, v00));
+    float g0 = acos(clamp(-dot(n0, n1), -1.0, 1.0)), g1 = acos(clamp(-dot(n1, n2), -1.0, 1.0));
+    float g2 = acos(clamp(-dot(n2, n3), -1.0, 1.0)), g3 = acos(clamp(-dot(n3, n0), -1.0, 1.0));
+    q.b0 = n0.z;
+    q.b1 = n2.z;
+    q.k = 2.0 * PI - g2 - g3;
+    q.S = g0 + g1 - q.k;
+    return q;
+}
+
+vec3 sphquad_sample(SphQuad q, vec2 r) {
+    float au = r.x * q.S + q.k;
+    float fu = (cos(au) * q.b0 - q.b1) / sin(au);
+    float cu = clamp((fu > 0.0 ? 1.0 : -1.0) * inversesqrt(fu * fu + q.b0 * q.b0), -1.0, 1.0);
+    float xu = clamp(-(cu * q.z0) * inversesqrt(max(1.0 - cu * cu, 1e-12)), q.x0, q.x1);
+    float dd = sqrt(xu * xu + q.z0 * q.z0);
+    float h0 = q.y0 * inversesqrt(dd * dd + q.y0 * q.y0), h1 = q.y1 * inversesqrt(dd * dd + q.y1 * q.y1);
+    float hv = h0 + r.y * (h1 - h0), hv2 = hv * hv;
+    float yv = hv2 < 1.0 - 1e-6 ? hv * dd * inversesqrt(1.0 - hv2) : q.y1;
+    return q.o + xu * q.x + yv * q.y + q.z0 * q.z;
+}
+
+// Solid-angle pdf of sample_light picking point q on area light l from o (front side assumed).
+float area_light_pdf(Light l, vec3 o, vec3 q) {
+    if (dot(o - l.pos_type.xyz, l.dir.xyz) <= 0.0) return 0.0;
+    SphQuad sq = sphquad(l, o);
+    if (sq.S > SPHQUAD_MIN) return 1.0 / sq.S;
+    vec3 d = q - o;
+    float d2 = dot(d, d);
+    float cosl = -dot(d, l.dir.xyz) * inversesqrt(max(d2, 1e-20));
+    return cosl > 1e-6 ? d2 / (l.params.x * cosl) : 0.0;
+}
+
 struct LightSample {
     vec3 wi;
     float dist;
@@ -1311,14 +1376,22 @@ bool sample_light(int k, vec3 p, vec2 r, out LightSample ls) {
         return true;
     }
     if (type == 3) {   // area: one-sided rectangle emitting along dir
-        vec3 q = l.pos_type.xyz + (2.0 * r.x - 1.0) * l.axis_u.xyz + (2.0 * r.y - 1.0) * l.axis_v.xyz;
+        if (dot(p - l.pos_type.xyz, l.dir.xyz) <= 0.0) return false;   // behind it
+        SphQuad sq = sphquad(l, p);
+        vec3 q;
+        if (sq.S > SPHQUAD_MIN) {
+            q = sphquad_sample(sq, r);
+            ls.pdf = 1.0 / sq.S;
+        } else {
+            q = l.pos_type.xyz + (2.0 * r.x - 1.0) * l.axis_u.xyz + (2.0 * r.y - 1.0) * l.axis_v.xyz;
+        }
         vec3 d = q - p;
         float d2 = dot(d, d);
         ls.dist = sqrt(d2);
         ls.wi = d / ls.dist;
         float cosl = -dot(ls.wi, l.dir.xyz);
         if (cosl <= 1e-6) return false;
-        ls.pdf = d2 / (l.params.x * cosl);
+        if (sq.S <= SPHQUAD_MIN) ls.pdf = d2 / (l.params.x * cosl);
         ls.L = l.color.rgb;
         return true;
     }
@@ -1347,23 +1420,68 @@ bool sample_light(int k, vec3 p, vec2 r, out LightSample ls) {
 }
 
 // -- many-light selection --------------------------------------------------------------------------
-// Next-event estimation picks one light per vertex in proportion to a cheap estimate of what it
-// delivers there (power over squared distance, the spot cone, the side an area light faces; the HDRI
-// by its mean irradiance), so a dim far light no longer takes samples from the lamp next to the
-// object. Past MAX_WEIGHTED candidates the loop would cost too much and lights are picked uniformly.
+// Next-event estimation picks one light per vertex in proportion to what it can deliver there.
+// Candidates are the suns (first in the light buffer) and the HDRI, plus either every point / spot /
+// area light with its own estimate (up to MAX_WEIGHTED of them: exact, and best for a lamp amid far
+// ones) or, past that, the light BVH's root (light_tree.hpp: its nodes follow the lights in the
+// buffer), whose pick walks the tree by importance down to one light. pick_light and light_pmf use
+// the same weights, so MIS sees the probabilities NEE used.
 const int MAX_WEIGHTED = 64;
 
-// `n`: the receiver's normal; |cos| with a floor (any positive weight keeps the estimate unbiased,
-// the floor covers big lights whose centre is at a grazing angle and both sides cover transmission).
-float facing(vec3 n, vec3 w) { return max(abs(dot(n, w)), 0.1); }
+int sun_count() { return int(u.sampling.z); }
+int tree_nodes() { return int(u.sampling.y); }
+bool use_tree() { return light_count() - sun_count() > MAX_WEIGHTED && tree_nodes() > 0; }
 
-float light_weight(int k, vec3 p, vec3 n) {
-    if (light_candidates() > MAX_WEIGHTED) return 1.0;
-    if (k == light_count()) return PI * u.sampling.x * u.world.w;
+// `n`: the receiver's normal; |cos| with a floor (any positive weight keeps the estimate unbiased,
+// the floor covers transmission and grazing suns).
+float facing(vec3 n, vec3 w) { return dot(n, n) > 0.0 ? max(abs(dot(n, w)), 0.1) : 1.0; }
+
+float cos_sub_clamped(float sa, float ca, float sb, float cb) { return ca > cb ? 1.0 : ca * cb + sa * sb; }
+float sin_sub_clamped(float sa, float ca, float sb, float cb) { return ca > cb ? 0.0 : sa * cb - ca * sb; }
+
+// Importance of tree node i at p (pbrt-v4 LightBounds::Importance; light_importance() in C++).
+float node_importance(int i, vec3 p, vec3 n) {
+    Light nd = lights[light_count() + i];
+    float phi = nd.pos_type.w;
+    if (phi <= 0.0) return 0.0;
+    vec3 lo = nd.pos_type.xyz, hi = nd.dir.xyz;
+    vec3 pc = 0.5 * (lo + hi);
+    float r = 0.5 * length(hi - lo);
+    vec3 dp = p - pc;
+    float dist2 = dot(dp, dp);
+    float d2 = max(dist2, max(r * r, 1e-8));
+    bool inside = all(greaterThanEqual(p, lo)) && all(lessThanEqual(p, hi));
+    float cos_b = (!inside && dist2 > r * r) ? sqrt(max(1.0 - r * r / dist2, 0.0)) : -1.0;
+    float sin_b = sqrt(max(1.0 - cos_b * cos_b, 0.0));
+    vec3 wi = dist2 > 0.0 ? dp * inversesqrt(dist2) : vec3(0.0, 0.0, 1.0);
+    float cos_w = dot(nd.color.xyz, wi);
+    if (nd.params.w > 0.5) cos_w = abs(cos_w);
+    float sin_w = sqrt(max(1.0 - cos_w * cos_w, 0.0));
+    float cos_o = nd.dir.w, sin_o = sqrt(max(1.0 - cos_o * cos_o, 0.0));
+    float cos_x = cos_sub_clamped(sin_w, cos_w, sin_o, cos_o);
+    float sin_x = sin_sub_clamped(sin_w, cos_w, sin_o, cos_o);
+    float cos_p = cos_sub_clamped(sin_x, cos_x, sin_b, cos_b);
+    if (cos_p <= nd.color.w) return 0.0;
+    float imp = phi * cos_p / d2;
+    if (dot(n, n) > 0.0) {
+        float cos_i = abs(dot(wi, n)), sin_i = sqrt(max(1.0 - cos_i * cos_i, 0.0));
+        imp *= cos_sub_clamped(sin_i, cos_i, sin_b, cos_b);
+    }
+    return max(imp, 0.0);
+}
+
+ivec3 node_links(int i) { return floatBitsToInt(lights[light_count() + i].params.xyz); }   // child 0, child 1, light
+
+// Weights of the candidates beside the tree: suns by irradiance, the HDRI by its mean.
+float sun_weight(int k, vec3 n) { return luminance(lights[k].color.rgb) * facing(n, -lights[k].dir.xyz); }
+float env_weight() { return has_env() ? PI * u.sampling.x * u.world.w : 0.0; }
+float tree_weight(vec3 p, vec3 n) { return tree_nodes() > 0 ? node_importance(0, p, n) : 0.0; }
+
+// One point / spot / area light's estimate (the few-lights mode): what it delivers at p.
+float finite_weight(int k, vec3 p, vec3 n) {
     Light l = lights[k];
     int type = int(l.pos_type.w);
     float power = luminance(l.color.rgb);
-    if (type == 1) return power * facing(n, -l.dir.xyz);    // sun: irradiance
     vec3 d = l.pos_type.xyz - p;
     float d2 = dot(d, d);
     vec3 w = d * inversesqrt(max(d2, 1e-12));
@@ -1377,44 +1495,116 @@ float light_weight(int k, vec3 p, vec3 n) {
     return power * spot_mask(l, -w) * facing(n, w) / max(d2, r * r);
 }
 
-float light_total(vec3 p, vec3 n) {
-    float t = 0.0;
-    for (int k = 0; k < light_candidates(); ++k) t += light_weight(k, p, n);
-    return t;
+// Total weight of the candidates; `tw`: the share of the point / spot / area lights.
+float top_total(vec3 p, vec3 n, out float tw) {
+    float t = env_weight();
+    for (int k = 0; k < sun_count(); ++k) t += sun_weight(k, n);
+    tw = 0.0;
+    if (use_tree()) {
+        tw = tree_weight(p, n);
+    } else {
+        for (int k = sun_count(); k < light_count(); ++k) tw += finite_weight(k, p, n);
+    }
+    return t + tw;
 }
 
-// Picks a candidate with probability weight / total; -1 when nothing can light p.
+// Probability that pick_light chooses light k (k == light_count(): the HDRI) at p.
+float light_pmf(int k, vec3 p, vec3 n) {
+    float tw;
+    float total = top_total(p, n, tw);
+    if (total <= 0.0) return 0.0;
+    if (k == light_count()) return env_weight() / total;
+    if (k < sun_count()) return sun_weight(k, n) / total;
+    if (tw <= 0.0) return 0.0;
+    if (!use_tree()) return finite_weight(k, p, n) / total;
+    float pmf = tw / total;
+    uint trail = floatBitsToUint(lights[k].axis_u.w);
+    int node = 0;
+    for (int guard = 0; guard < 40; ++guard) {
+        ivec3 lk = node_links(node);
+        if (lk.z >= 0) return lk.z == k ? pmf : 0.0;
+        float i0 = node_importance(lk.x, p, n), i1 = node_importance(lk.y, p, n);
+        if (i0 + i1 <= 0.0) return 0.0;
+        bool right = (trail & 1u) != 0u;
+        pmf *= (right ? i1 : i0) / (i0 + i1);
+        trail >>= 1;
+        node = right ? lk.y : lk.x;
+    }
+    return 0.0;
+}
+
+// Picks a candidate with its probability; -1 when nothing can light p.
 int pick_light(vec3 p, vec3 nrm, float x, out float pmf) {
-    int n = light_candidates();
     pmf = 0.0;
-    float total = light_total(p, nrm);
+    float tw;
+    float total = top_total(p, nrm, tw);
     if (total <= 0.0) return -1;
     float target = x * total, acc = 0.0;
-    int last = -1;
-    for (int k = 0; k < n; ++k) {
-        float w = light_weight(k, p, nrm);
-        if (w <= 0.0) continue;
-        last = k;
-        pmf = w / total;
+    for (int k = 0; k < sun_count(); ++k) {
+        float w = sun_weight(k, nrm);
         acc += w;
-        if (target < acc) return k;
+        if (w > 0.0 && target < acc) {
+            pmf = w / total;
+            return k;
+        }
     }
-    return last;   // rounding at the top end
+    float ew = env_weight();
+    acc += ew;
+    if (ew > 0.0 && (target < acc || tw <= 0.0)) {
+        pmf = ew / total;
+        return light_count();
+    }
+    if (tw <= 0.0) return -1;
+    if (!use_tree()) {
+        int last = -1;
+        for (int k = sun_count(); k < light_count(); ++k) {
+            float w = finite_weight(k, p, nrm);
+            if (w <= 0.0) continue;
+            last = k;
+            pmf = w / total;
+            acc += w;
+            if (target < acc) return k;
+        }
+        return last;   // rounding at the top end
+    }
+    // the tree: rescale x to [0, 1) within its share, then walk down
+    float xr = clamp((target - acc) / tw, 0.0, 0.99999994);
+    pmf = tw / total;
+    int node = 0;
+    for (int guard = 0; guard < 40; ++guard) {
+        ivec3 lk = node_links(node);
+        if (lk.z >= 0) return lk.z;
+        float i0 = node_importance(lk.x, p, nrm), i1 = node_importance(lk.y, p, nrm);
+        if (i0 + i1 <= 0.0) {
+            pmf = 0.0;
+            return -1;
+        }
+        float p0 = i0 / (i0 + i1);
+        if (xr < p0) {
+            pmf *= p0;
+            xr = min(xr / p0, 0.99999994);
+            node = lk.x;
+        } else {
+            pmf *= 1.0 - p0;
+            xr = min((xr - p0) / (1.0 - p0), 0.99999994);
+            node = lk.y;
+        }
+    }
+    pmf = 0.0;
+    return -1;
 }
 
 // Emission of analytic lights a BSDF-sampled ray hits before tmax, MIS-weighted against NEE from
 // `sp` (the vertex the ray left, whose light selection probabilities NEE used).
 vec3 lights_on_ray(vec3 o, vec3 d, float tmax, float bsdf_pdf, vec3 sp, vec3 sn, vec3 sig, vec3 cprob) {
     vec3 sum = vec3(0.0);
-    float total = light_total(sp, sn);
-    float inv_total = total > 0.0 ? 1.0 / total : 0.0;
     for (int k = 0; k < light_count(); ++k) {
         Light l = lights[k];
-        float sel = light_weight(k, sp, sn) * inv_total;
         int type = int(l.pos_type.w);
         if (type == 1) {
             if (tmax < INF || l.params.y <= 1e-9 || dot(d, -l.dir.xyz) < l.params.x) continue;
             float pdf_l = 1.0 / (2.0 * PI * l.params.y);
+            float sel = light_pmf(k, sp, sn);
             sum += l.color.rgb * pdf_l * power_heuristic(bsdf_pdf, pdf_l * sel) * segment_weight(INF, sig, cprob);
         } else if (type == 3) {
             float denom = dot(d, l.dir.xyz);
@@ -1424,7 +1614,8 @@ vec3 lights_on_ray(vec3 o, vec3 d, float tmax, float bsdf_pdf, vec3 sp, vec3 sn,
             vec3 q = o + t * d - l.pos_type.xyz;
             if (abs(dot(q, l.axis_u.xyz)) > dot(l.axis_u.xyz, l.axis_u.xyz) ||
                 abs(dot(q, l.axis_v.xyz)) > dot(l.axis_v.xyz, l.axis_v.xyz)) continue;
-            float pdf_l = t * t / (l.params.x * -denom);
+            float pdf_l = area_light_pdf(l, sp, o + t * d);
+            float sel = light_pmf(k, sp, sn);
             sum += l.color.rgb * power_heuristic(bsdf_pdf, pdf_l * sel) * segment_weight(t, sig, cprob);
         } else {
             float rad = l.params.x;
@@ -1442,6 +1633,7 @@ vec3 lights_on_ray(vec3 o, vec3 d, float tmax, float bsdf_pdf, vec3 sp, vec3 sn,
             float sin2 = rad * rad / dot(oc, oc);
             float om = sin2 / (1.0 + sqrt(max(0.0, 1.0 - sin2)));
             float pdf_l = 1.0 / (2.0 * PI * om);
+            float sel = light_pmf(k, sp, sn);
             sum += l.color.rgb * (mask / (PI * rad * rad)) * power_heuristic(bsdf_pdf, pdf_l * sel) *
                    segment_weight(t, sig, cprob);
         }
@@ -1646,8 +1838,7 @@ vec3 trace_path(vec3 ro, vec3 rd, inout uint rng, out float alpha) {
             if (depth == 0) g_albedo = clamp(env_radiance(rd), 0.0, 1.0);
             float w = 1.0;
             if (depth > 0 && has_env()) {
-                float total = light_total(last_p, last_n);
-                float sel = total > 0.0 ? light_weight(light_count(), last_p, last_n) / total : 0.0;
+                float sel = light_pmf(light_count(), last_p, last_n);
                 w = power_heuristic(last_pdf, env_pdf(rd) * sel);
             }
             L += clamp_indirect(thr * env_radiance(rd) * w, depth);
