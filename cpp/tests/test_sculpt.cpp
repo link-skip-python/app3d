@@ -98,3 +98,38 @@ TEST_CASE("sculpt: grab drags the captured region, clay builds up", "[sculpt]") 
     p.dab(SculptBrush::Pinch, {0, 0, 0}, 0.6, 1.0, false);
     CHECK(p.positions({right})[0] < x0);
 }
+
+TEST_CASE("sculpt: texture painting through UVs", "[sculpt]") {
+    PolyMesh g = grid(4);
+    // planar UVs: u = (x + 1) / 2, v = (y + 1) / 2
+    for (size_t k = 0; k < g.indices.size(); ++k) {
+        const size_t v = static_cast<size_t>(g.indices[k]);
+        g.corner_uvs.push_back((g.verts[3 * v] + 1) / 2);
+        g.corner_uvs.push_back((g.verts[3 * v + 1] + 1) / 2);
+    }
+    SculptMesh s(g);
+    s.set_uvs(g.corner_uvs);
+    const int W = 64, H = 64;
+    std::vector<uint8_t> img(W * H * 4, 255);
+    const double red[4] = {1, 0, 0, 1};
+    int n = s.paint_texture({0.5, 0.5, 0}, 0.3, red, 1.0, 0, false, img.data(), W, H);
+    CHECK(n > 50);
+    auto at = [&](double x, double y, int ch) {   // world (x, y) on the plane -> texel channel
+        int px = static_cast<int>((x + 1) / 2 * W), py = static_cast<int>((1 - (y + 1) / 2) * H);
+        return img[(static_cast<size_t>(py) * W + px) * 4 + ch];
+    };
+    CHECK(at(0.5, 0.5, 0) == 255);
+    CHECK(at(0.5, 0.5, 1) < 10);                     // the centre is red (top row first: y flips)
+    CHECK(at(-0.5, -0.5, 1) == 255);                 // far away: untouched
+    // soften blurs a checkerboard towards grey where the brush touches
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x)
+            for (int ch = 0; ch < 4; ++ch)
+                img[(static_cast<size_t>(y) * W + x) * 4 + ch] = ((x + y) % 2) ? 255 : 0;
+    s.paint_texture({-0.5, 0.5, 0}, 0.3, red, 1.0, 0, true, img.data(), W, H);
+    const int grey = at(-0.5, 0.5, 1);
+    CHECK(grey > 40);
+    CHECK(grey < 215);
+    const int far = at(0.5, -0.5, 1);
+    CHECK((far == 0 || far == 255));
+}

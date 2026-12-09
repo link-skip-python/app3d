@@ -195,6 +195,7 @@ PYBIND11_MODULE(_core, m) {
                 if (mat.size() == 6) d.alpha = mat[5];
             }
             if (t.size() > 6 && !t[6].is_none()) d.material = t[6].cast<uint32_t>();
+            if (t.size() > 7 && !t[7].is_none()) d.texture = t[7].cast<uint32_t>();
             draw.push_back(d);
         }
         return draw;
@@ -340,6 +341,22 @@ PYBIND11_MODULE(_core, m) {
                  s.brush_weights(v3(c), r, idx, w);
                  return py::make_tuple(idx, w);
              }, py::arg("center"), py::arg("radius"), "(indices, falloff weights) of the vertices under a brush.")
+        .def("set_uvs", &SculptMesh::set_uvs, py::arg("corner_uvs"), "u, v per polygon corner (flat).")
+        .def_property_readonly("has_uvs", &SculptMesh::has_uvs)
+        .def("paint_texture",
+             [v3](const SculptMesh& s, const std::array<double, 3>& c, double radius, const std::array<double, 4>& rgba,
+                  double strength, int blend, bool soften, py::buffer image, int w, int h) {
+                 py::buffer_info info = image.request(true);
+                 if (info.readonly) throw py::value_error("the image must be writable (a bytearray)");
+                 if (info.size * info.itemsize != static_cast<py::ssize_t>(w) * h * 4)
+                     throw py::value_error("the image needs width*height*4 bytes");
+                 auto* px = static_cast<uint8_t*>(info.ptr);
+                 py::gil_scoped_release release;
+                 return s.paint_texture(v3(c), radius, rgba.data(), strength, blend, soften, px, w, h);
+             },
+             py::arg("center"), py::arg("radius"), py::arg("rgba"), py::arg("strength"), py::arg("blend"),
+             py::arg("soften"), py::arg("image"), py::arg("width"), py::arg("height"),
+             "Paint an RGBA8 image (bytearray, top row first) through the mesh's UVs; returns texels changed.")
         .def("positions", &SculptMesh::positions, py::arg("indices") = std::vector<int>{},
              "Flat xyz of the given vertices (all when empty).")
         .def("set_positions", &SculptMesh::set_positions, py::arg("indices"), py::arg("xyz"))

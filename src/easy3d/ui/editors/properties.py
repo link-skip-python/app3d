@@ -131,7 +131,7 @@ class PropertiesEditor(QWidget):
             p.add_row("Symmetry", sym)
             p.add_row("", _label("Drag on the mesh. Ctrl inverts, Shift smooths, [ ] radius, Shift [ ] strength. "
                                  "Sculpting needs vertices: subdivide or add a Subdivision modifier and apply it."))
-        elif self.ctx.mode in ("VERTEX_PAINT", "WEIGHT_PAINT"):
+        elif self.ctx.mode in ("VERTEX_PAINT", "WEIGHT_PAINT", "TEXTURE_PAINT"):
             from ...core import paint
             st = paint.settings
             rad = FloatField(st["radius_px"], 1.0, 0, 2, 800, " px")
@@ -140,7 +140,7 @@ class PropertiesEditor(QWidget):
             strength = FloatField(st["strength"], 0.05, 2, 0, 1)
             strength.valueChanged.connect(lambda v: st.__setitem__("strength", float(v)))
             p.add_row("Strength", strength)
-            if self.ctx.mode == "VERTEX_PAINT":
+            if self.ctx.mode in ("VERTEX_PAINT", "TEXTURE_PAINT"):
                 col = ColorButton(st["color"])
                 col.colorChanged.connect(lambda v: st.__setitem__("color", tuple(v)))
                 p.add_row("Colour", col)
@@ -166,12 +166,17 @@ class PropertiesEditor(QWidget):
                 lay.addWidget(p)
                 self._vertex_groups_panel(lay, obj)
                 return
-        elif self.ctx.mode == "TEXTURE_PAINT":
-            p.add_row("Radius", FloatField(50.0, 1.0, 0, 1, 500, " px"))
-            p.add_row("Strength", FloatField(0.5, 0.05, 2, 0, 1))
-            p.add_row("Falloff", self._combo(["Smooth", "Sphere", "Root", "Sharp", "Linear", "Constant"]))
-            if self.ctx.mode != "SCULPT":
-                p.add_row("Colour", ColorButton((1, 1, 1)))
+            if self.ctx.mode == "TEXTURE_PAINT" and obj is not None and isinstance(obj.data, Mesh):
+                from ...core import texpaint
+                mat = obj.material()
+                node = texpaint._base_color_image(mat) if mat is not None else None
+                image = node.values["image"] if node is not None else None
+                p.add_row("Image", _label(image or "None: the first stroke makes one (1024 px, UVs unwrapped)"))
+                new = QPushButton("New Texture")
+                new.clicked.connect(lambda: self._mod_op("paint.texture_new", obj))
+                p.add_row("", new)
+                p.add_row("", _label("Drag on the mesh. Ctrl inverts, Shift softens, Fill tool fills the image. "
+                                     "Shows in Material Preview (needs a ray-tracing GPU)."))
         lay.addWidget(p)
 
     # -- Render ----------------------------------------------------------------

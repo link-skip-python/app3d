@@ -22,7 +22,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QWidget
 
 from ...core import events, keymap, log, models, operators, undo
-from ...core.context import SHADING, TOOLS
+from ...core.context import SHADING
 from ...core.mathutils import Mat4, Vec3
 from ...core.scene import Mesh
 from ...core.stub import not_implemented
@@ -263,7 +263,7 @@ class Viewport(QWidget):
             self._draw_gizmo(p)
         self._draw_nav_gizmo(p)
         self._draw_hud(p)
-        if self.ctx.mode in ("SCULPT", "VERTEX_PAINT", "WEIGHT_PAINT") and self._hover is not None:
+        if self.ctx.mode in ("SCULPT", "VERTEX_PAINT", "WEIGHT_PAINT", "TEXTURE_PAINT") and self._hover is not None:
             from ...core import paint, sculpt
             rad = (sculpt.settings if self.ctx.mode == "SCULPT" else paint.settings)["radius_px"]
             p.setPen(QPen(QColor(255, 255, 255, 170), 1.5))
@@ -598,7 +598,8 @@ class Viewport(QWidget):
         elif self.ctx.mode in ("VERTEX_PAINT", "WEIGHT_PAINT"):
             lines.append("Paint: drag on the mesh - Ctrl inverts, Shift blurs, [ ] radius, Shift [ ] strength")
         elif self.ctx.mode == "TEXTURE_PAINT":
-            lines.append("Texture Paint brushes are placeholders")
+            lines.append("Texture Paint: drag on the mesh - Ctrl inverts, Shift softens, [ ] radius, "
+                         "Shift [ ] strength")
         for i, text in enumerate(lines):
             p.drawText(QPointF(14, 22 + i * 18), text)
         if self.modal:
@@ -651,16 +652,12 @@ class Viewport(QWidget):
                 self._start_modal(self._gizmo_kind(), pos, axis, release_confirms=True)
                 self._button = None
                 return
-            if self.ctx.mode in ("SCULPT", "VERTEX_PAINT", "WEIGHT_PAINT"):
+            if self.ctx.mode in ("SCULPT", "VERTEX_PAINT", "WEIGHT_PAINT", "TEXTURE_PAINT"):
                 self._sculpt_begin(pos, shift, ctrl)
-            elif self.ctx.mode == "TEXTURE_PAINT":
-                label = dict((t[0], t[2]) for t in TOOLS[self.ctx.mode]).get(self.ctx.tool, self.ctx.tool)
-                not_implemented(f"{label} brush stroke")   # TODO(impl): paint brushes
-                self._stroke_logged = True
 
     def mouseMoveEvent(self, e):
         pos = e.position()
-        if self.ctx.mode in ("SCULPT", "VERTEX_PAINT", "WEIGHT_PAINT"):
+        if self.ctx.mode in ("SCULPT", "VERTEX_PAINT", "WEIGHT_PAINT", "TEXTURE_PAINT"):
             self._hover = QPointF(pos)
             if self._sculpt is not None:
                 self._sculpt_move(pos)
@@ -714,9 +711,17 @@ class Viewport(QWidget):
                 operators.call("paint.weight_gradient", object=obj.name, start=list(start), end=list(end),
                                start_weight=1.0, end_weight=0.0)
         elif self._sculpt is not None and btn == Qt.MouseButton.LeftButton:
-            obj = self._sculpt[1]
+            stroke, obj = self._sculpt[0], self._sculpt[1]
             self._sculpt = None
-            events.emit("geometry", obj)
+            if self.ctx.mode == "TEXTURE_PAINT":
+                try:
+                    stroke.finish()   # writes the PNG
+                except OSError as exc:
+                    log.warn(str(exc))
+                events.emit("texture")
+                undo.stack.checkpoint("Texture Paint")
+            else:
+                events.emit("geometry", obj)
         elif btn == Qt.MouseButton.LeftButton and self._button == Qt.MouseButton.LeftButton:
             if self._box:
                 self._box_select(QRectF(self._box[0], self._box[1]).normalized(), shift)
@@ -880,7 +885,11 @@ class Viewport(QWidget):
         scale = max(1e-9, (abs(obj.scale[0]) + abs(obj.scale[1]) + abs(obj.scale[2])) / 3.0)
         st = sculpt.settings if self.ctx.mode == "SCULPT" else paint.settings
         radius = st["radius_px"] * self.cam.world_per_pixel(depth, self.height()) / scale
-        if self.ctx.mode == "SCULPT":
+        if self.ctx.mode == "TEXTURE_PAINT":
+            stroke = self._texture_stroke(obj, radius, st, shift, ctrl)
+            if stroke is None:
+                return False
+        elif self.ctx.mode == "SCULPT":
             brush = "SMOOTH" if shift else sculpt.TOOL_BRUSH.get(self.ctx.tool, "DRAW")
             stroke = sculpt.Stroke(obj.data, brush, radius, st["strength"], invert=ctrl,
                                    symmetry=st["symmetry"], spacing=st["spacing"])
@@ -897,6 +906,29 @@ class Viewport(QWidget):
         self._button = None
         self.update()
         return True
+
+    def _texture_stroke(self, obj, radius, st, shift, ctrl):
+        """A Texture Paint stroke on the active object's Base Color image (made on first use).
+        The Fill tool fills the whole image instead and returns None."""
+        from ...core import texpaint
+        color = list(st["color"])[:3]
+        if self.ctx.tool == "fill":
+            operators.call("paint.texture_fill", object=obj.name, color=color)
+            return None
+        try:
+            img = texpaint.target(self.ctx, obj)
+        except ValueError:
+            if operators.call("paint.texture_new", object=obj.name) is None:
+                return None
+            img = texpaint.target(self.ctx, obj)
+        brush = "SOFTEN" if shift else texpaint.TOOL_BRUSH.get(self.ctx.tool, "DRAW")
+        try:
+            return texpaint.TextureStroke(obj.data, img, brush, radius, st["strength"], color=color,
+                                          blend=st["blend"], invert=ctrl, symmetry=st["symmetry"],
+                                          spacing=st["spacing"])
+        except ValueError as exc:
+            events.emit("status", str(exc))
+            return None
 
     def _weight_tool(self, obj, hit, mw):
         """Weight Paint's Sample (pick the weight under the cursor) and Gradient (drag a line)."""

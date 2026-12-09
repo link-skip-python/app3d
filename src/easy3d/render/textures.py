@@ -17,6 +17,7 @@ _slots = {}        # (abs path, mtime, srgb) -> slot
 _free = []
 _next = 0
 _averages = {}     # abs path -> average sRGB colour (material preview)
+_uploaded = {}     # slot -> version of an in-memory (Texture Paint) image last uploaded
 
 
 def split(path):
@@ -76,8 +77,12 @@ def _load_rgba(path):
 
 def slot(path, srgb=True):
     """GPU slot for an image file, loading it on first use. None if it cannot be loaded."""
-    global _next
     full = resolve(path)
+    if full and split(full)[1] is None:
+        from ..core import texpaint
+        img = texpaint.find(full)
+        if img is not None:   # being painted: upload the pixels in memory (again when they change)
+            return _memory_slot(full, img, srgb)
     if not full or not os.path.isfile(split(full)[0]):
         return None
     key = (os.path.normcase(full), os.path.getmtime(split(full)[0]), bool(srgb))
@@ -93,17 +98,44 @@ def slot(path, srgb=True):
         data = None
     if data is None:
         return None
-    if _free:
-        s = _free.pop()
-    elif _next < vp.max_textures:
-        s = _next
-        _next += 1
-    else:
-        log.warn("Too many image textures loaded (4096)")
+    s = _allocate(vp)
+    if s is None:
         return None
     w, h, raw = data
     vp.set_texture(s, w, h, raw, bool(srgb))
     _slots[key] = s
+    return s
+
+
+def _allocate(vp):
+    global _next
+    if _free:
+        return _free.pop()
+    if _next < vp.max_textures:
+        _next += 1
+        return _next - 1
+    log.warn("Too many image textures loaded (4096)")
+    return None
+
+
+def _memory_slot(full, img, srgb):
+    vp = device.get()
+    if vp is None or not device.ray_tracing():
+        return None
+    norm = os.path.normcase(full)
+    key = (norm, "memory", bool(srgb))
+    s = _slots.get(key)
+    if s is None:
+        for k in [k for k in _slots if k[0] == norm and k[1] != "memory" and k[2] == bool(srgb)]:
+            _free.append(_slots.pop(k))   # the file's slot is replaced by the painted image
+            vp.remove_texture(_free[-1])
+        s = _allocate(vp)
+        if s is None:
+            return None
+        _slots[key] = s
+    if _uploaded.get(s) != img.version:
+        vp.set_texture(s, img.width, img.height, bytes(img.pixels), bool(srgb))
+        _uploaded[s] = img.version
     return s
 
 
@@ -117,6 +149,7 @@ def collect(live):
     vp = device.get()
     for key in [k for k in _slots if (k[0], k[2]) not in keep]:
         s = _slots.pop(key)
+        _uploaded.pop(s, None)
         if vp is not None:
             vp.remove_texture(s)
         _free.append(s)
@@ -126,6 +159,7 @@ def forget():
     """The device went away: every slot is gone with it."""
     global _next
     _slots.clear()
+    _uploaded.clear()
     _free.clear()
     _next = 0
 

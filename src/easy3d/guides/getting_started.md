@@ -60,6 +60,11 @@ SNAKE_HOOK drag from the first point along the rest. X symmetry is on unless `sy
 colours (brushes DRAW, BLUR, AVERAGE, SMEAR; blend MIX, ADD, MULTIPLY...). `paint_fill` fills.
 `material_use_vertex_colors` makes renders show them. Weights: `object_vertex_group_add(name="Arm")`, then
 `paint_stroke(target="WEIGHT", weight=1.0, ...)`, `paint_weight_gradient`, `object_vertex_group_assign`.
+Texture painting paints pixels instead of vertices, so detail does not need a dense mesh:
+`paint_texture_stroke(object=..., points=[...], radius=0.05, color=[0, 0.3, 1])` paints the image on the
+material's Base Color through the UVs (brushes DRAW, SOFTEN; same blend modes). Without an image, one is made
+(`paint_texture_new`: 1024 px PNG, UVs unwrapped if missing). `paint_texture_fill`, `paint_texture_sample`.
+The PNG is saved after each stroke; Material Preview shows it.
 
 ## Things to know
 - Tools whose description says **NOT IMPLEMENTED YET** are placeholders. They only log a message.

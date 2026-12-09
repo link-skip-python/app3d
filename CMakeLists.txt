@@ -23,7 +23,7 @@ find_program(GLSLANG glslangValidator
 set(SHADER_OUT ${CMAKE_CURRENT_BINARY_DIR}/generated/shaders)
 file(MAKE_DIRECTORY ${SHADER_OUT})
 set(SHADER_HEADERS)
-foreach(SRC gbuffer.vert gbuffer.frag composite.vert composite.frag downsample.frag pathtrace.comp)
+foreach(SRC gbuffer.vert gbuffer.frag gbuffer_tex.frag composite.vert composite.frag downsample.frag pathtrace.comp)
     string(REPLACE "." "_" VAR ${SRC})
     set(OUT ${SHADER_OUT}/${VAR}.h)
     add_custom_command(

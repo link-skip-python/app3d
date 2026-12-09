@@ -36,6 +36,12 @@ _owner = None
 _active_job = None
 
 
+def _painted_versions():
+    """Versions of the images being texture-painted: a dab restarts the accumulation."""
+    from ..core import texpaint
+    return tuple(img.version for img in texpaint.images())
+
+
 def srgb_to_linear(c):
     c = min(max(float(c), 0.0), 1.0)
     return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
@@ -556,7 +562,7 @@ class ViewportTracer:
         lights = light_params(scene)
         params = settings_params(scene, preview=True)
         sig = (w, h, tuple(view.m), tuple(proj.m), repr(items), tuple(lights), params,
-               getattr(scene.world, "hdri", ""), tuple(id(m) for m in mats))
+               getattr(scene.world, "hdri", ""), tuple(id(m) for m in mats), _painted_versions())
         reset = sig != self.sig or env_changed or _owner is not self
         if not reset and self.done and not outline_changed and self.rgba is not None:
             return self.rgba

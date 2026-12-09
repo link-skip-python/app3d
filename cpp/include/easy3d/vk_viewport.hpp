@@ -40,6 +40,8 @@ struct DrawItem {
     double alpha = 1.0;          // path tracer: opacity (stochastic transparency)
     uint32_t material = 0xFFFFFFFFu;   // path tracer: index into path_trace()'s materials; none = the
                                        // flat values above
+    uint32_t texture = 0xFFFFFFFFu;    // raster view: image texture slot multiplying the base colour
+                                       // (needs ray tracing support, which brings bindless textures)
 };
 
 // A path tracer material: the flat Principled values plus an optional node program (compiled by

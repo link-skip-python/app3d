@@ -25,6 +25,7 @@
 #include "shaders/composite_vert.h"
 #include "shaders/downsample_frag.h"
 #include "shaders/gbuffer_frag.h"
+#include "shaders/gbuffer_tex_frag.h"
 #include "shaders/gbuffer_vert.h"
 #include "shaders/pathtrace_comp.h"
 
@@ -269,6 +270,12 @@ struct VulkanViewport::Impl {
 
     VkPipelineLayout gb_layout = VK_NULL_HANDLE;
     VkPipeline gb_pipeline = VK_NULL_HANDLE;
+    // textured G-buffer variant (made with the path tracer: it samples the same bindless images)
+    VkDescriptorSetLayout gbt_set_layout = VK_NULL_HANDLE;
+    VkDescriptorPool gbt_pool = VK_NULL_HANDLE;
+    VkDescriptorSet gbt_set = VK_NULL_HANDLE;
+    VkPipelineLayout gbt_layout = VK_NULL_HANDLE;
+    VkPipeline gbt_pipeline = VK_NULL_HANDLE;
     VkDescriptorSetLayout comp_set_layout = VK_NULL_HANDLE;
     VkPipelineLayout comp_layout = VK_NULL_HANDLE;
     VkPipeline comp_pipeline = VK_NULL_HANDLE;
@@ -402,6 +409,7 @@ struct VulkanViewport::Impl {
         if (rt) {
             try {
                 init_pathtracer();
+                create_textured_gbuffer();
             } catch (const std::exception&) {   // keep the raster viewport working without it
                 vkDeviceWaitIdle(device);
                 shutdown_pathtracer();
@@ -661,15 +669,16 @@ struct VulkanViewport::Impl {
         // G-buffer
         gb_layout = make_layout(VK_NULL_HANDLE, sizeof(GBufferPush), VK_SHADER_STAGE_VERTEX_BIT | FRAG);
         VkVertexInputBindingDescription bind{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
-        VkVertexInputAttributeDescription attrs[3] = {
+        VkVertexInputAttributeDescription attrs[4] = {
             {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, pos)},
             {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, normal)},
             {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, color)},
+            {3, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, uv)},
         };
         VkPipelineVertexInputStateCreateInfo vin{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
         vin.vertexBindingDescriptionCount = 1;
         vin.pVertexBindingDescriptions = &bind;
-        vin.vertexAttributeDescriptionCount = 3;
+        vin.vertexAttributeDescriptionCount = 4;
         vin.pVertexAttributeDescriptions = attrs;
         VkShaderModule gvs = module(gbuffer_vert, sizeof(gbuffer_vert));
         VkShaderModule gfs = module(gbuffer_frag, sizeof(gbuffer_frag));
@@ -869,9 +878,17 @@ struct VulkanViewport::Impl {
         vkCmdBeginRendering(cmd, &ri);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gb_pipeline);
         set_viewport(iw, ih);
+        bool textured = false;
         for (const DrawItem& it : items) {
             auto found = meshes.find(it.mesh_key);
             if (found == meshes.end() || found->second.vertex_count == 0) continue;
+            const bool want_tex = gbt_pipeline && it.texture != 0xFFFFFFFFu && textures.count(it.texture) != 0;
+            if (want_tex != textured) {
+                textured = want_tex;
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, textured ? gbt_pipeline : gb_pipeline);
+                if (textured)
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gbt_layout, 0, 1, &gbt_set, 0, nullptr);
+            }
             const Mat4 nrm = it.model.inverted().transposed();   // world-space normal matrix
             GBufferPush p{};
             to_gl(view_proj * it.model, p.mvp);
@@ -885,8 +902,9 @@ struct VulkanViewport::Impl {
             p.color[2] = static_cast<float>(it.color.z);
             p.id_bits = (it.object_id & 0xFFFFFFu) | (it.flags << 24);
             put3(p.emission, it.emission);
-            vkCmdPushConstants(cmd, gb_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
-                               sizeof(p), &p);
+            if (textured) std::memcpy(&p.emission[3], &it.texture, 4);
+            vkCmdPushConstants(cmd, textured ? gbt_layout : gb_layout,
+                               VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(p), &p);
             VkDeviceSize off = 0;
             vkCmdBindVertexBuffers(cmd, 0, 1, &found->second.vb.buffer, &off);
             vkCmdDraw(cmd, found->second.vertex_count, 1, 0, 0);
@@ -1260,6 +1278,49 @@ struct VulkanViewport::Impl {
         env_loaded = false;
     }
 
+    // The raster view's textured G-buffer pipeline: the path tracer's image array, read by the
+    // fragment shader (descriptor indexing comes with the ray tracing device features).
+    void create_textured_gbuffer() {
+        const auto FRAG = VK_SHADER_STAGE_FRAGMENT_BIT;
+        gbt_set_layout = make_set_layout(
+            {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VulkanViewport::MAX_TEXTURES, FRAG, nullptr}}, true);
+        VkPushConstantRange pr{VK_SHADER_STAGE_VERTEX_BIT | FRAG, 0, sizeof(GBufferPush)};
+        VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        lci.setLayoutCount = 1;
+        lci.pSetLayouts = &gbt_set_layout;
+        lci.pushConstantRangeCount = 1;
+        lci.pPushConstantRanges = &pr;
+        check(vkCreatePipelineLayout(device, &lci, nullptr, &gbt_layout), "vkCreatePipelineLayout (textured)");
+        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VulkanViewport::MAX_TEXTURES};
+        VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pci.maxSets = 1;
+        pci.poolSizeCount = 1;
+        pci.pPoolSizes = &ps;
+        check(vkCreateDescriptorPool(device, &pci, nullptr, &gbt_pool), "vkCreateDescriptorPool (textured)");
+        VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        dai.descriptorPool = gbt_pool;
+        dai.descriptorSetCount = 1;
+        dai.pSetLayouts = &gbt_set_layout;
+        check(vkAllocateDescriptorSets(device, &dai, &gbt_set), "vkAllocateDescriptorSets (textured)");
+        VkVertexInputBindingDescription bind{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
+        VkVertexInputAttributeDescription attrs[4] = {
+            {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, pos)},
+            {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, normal)},
+            {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, color)},
+            {3, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, uv)},
+        };
+        VkPipelineVertexInputStateCreateInfo vin{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        vin.vertexBindingDescriptionCount = 1;
+        vin.pVertexBindingDescriptions = &bind;
+        vin.vertexAttributeDescriptionCount = 4;
+        vin.pVertexAttributeDescriptions = attrs;
+        VkShaderModule gvs = module(gbuffer_vert, sizeof(gbuffer_vert));
+        VkShaderModule gfs = module(gbuffer_tex_frag, sizeof(gbuffer_tex_frag));
+        gbt_pipeline = build_pipeline(gvs, gfs, gbt_layout, vin, {FMT_ALBEDO, FMT_NORMAL, FMT_ID, FMT_EMISSION}, true);
+        vkDestroyShaderModule(device, gvs, nullptr);
+        vkDestroyShaderModule(device, gfs, nullptr);
+    }
+
     void shutdown_pathtracer() {
         if (!device) return;
         destroy_accel(tlas);
@@ -1276,6 +1337,15 @@ struct VulkanViewport::Impl {
         grid_sampler = VK_NULL_HANDLE;
         for (Image* img : {&accum, &aux, &pt_out, &env_img, &dummy_id, &aov_alb, &aov_nrm}) destroy_image(*img);
         destroy_buffer(denoise_buf);
+        vkDestroyPipeline(device, gbt_pipeline, nullptr);
+        vkDestroyPipelineLayout(device, gbt_layout, nullptr);
+        vkDestroyDescriptorPool(device, gbt_pool, nullptr);
+        vkDestroyDescriptorSetLayout(device, gbt_set_layout, nullptr);
+        gbt_pipeline = VK_NULL_HANDLE;
+        gbt_layout = VK_NULL_HANDLE;
+        gbt_pool = VK_NULL_HANDLE;
+        gbt_set = VK_NULL_HANDLE;
+        gbt_set_layout = VK_NULL_HANDLE;
         vkDestroyPipeline(device, pt_pipeline, nullptr);
         vkDestroyPipelineLayout(device, pt_layout, nullptr);
         vkDestroyDescriptorPool(device, pt_pool, nullptr);
@@ -1318,7 +1388,8 @@ struct VulkanViewport::Impl {
         vkCmdCopyBufferToImage(cmd, staging.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
         barriers({barrier(img.image, COLOR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
-                          VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                          VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                           VK_ACCESS_2_SHADER_SAMPLED_READ_BIT)});
         submit_and_wait();
         destroy_buffer(staging);
@@ -1332,6 +1403,11 @@ struct VulkanViewport::Impl {
         wd.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         wd.pImageInfo = &ii;
         vkUpdateDescriptorSets(device, 1, &wd, 0, nullptr);
+        if (gbt_set) {
+            wd.dstSet = gbt_set;
+            wd.dstBinding = 0;
+            vkUpdateDescriptorSets(device, 1, &wd, 0, nullptr);
+        }
         pt_ready = false;
     }
 

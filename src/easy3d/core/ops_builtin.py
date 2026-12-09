@@ -433,6 +433,7 @@ from . import modifier_ops as _modifier_ops  # noqa: E402,F401
 from . import node_ops as _node_ops  # noqa: E402,F401
 from . import sculpt as _sculpt  # noqa: E402,F401
 from . import paint as _paint  # noqa: E402,F401
+from . import texpaint as _texpaint  # noqa: E402,F401
 from . import anim_ops as _anim_ops  # noqa: E402,F401  (keyframes)
 from ..io import ops as _io_ops  # noqa: E402,F401  (file, import / export and undo operators)
 from ..materials import ops as _material_ops  # noqa: E402,F401  (nodes, images, library, UVs)

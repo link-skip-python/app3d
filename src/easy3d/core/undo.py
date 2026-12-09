@@ -134,7 +134,14 @@ def capture(scene):
         "render": dict(vars(scene.render)), "world": _plain(dict(vars(scene.world))),
         "node_trees": tuple((k, t, t.to_dict()) for k, t in scene.node_trees.items()),
         "sequencer": (seq, [dataclasses.asdict(t) for t in seq.tracks]) if seq is not None else None,
+        "images": _images_state(),
     }
+
+
+def _images_state():
+    """Pixels of the images being texture-painted (one immutable copy per version, shared by steps)."""
+    from . import texpaint
+    return tuple((img, img.version, img.snapshot()) for img in texpaint.images())
 
 
 def _material_state(m):
@@ -199,6 +206,10 @@ def restore(scene, state):
         seq, tracks = state["sequencer"]
         seq.tracks = [Track(**{**t, "clips": [Clip(**c) for c in t["clips"]]}) for t in tracks]
         scene.sequencer = seq
+    for img, version, data in state.get("images", ()):
+        img.restore(version, data)
+    if state.get("images"):
+        events.emit("texture")
     for name in ("scene", "selection", "transform", "material", "simulation", "frame"):
         events.emit(name, scene.frame_current) if name == "frame" else events.emit(name)
 

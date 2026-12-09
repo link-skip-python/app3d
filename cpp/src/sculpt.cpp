@@ -1,8 +1,10 @@
 #include "easy3d/sculpt.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
+#include <unordered_map>
 #include <stdexcept>
 
 namespace easy3d {
@@ -32,6 +34,7 @@ SculptMesh::SculptMesh(const PolyMesh& m) {
     for (size_t i = 0; i < nv; ++i) p_[i] = {m.verts[3 * i], m.verts[3 * i + 1], m.verts[3 * i + 2]};
     mask_.assign(nv, 0.0f);
     std::vector<int> corner_tris = triangulate_faces(m, tri_face_);
+    tri_corner_ = corner_tris;
     tris_.resize(corner_tris.size());
     for (size_t i = 0; i < corner_tris.size(); ++i) {
         int v = m.indices[static_cast<size_t>(corner_tris[i])];
@@ -285,6 +288,132 @@ void SculptMesh::brush_weights(const Vec3& c, double radius, std::vector<int>& i
         idx.push_back(static_cast<int>(i));
         w.push_back(falloff(std::sqrt(l2) / radius));
     }
+}
+
+void SculptMesh::set_uvs(const std::vector<double>& corner_uvs) {
+    size_t corners = 0;
+    for (int c : tri_corner_) corners = std::max(corners, static_cast<size_t>(c) + 1);
+    if (corner_uvs.size() < corners * 2) throw std::invalid_argument("one uv per polygon corner");
+    uv_ = corner_uvs;
+}
+
+int SculptMesh::paint_texture(const Vec3& c, double radius, const double rgba[4], double strength, int blend,
+                              bool soften, uint8_t* px, int w, int h) const {
+    if (uv_.empty() || radius <= 0 || w <= 0 || h <= 0) return 0;
+    std::unordered_map<int, double> amount;   // texel -> strongest weight this dab
+    const double r2 = radius * radius;
+    for (size_t t = 0; t < tris_.size() / 3; ++t) {
+        const Vec3* p[3];
+        double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
+        for (int k = 0; k < 3; ++k) {
+            p[k] = &p_[static_cast<size_t>(tris_[3 * t + static_cast<size_t>(k)])];
+            const double q[3] = {p[k]->x, p[k]->y, p[k]->z};
+            for (int a = 0; a < 3; ++a) {
+                lo[a] = std::min(lo[a], q[a]);
+                hi[a] = std::max(hi[a], q[a]);
+            }
+        }
+        const double cq[3] = {c.x, c.y, c.z};
+        double d2 = 0;
+        for (int a = 0; a < 3; ++a) {
+            double e = std::max({lo[a] - cq[a], 0.0, cq[a] - hi[a]});
+            d2 += e * e;
+        }
+        if (d2 >= r2) continue;
+        // triangle in texel space (pixel centres at +0.5)
+        double tx[3], ty[3];
+        for (int k = 0; k < 3; ++k) {
+            const size_t corner = static_cast<size_t>(tri_corner_[3 * t + static_cast<size_t>(k)]);
+            tx[k] = uv_[2 * corner] * w;
+            ty[k] = (1.0 - uv_[2 * corner + 1]) * h;
+        }
+        const double area2 = (tx[1] - tx[0]) * (ty[2] - ty[0]) - (tx[2] - tx[0]) * (ty[1] - ty[0]);
+        if (std::abs(area2) < 1e-12) continue;
+        double elen[3];
+        for (int k = 0; k < 3; ++k) {
+            const int a = (k + 1) % 3, b = (k + 2) % 3;   // edge opposite vertex k
+            elen[k] = std::hypot(tx[b] - tx[a], ty[b] - ty[a]);
+        }
+        const int x0 = std::max(0, static_cast<int>(std::floor(std::min({tx[0], tx[1], tx[2]}))) - 1);
+        const int x1 = std::min(w - 1, static_cast<int>(std::ceil(std::max({tx[0], tx[1], tx[2]}))) + 1);
+        const int y0 = std::max(0, static_cast<int>(std::floor(std::min({ty[0], ty[1], ty[2]}))) - 1);
+        const int y1 = std::min(h - 1, static_cast<int>(std::ceil(std::max({ty[0], ty[1], ty[2]}))) + 1);
+        for (int y = y0; y <= y1; ++y)
+            for (int x = x0; x <= x1; ++x) {
+                const double sx = x + 0.5, sy = y + 0.5;
+                double b[3];
+                b[0] = ((tx[1] - sx) * (ty[2] - sy) - (tx[2] - sx) * (ty[1] - sy)) / area2;
+                b[1] = ((tx[2] - sx) * (ty[0] - sy) - (tx[0] - sx) * (ty[2] - sy)) / area2;
+                b[2] = 1.0 - b[0] - b[1];
+                bool inside = true;
+                for (int k = 0; k < 3; ++k)   // signed distance to each edge, in texels: one texel of dilation
+                    if (b[k] * std::abs(area2) / std::max(elen[k], 1e-12) < -1.0) inside = false;
+                if (!inside) continue;
+                double s = 0;
+                for (int k = 0; k < 3; ++k) {
+                    b[k] = std::max(0.0, b[k]);
+                    s += b[k];
+                }
+                Vec3 q = (*p[0] * b[0] + *p[1] * b[1] + *p[2] * b[2]) * (1.0 / s);
+                Vec3 d = q - c;
+                const double l2 = d.dot(d);
+                if (l2 >= r2) continue;
+                const double f = falloff(std::sqrt(l2) / radius) * strength;
+                if (f <= 0) continue;
+                const int idx = y * w + x;
+                auto it = amount.find(idx);
+                if (it == amount.end() || it->second < f) amount[idx] = f;
+            }
+    }
+    if (soften) {
+        std::vector<std::pair<int, std::array<double, 4>>> out;
+        out.reserve(amount.size());
+        for (const auto& [idx, f] : amount) {
+            const int x = idx % w, y = idx / w;
+            std::array<double, 4> sum{0, 0, 0, 0};
+            int n = 0;
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const int xx = std::clamp(x + dx, 0, w - 1), yy = std::clamp(y + dy, 0, h - 1);
+                    const uint8_t* q = px + 4 * (static_cast<size_t>(yy) * static_cast<size_t>(w) + static_cast<size_t>(xx));
+                    for (int ch = 0; ch < 4; ++ch) sum[static_cast<size_t>(ch)] += q[ch];
+                    ++n;
+                }
+            const uint8_t* q = px + 4 * static_cast<size_t>(idx);
+            std::array<double, 4> v{};
+            for (int ch = 0; ch < 4; ++ch)
+                v[static_cast<size_t>(ch)] = q[ch] + (sum[static_cast<size_t>(ch)] / n - q[ch]) * std::min(1.0, f);
+            out.push_back({idx, v});
+        }
+        for (const auto& [idx, v] : out)
+            for (int ch = 0; ch < 4; ++ch)
+                px[4 * static_cast<size_t>(idx) + static_cast<size_t>(ch)] =
+                    static_cast<uint8_t>(std::clamp(v[static_cast<size_t>(ch)] + 0.5, 0.0, 255.0));
+        return static_cast<int>(amount.size());
+    }
+    for (const auto& [idx, f] : amount) {
+        uint8_t* q = px + 4 * static_cast<size_t>(idx);
+        const double t = std::min(1.0, f);
+        for (int ch = 0; ch < 4; ++ch) {
+            const double a = q[ch] / 255.0, b = std::clamp(rgba[ch], 0.0, 1.0);
+            double target = b;
+            if (ch < 3) {
+                switch (blend) {
+                    case 1: target = a + b; break;
+                    case 2: target = a - b; break;
+                    case 3: target = a * b; break;
+                    case 4: target = std::max(a, b); break;
+                    case 5: target = std::min(a, b); break;
+                    default: break;
+                }
+            } else if (blend != 0) {
+                target = a;   // only Mix paints alpha
+            }
+            const double v = std::clamp(a + (target - a) * t, 0.0, 1.0);
+            q[ch] = static_cast<uint8_t>(v * 255.0 + 0.5);
+        }
+    }
+    return static_cast<int>(amount.size());
 }
 
 std::vector<double> SculptMesh::positions(const std::vector<int>& idx) const {

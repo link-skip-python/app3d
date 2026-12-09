@@ -81,6 +81,24 @@ class GpuRenderer:
             return [mat.metallic, mat.roughness, *em]
         return [0.0, 0.5, 0.0, 0.0, 0.0]
 
+    @staticmethod
+    def _base_color_texture(viewport, obj, mesh):
+        """Texture slot of the image on the material's Base Color, shown in Material Preview (and in
+        Solid while texture painting); None without one, without UVs or without a ray-tracing GPU."""
+        ctx = viewport.ctx
+        painting = ctx.mode == "TEXTURE_PAINT" and obj is ctx.scene.active
+        if ctx.shading != "MATERIAL" and not painting:
+            return None
+        from ...core import texpaint, uvs
+        from ...render import device, textures
+        if not device.ray_tracing() or not uvs.valid(mesh):
+            return None
+        mat = obj.material()
+        node = texpaint._base_color_image(mat) if mat is not None else None
+        if node is None:
+            return None
+        return textures.slot(node.values["image"], node.values.get("colorspace", "sRGB") != "Non-Color")
+
     def _items(self, viewport):
         ctx, scene = viewport.ctx, viewport.ctx.scene
         items, live, self._objects = [], set(), []
@@ -99,9 +117,12 @@ class GpuRenderer:
                 color = tuple(viewport._object_color(obj))
                 if getattr(mesh, "show_weights", None) is not None or mesh.colors_valid():
                     color = (1.0, 1.0, 1.0)   # the colour layer is the colour
-                parts = [(mesh, color, self._mesh_material(viewport, obj))]
+                tex = self._base_color_texture(viewport, obj, mesh)
+                if tex is not None:
+                    color = (1.0, 1.0, 1.0)   # the image is the colour
+                parts = [(mesh, color, self._mesh_material(viewport, obj), tex)]
             elif models.has_model(obj):
-                parts = [(p.mesh, p.color, [p.metallic, p.roughness, *p.emission])
+                parts = [(p.mesh, p.color, [p.metallic, p.roughness, *p.emission], None)
                          for p in models.display_parts(obj)]
             else:
                 continue
@@ -114,9 +135,10 @@ class GpuRenderer:
                 if obj is scene.active:
                     flags |= core.FLAG_ACTIVE
             model = list(obj.matrix_world().m)
-            for mesh, color, material in parts:
+            for mesh, color, material, tex in parts:
                 live.add(id(mesh))
-                items.append((self._mesh_key(mesh), model, color, oid, flags, material))
+                item = (self._mesh_key(mesh), model, color, oid, flags, material)
+                items.append(item if tex is None else item + (None, tex))
         self._collect_garbage(live)
         return items
 
