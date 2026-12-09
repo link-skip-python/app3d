@@ -1,0 +1,303 @@
+"""Rigid body world: every object with a Rigid Body simulation, stepped by Jolt (core.PhysicsWorld).
+
+Like Blender's rigid body world, the simulation starts at the scene's first frame from each body's
+*rest* transform (where it is at that frame) and caches every frame it reaches: playing the
+timeline bakes as it goes, scrubbing back reads the cache, and ``bake`` fills it to the last frame.
+Any change to the bodies (rest transforms edited at the first frame, settings, shapes, gravity,
+frame rate) throws the cache away. Sub-frames (motion blur) interpolate between cached frames.
+
+Settings (sim/physics.py RigidBody): Active bodies fall and collide; Passive ones only collide, and
+follow their keyframes when ``animated`` (kinematic). Shapes: Box / Sphere / Capsule fitted to the
+mesh bounds, Convex Hull, or Mesh (exact triangles; passive bodies only, active ones fall back to
+the hull). Mass in kg, bounciness = restitution 0..1.
+"""
+
+import math
+import weakref
+
+from ..core import anim, events, log
+from ..core.mathutils import Vec3
+from ..core.scene import Mesh
+
+SHAPES = {"Box": "BOX", "Sphere": "SPHERE", "Capsule": "CAPSULE", "Convex Hull": "CONVEX_HULL", "Mesh": "MESH"}
+
+
+def available():
+    from ..core.native import core
+    return core is not None and hasattr(core, "PhysicsWorld")
+
+
+# -- rotations ------------------------------------------------------------------------------------
+def quat_from_euler(rx, ry, rz):
+    """Quaternion (x, y, z, w) of Euler XYZ degrees (R = Rz Ry Rx, as Mat4.rotation_euler)."""
+    hx, hy, hz = (math.radians(a) / 2 for a in (rx, ry, rz))
+    cx, sx, cy, sy, cz, sz = math.cos(hx), math.sin(hx), math.cos(hy), math.sin(hy), math.cos(hz), math.sin(hz)
+    return (sx * cy * cz - cx * sy * sz,
+            cx * sy * cz + sx * cy * sz,
+            cx * cy * sz - sx * sy * cz,
+            cx * cy * cz + sx * sy * sz)
+
+
+def euler_from_quat(q, near=None):
+    """Euler XYZ degrees of a quaternion; with `near`, the equivalent angles closest to it (so
+    angles keep turning past 180 instead of jumping)."""
+    x, y, z, w = q
+    r00 = 1 - 2 * (y * y + z * z)
+    r10 = 2 * (x * y + z * w)
+    r20 = 2 * (x * z - y * w)
+    r21 = 2 * (y * z + x * w)
+    r22 = 1 - 2 * (x * x + y * y)
+    sy = max(-1.0, min(1.0, -r20))
+    ry = math.asin(sy)
+    if abs(sy) < 0.999999:
+        rx, rz = math.atan2(r21, r22), math.atan2(r10, r00)
+    else:   # gimbal lock: put everything in z
+        r01 = 2 * (x * y - z * w)
+        r11 = 1 - 2 * (x * x + z * z)
+        rx, rz = 0.0, math.atan2(-r01, r11)
+    e = [math.degrees(rx), math.degrees(ry), math.degrees(rz)]
+    if near is None:
+        return tuple(e)
+
+    def wrap(vals):
+        return [v + 360.0 * round((n - v) / 360.0) for v, n in zip(vals, near)]
+
+    a = wrap(e)
+    b = wrap([e[0] + 180.0, 180.0 - e[1], e[2] + 180.0])   # the other Euler triple for the same rotation
+    da = sum((u - n) ** 2 for u, n in zip(a, near))
+    db = sum((u - n) ** 2 for u, n in zip(b, near))
+    return tuple(a if da <= db else b)
+
+
+def slerp(a, b, t):
+    d = sum(x * y for x, y in zip(a, b))
+    if d < 0:
+        b, d = tuple(-x for x in b), -d
+    if d > 0.9995:
+        q = tuple(x + (y - x) * t for x, y in zip(a, b))
+    else:
+        th = math.acos(d)
+        s = math.sin(th)
+        wa, wb = math.sin((1 - t) * th) / s, math.sin(t * th) / s
+        q = tuple(wa * x + wb * y for x, y in zip(a, b))
+    n = math.sqrt(sum(x * x for x in q)) or 1.0
+    return tuple(x / n for x in q)
+
+
+# -- the world ------------------------------------------------------------------------------------
+def rigid_objects(scene):
+    return [o for o in scene.objects if "rigid_body" in o.simulations and isinstance(o.data, Mesh) and o.data.faces]
+
+
+def _transform(obj):
+    return (tuple(obj.location), tuple(obj.rotation))
+
+
+class RigidWorld:
+    """The rigid body cache of one scene (see the module docstring)."""
+
+    def __init__(self, scene):
+        self.scene_ref = weakref.ref(scene)
+        self.rest = {}          # object -> (location, rotation) at the first frame
+        self.applied = {}       # object -> transform we last put on it
+        self.cache = {}         # frame -> {object: (position, quaternion)}
+        self.sig = None
+        self.world = None
+        self.order = []         # objects in body order
+        self.kinematic = set()
+        self.last = None        # last frame the native world has reached
+        self.prev_frame = None
+        self.baked = False
+        self.euler = {}         # object -> last Euler written (continuity)
+
+    # -- bookkeeping ---------------------------------------------------------------------
+    def _signature(self, scene, objs):
+        parts = []
+        for o in objs:
+            sim = o.simulations["rigid_body"]
+            parts.append((id(o), self.rest.get(o), tuple(sorted((k, repr(v)) for k, v in sim.settings.items())),
+                          o.data.version, len(o.data.verts), tuple(o.scale), anim.is_animated(o)))
+        return (tuple(parts), tuple(scene.gravity), scene.fps, scene.frame_start)
+
+    def invalidate(self):
+        self.cache.clear()
+        self.world = None
+        self.last = None
+        self.baked = False
+        for o in list(self.rest):
+            if "rigid_body" in o.simulations:
+                o.simulations["rigid_body"].baked = False
+
+    def _track_edits(self, scene, objs):
+        """Transforms the user changed since we last placed the objects become rest transforms
+        when made at the first frame (or for new bodies); elsewhere the cache wins, as in Blender."""
+        at_start = self.prev_frame is None or self.prev_frame <= scene.frame_start
+        for o in objs:
+            cur = _transform(o)
+            if o not in self.rest or (cur != self.applied.get(o) and at_start):
+                self.rest[o] = cur
+        for o in [o for o in self.rest if o not in objs]:
+            del self.rest[o]
+
+    # -- the native world -----------------------------------------------------------------------
+    def _build(self, scene, objs):
+        from ..core import modifiers
+        from ..core.native import core
+        g = scene.gravity
+        self.world = core.PhysicsWorld((g.x, g.y, g.z))
+        self.order, self.kinematic = [], set()
+        for o in objs:
+            st = o.simulations["rigid_body"].settings
+            mesh = modifiers.evaluated(o, scene)
+            sx, sy, sz = o.scale
+            verts = [c for v in mesh.verts for c in (v.x * sx, v.y * sy, v.z * sz)]
+            shape = SHAPES.get(st.get("shape", "Convex Hull"), "CONVEX_HULL")
+            passive = st.get("type", "Active") == "Passive"
+            animated = passive and bool(st.get("animated", False)) and anim.is_animated(o)
+            motion = "KINEMATIC" if animated else ("STATIC" if passive else "DYNAMIC")
+            tris = []
+            if shape == "MESH":
+                for f in mesh.faces:
+                    for k in range(1, len(f) - 1):
+                        tris += [f[0], f[k], f[k + 1]]
+            loc, rot = self.rest[o]
+            v0 = st.get("initial_velocity", (0.0, 0.0, 0.0))
+            try:
+                self.world.add_body(shape, motion, verts, tris, loc, quat_from_euler(*rot),
+                                    mass=float(st.get("mass", 1.0)), friction=float(st.get("friction", 0.5)),
+                                    restitution=float(st.get("bounciness", 0.0)),
+                                    linear_damping=float(st.get("linear_damping", 0.04)),
+                                    angular_damping=float(st.get("angular_damping", 0.1)),
+                                    linear_velocity=tuple(float(c) for c in v0),
+                                    start_asleep=bool(st.get("start_deactivated", False)))
+            except (ValueError, RuntimeError) as exc:
+                log.warn(f"Rigid body {o.name}: {exc}")
+                self.world = None
+                raise
+            self.order.append(o)
+            if animated:
+                self.kinematic.add(len(self.order) - 1)
+        self.last = scene.frame_start
+        self.cache[scene.frame_start] = {o: (self.rest[o][0], quat_from_euler(*self.rest[o][1])) for o in objs}
+
+    def _step_to(self, scene, frame):
+        fps = max(1, int(scene.fps))
+        dt = 1.0 / fps
+        substeps = max(1, round(120 / fps))   # ~120 Hz collision steps
+        while self.last < frame:
+            nxt = self.last + 1
+            for i in self.kinematic:   # animated passive bodies follow their keys
+                loc, rot = _keyed(self.order[i], nxt)
+                self.world.move_kinematic(i, loc, quat_from_euler(*rot), dt)
+            self.world.step(dt, substeps)
+            t = self.world.transforms()
+            self.cache[nxt] = {o: (tuple(t[7 * i:7 * i + 3]), tuple(t[7 * i + 3:7 * i + 7]))
+                               for i, o in enumerate(self.order)}
+            self.last = nxt
+
+    # -- frames ---------------------------------------------------------------------------------
+    def moves(self, scene):
+        return bool(rigid_objects(scene))
+
+    def evaluate(self, scene, frame):
+        objs = rigid_objects(scene)
+        if not objs:
+            if self.rest:
+                self.rest.clear()
+                self.invalidate()
+            self.prev_frame = frame
+            return
+        self._track_edits(scene, objs)
+        sig = self._signature(scene, objs)
+        if sig != self.sig:
+            self.invalidate()
+            self.sig = sig
+        start, end = scene.frame_start, max(scene.frame_start, scene.frame_end)
+        f = min(max(float(frame), start), end)
+        lo, hi = int(math.floor(f)), int(math.ceil(f))
+        try:
+            if hi not in self.cache:
+                if self.world is None:
+                    self.cache.clear()
+                    self._build(scene, objs)
+                if self.last is not None and self.last < hi:
+                    self._step_to(scene, hi)
+        except (ValueError, RuntimeError):
+            self.prev_frame = frame
+            return
+        a, b = self.cache.get(lo), self.cache.get(hi)
+        if a is None or b is None:
+            self.prev_frame = frame
+            return
+        t = f - lo
+        for o in objs:
+            if o not in a or o not in b:
+                continue
+            (pa, qa), (pb, qb) = a[o], b[o]
+            pos = tuple(x + (y - x) * t for x, y in zip(pa, pb))
+            q = slerp(qa, qb, t) if t > 0 else qa
+            if lo == start and t == 0:
+                loc, rot = self.rest[o]   # the first frame is exactly where the user put it
+            else:
+                loc, rot = pos, euler_from_quat(q, self.euler.get(o, self.rest[o][1]))
+            o.location = Vec3(*loc)
+            o.rotation = Vec3(*rot)
+            self.euler[o] = tuple(rot)
+            self.applied[o] = _transform(o)
+        self.prev_frame = frame
+
+    def bake(self, scene):
+        """Fill the cache to the last frame. Returns the number of frames simulated."""
+        objs = rigid_objects(scene)
+        if not objs:
+            return 0
+        self._track_edits(scene, objs)
+        sig = self._signature(scene, objs)
+        if sig != self.sig:
+            self.invalidate()
+            self.sig = sig
+        before = len(self.cache)
+        if self.world is None:
+            self.cache.clear()
+            self._build(scene, objs)
+        self._step_to(scene, max(scene.frame_start, scene.frame_end))
+        self.baked = True
+        for o in objs:
+            o.simulations["rigid_body"].baked = True
+        self.evaluate(scene, scene.frame_current)
+        events.emit("simulation")
+        return len(self.cache) - before
+
+
+def _keyed(obj, frame):
+    """Location and rotation from the object's keyframes at a frame (its own values where unkeyed)."""
+    loc = anim.evaluate_path(obj, "location", frame)
+    rot = anim.evaluate_path(obj, "rotation", frame)
+    return (tuple(loc) if loc else tuple(obj.location)), (tuple(rot) if rot else tuple(obj.rotation))
+
+
+_worlds = weakref.WeakKeyDictionary()
+
+
+def world(scene):
+    w = _worlds.get(scene)
+    if w is None:
+        w = _worlds[scene] = RigidWorld(scene)
+    return w
+
+
+class _Evaluator:
+    """Hooks the worlds into frame changes (core/anim.py EVALUATORS)."""
+
+    @staticmethod
+    def evaluate(scene, frame):
+        if available() and (rigid_objects(scene) or scene in _worlds):
+            world(scene).evaluate(scene, frame)
+
+    @staticmethod
+    def moves(scene):
+        return available() and bool(rigid_objects(scene))
+
+
+if not any(isinstance(e, _Evaluator) for e in anim.EVALUATORS):
+    anim.EVALUATORS.append(_Evaluator())

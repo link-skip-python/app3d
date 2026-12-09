@@ -162,10 +162,22 @@ def evaluate(obj, frame):
     return bool(data)
 
 
+# Other things that move objects over time (rigid body caches, sim/rigid.py): objects with
+# ``evaluate(scene, frame)`` (called after the keyframes) and ``moves(scene)`` (anything to do).
+EVALUATORS = []
+
+
 def evaluate_scene(scene, frame):
     for obj in scene.objects:
         if is_animated(obj):
             evaluate(obj, frame)
+    for ev in EVALUATORS:
+        ev.evaluate(scene, frame)
+
+
+def scene_moves(scene):
+    """Does anything in the scene change over time (keyframes or a simulation cache)?"""
+    return any(is_animated(o) for o in scene.objects) or any(ev.moves(scene) for ev in EVALUATORS)
 
 
 def matrix_at(obj, frame):

@@ -1,6 +1,7 @@
 // pybind11 bindings -> Python module easy3d._core
 #include <array>
 #include <cstring>
+#include <memory>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -14,6 +15,7 @@
 #include "easy3d/vdb.hpp"
 #include "easy3d/math.hpp"
 #include "easy3d/mesh.hpp"
+#include "easy3d/physics.hpp"
 #include "easy3d/render_engine.hpp"
 #include "easy3d/sculpt.hpp"
 #include "easy3d/solvers.hpp"
@@ -311,6 +313,92 @@ PYBIND11_MODULE(_core, m) {
         return d;
     };
     auto v3 = [](const std::array<double, 3>& a) { return Vec3(a[0], a[1], a[2]); };
+    // -- rigid bodies (Jolt) --------------------------------------------------------------------
+    auto quat = [](const std::array<double, 4>& q) { return q; };
+    py::class_<PhysicsWorld>(m, "PhysicsWorld",
+                             "Rigid body world on Jolt Physics. Bodies are numbered in the order they are added.")
+        .def(py::init([v3](const std::array<double, 3>& g, int max_bodies) {
+                 return std::make_unique<PhysicsWorld>(v3(g), max_bodies);
+             }),
+             py::arg("gravity") = std::array<double, 3>{0, 0, -9.81}, py::arg("max_bodies") = 65536)
+        .def("add_body",
+             [v3, quat](PhysicsWorld& w, const std::string& shape, const std::string& motion,
+                        const std::vector<double>& verts, const std::vector<int>& tris,
+                        const std::array<double, 3>& position, const std::array<double, 4>& rotation, double mass,
+                        double friction, double restitution, double linear_damping, double angular_damping,
+                        const std::array<double, 3>& linear_velocity, const std::array<double, 3>& angular_velocity,
+                        bool start_asleep) {
+                 BodyDesc d;
+                 static const std::pair<const char*, BodyShape> shapes[] = {
+                     {"BOX", BodyShape::Box}, {"SPHERE", BodyShape::Sphere}, {"CAPSULE", BodyShape::Capsule},
+                     {"CONVEX_HULL", BodyShape::ConvexHull}, {"MESH", BodyShape::Mesh}};
+                 bool found = false;
+                 for (const auto& [name, k] : shapes)
+                     if (shape == name) {
+                         d.shape = k;
+                         found = true;
+                     }
+                 if (!found) throw py::value_error("shape: BOX, SPHERE, CAPSULE, CONVEX_HULL or MESH");
+                 if (motion == "STATIC") d.motion = BodyMotion::Static;
+                 else if (motion == "KINEMATIC") d.motion = BodyMotion::Kinematic;
+                 else if (motion == "DYNAMIC") d.motion = BodyMotion::Dynamic;
+                 else throw py::value_error("motion: STATIC, DYNAMIC or KINEMATIC");
+                 d.verts = verts;
+                 d.tris = tris;
+                 d.position = v3(position);
+                 d.rotation = quat(rotation);
+                 d.mass = mass;
+                 d.friction = friction;
+                 d.restitution = restitution;
+                 d.linear_damping = linear_damping;
+                 d.angular_damping = angular_damping;
+                 d.linear_velocity = v3(linear_velocity);
+                 d.angular_velocity = v3(angular_velocity);
+                 d.start_asleep = start_asleep;
+                 return w.add_body(d);
+             },
+             py::arg("shape"), py::arg("motion"), py::arg("verts"), py::arg("tris") = std::vector<int>{},
+             py::arg("position") = std::array<double, 3>{0, 0, 0},
+             py::arg("rotation") = std::array<double, 4>{0, 0, 0, 1}, py::arg("mass") = 1.0,
+             py::arg("friction") = 0.5, py::arg("restitution") = 0.0, py::arg("linear_damping") = 0.04,
+             py::arg("angular_damping") = 0.1, py::arg("linear_velocity") = std::array<double, 3>{0, 0, 0},
+             py::arg("angular_velocity") = std::array<double, 3>{0, 0, 0}, py::arg("start_asleep") = false,
+             "Add a body (verts: flat xyz in the body's frame, scale applied; tris for MESH). Returns its index.")
+        .def_property_readonly("body_count", &PhysicsWorld::body_count)
+        .def("step", &PhysicsWorld::step, py::arg("dt"), py::arg("substeps") = 1,
+             py::call_guard<py::gil_scoped_release>())
+        .def("transforms", &PhysicsWorld::transforms, "px py pz qx qy qz qw per body (flat).")
+        .def("linear_velocity", [](const PhysicsWorld& w, int b) {
+                 Vec3 v = w.linear_velocity(b);
+                 return std::array<double, 3>{v.x, v.y, v.z};
+             }, py::arg("body"))
+        .def("angular_velocity", [](const PhysicsWorld& w, int b) {
+                 Vec3 v = w.angular_velocity(b);
+                 return std::array<double, 3>{v.x, v.y, v.z};
+             }, py::arg("body"))
+        .def("is_active", &PhysicsWorld::is_active, py::arg("body"))
+        .def("move_kinematic", [v3](PhysicsWorld& w, int b, const std::array<double, 3>& p, const std::array<double, 4>& q,
+                                    double dt) { w.move_kinematic(b, v3(p), q, dt); },
+             py::arg("body"), py::arg("position"), py::arg("rotation"), py::arg("dt"))
+        .def("set_velocity", [v3](PhysicsWorld& w, int b, const std::array<double, 3>& lin, const std::array<double, 3>& ang) {
+                 w.set_velocity(b, v3(lin), v3(ang));
+             }, py::arg("body"), py::arg("linear"), py::arg("angular") = std::array<double, 3>{0, 0, 0})
+        .def("add_impulse", [v3](PhysicsWorld& w, int b, const std::array<double, 3>& j, const std::array<double, 3>& p) {
+                 w.add_impulse(b, v3(j), v3(p));
+             }, py::arg("body"), py::arg("impulse"), py::arg("point"))
+        .def("set_gravity", [v3](PhysicsWorld& w, const std::array<double, 3>& g) { w.set_gravity(v3(g)); }, py::arg("gravity"))
+        .def("raycast", [v3](const PhysicsWorld& w, const std::array<double, 3>& o, const std::array<double, 3>& d, double max_t) -> py::object {
+                 RayHit h = w.raycast(v3(o), v3(d), max_t);
+                 if (h.body < 0) return py::none();
+                 py::dict r;
+                 r["body"] = h.body;
+                 r["t"] = h.t;
+                 r["position"] = py::make_tuple(h.position.x, h.position.y, h.position.z);
+                 r["normal"] = py::make_tuple(h.normal.x, h.normal.y, h.normal.z);
+                 return r;
+             }, py::arg("origin"), py::arg("direction"), py::arg("max_distance") = 1e4,
+             "Closest body along the ray: {body, t, position, normal} or None.");
+
     py::class_<SculptMesh>(m, "SculptMesh")
         .def(py::init([to_poly](const std::vector<std::array<double, 3>>& verts, const std::vector<std::vector<int>>& faces) {
                  return SculptMesh(to_poly(verts, faces, py::none()));

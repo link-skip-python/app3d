@@ -5,11 +5,12 @@ from .base import Simulation, register
 
 @register
 class RigidBody(Simulation):
+    """Jolt rigid body (sim/rigid.py): the scene's bodies simulate together from the first frame."""
     idname = "rigid_body"
     label = "Rigid Body"
     category = "Physics"
     description = "Solid objects that collide and fall."
-    native_solver = "RigidBodySolver"
+    native_solver = "PhysicsWorld"
     settings_schema = [
         ("type", ("Active", ["Active", "Passive"])),
         ("mass", 1.0),
@@ -18,7 +19,22 @@ class RigidBody(Simulation):
         ("bounciness", 0.0),
         ("linear_damping", 0.04),
         ("angular_damping", 0.1),
+        ("animated", False),            # Passive: follow the object's keyframes (pushes Active bodies)
+        ("start_deactivated", False),   # Active: sleep until hit (stacks, walls)
     ]
+
+    def bake(self, scene):
+        from . import rigid
+        if not rigid.available():
+            return super().bake(scene)
+        rigid.world(scene).bake(scene)
+
+    def free_bake(self):
+        from . import rigid
+        for w in list(rigid._worlds.values()):
+            if self.obj in w.rest:
+                w.invalidate()
+        super().free_bake()
 
 
 @register

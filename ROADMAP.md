@@ -242,6 +242,8 @@ F3 search, presets and agents all go through the same path.
 Jolt rigid bodies · pre-fracture + activation · ballistics with slow-motion time scale · impact
 effects · GPU XPBD cloth · GPU FLIP · GPU smoke/fire → OpenVDB · muzzle flash · live bake on play.
 
+- [x] Rigid bodies on **Jolt Physics 5.7** (vendored, `cpp/src/physics.cpp`): box / sphere / capsule fitted to the object, convex hull, exact mesh for passive bodies; mass, friction, bounciness, damping, start deactivated, initial velocity; animated passives are kinematic and push active bodies. `sim/rigid.py` simulates every body together from the first frame as the timeline plays (live bake), caches each frame, interpolates sub-frames for motion blur, and starts again when anything is edited at the first frame. `rigidbody.add / remove / bake / free / apply` for agents. Frame evaluators (`anim.EVALUATORS`) let simulations drive transforms alongside keyframes
+
 ### Phase 7: Humans
 Parametric human + auto-rig · Jolt ragdoll blend · jiggle/correctives · RVO crowds.
 

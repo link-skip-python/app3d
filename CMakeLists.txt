@@ -76,11 +76,29 @@ else()
 endif()
 
 # --- Engine code shared by the module and the tests ------------------------------------------------
+# --- Jolt Physics (rigid bodies, decision #61): its own Jolt.cmake, no GPU compute backends, no
+# debug renderer / profiler; the default instruction set (SSE2 on MSVC + Ninja) so it runs anywhere.
+set(PHYSICS_REPO_ROOT ${TP}/jolt)
+set(JPH_USE_DX12 OFF)
+set(JPH_USE_VK OFF)
+set(JPH_USE_MTL OFF)
+set(JPH_USE_CPU_COMPUTE OFF)
+set(JPH_BUILD_SHARED_LIBS OFF)
+set(DEBUG_RENDERER_IN_DEBUG_AND_RELEASE OFF)
+set(PROFILER_IN_DEBUG_AND_RELEASE OFF)
+set(ENABLE_OBJECT_STREAM OFF)
+set(FLOATING_POINT_EXCEPTIONS_ENABLED OFF)
+set(GENERATE_DEBUG_SYMBOLS OFF)
+include(${TP}/jolt/Jolt/Jolt.cmake)
+set(CMAKE_CXX_STANDARD 20)   # Jolt.cmake sets 17 for everything after it
+set_target_properties(Jolt PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 add_library(easy3d_engine STATIC
     cpp/src/denoise.cpp
     cpp/src/geometry.cpp
     cpp/src/hdr.cpp
     cpp/src/light_tree.cpp
+    cpp/src/physics.cpp
     cpp/src/ktx2.cpp
     cpp/src/vdb.cpp
     cpp/src/math.cpp
@@ -90,6 +108,7 @@ add_library(easy3d_engine STATIC
     cpp/src/synth.cpp
     cpp/src/vk/vk_viewport.cpp)
 add_dependencies(easy3d_engine easy3d_shaders)
+target_link_libraries(easy3d_engine PRIVATE Jolt)
 target_include_directories(easy3d_engine PUBLIC cpp/include PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_link_libraries(easy3d_engine PUBLIC easy3d_vk PRIVATE easy3d_basisu easy3d_geom)
 target_include_directories(easy3d_engine SYSTEM PRIVATE ${TP}/oidn/include)   # header only: the DLL loads at runtime
@@ -117,7 +136,7 @@ if(EASY3D_BUILD_TESTS)
     add_executable(easy3d_tests
         cpp/tests/test_math.cpp
         cpp/tests/test_vk_viewport.cpp
-        cpp/tests/test_pathtracer.cpp cpp/tests/test_materials.cpp cpp/tests/test_vdb.cpp cpp/tests/test_geometry.cpp cpp/tests/test_sculpt.cpp cpp/tests/test_light_tree.cpp
+        cpp/tests/test_pathtracer.cpp cpp/tests/test_materials.cpp cpp/tests/test_vdb.cpp cpp/tests/test_geometry.cpp cpp/tests/test_sculpt.cpp cpp/tests/test_light_tree.cpp cpp/tests/test_physics.cpp
         ${TP}/catch2/catch_amalgamated.cpp)
     target_include_directories(easy3d_tests SYSTEM PRIVATE ${TP}/catch2)
     target_link_libraries(easy3d_tests PRIVATE easy3d_engine)

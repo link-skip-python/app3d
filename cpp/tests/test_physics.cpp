@@ -1,0 +1,139 @@
+// Rigid bodies on Jolt: free fall against the closed form, resting contact, restitution, sleeping,
+// kinematic pushers, impulses and ray casts.
+#include <catch_amalgamated.hpp>
+
+#include <cmath>
+
+#include "easy3d/physics.hpp"
+
+using namespace easy3d;
+using Catch::Approx;
+
+namespace {
+
+std::vector<double> cube(double h) {   // 8 corners of a cube with half size h
+    std::vector<double> v;
+    for (int i = 0; i < 8; ++i) {
+        v.push_back(i & 1 ? h : -h);
+        v.push_back(i & 2 ? h : -h);
+        v.push_back(i & 4 ? h : -h);
+    }
+    return v;
+}
+
+BodyDesc ground() {
+    BodyDesc g;
+    g.shape = BodyShape::Box;
+    g.motion = BodyMotion::Static;
+    g.verts = {-20, -20, -0.5, 20, 20, 0};   // top face at z = 0
+    return g;
+}
+
+double z_of(const PhysicsWorld& w, int body) { return w.transforms()[static_cast<size_t>(body) * 7 + 2]; }
+
+}  // namespace
+
+TEST_CASE("physics: free fall follows z0 - g t^2 / 2", "[physics]") {
+    PhysicsWorld w(Vec3(0, 0, -9.81));
+    BodyDesc b;
+    b.shape = BodyShape::Sphere;
+    b.verts = cube(0.1);
+    b.position = {0, 0, 100};
+    b.linear_damping = 0;
+    const int id = w.add_body(b);
+    for (int i = 0; i < 60; ++i) w.step(1.0 / 60, 1);
+    CHECK(z_of(w, id) == Approx(100 - 0.5 * 9.81).margin(0.1));   // semi-implicit Euler: within a few cm
+    CHECK(w.linear_velocity(id).z == Approx(-9.81).epsilon(0.01));
+}
+
+TEST_CASE("physics: a box lands on the ground, rests and falls asleep", "[physics]") {
+    PhysicsWorld w;
+    w.add_body(ground());
+    BodyDesc b;
+    b.shape = BodyShape::ConvexHull;
+    b.verts = cube(0.5);
+    b.position = {0, 0, 3};
+    b.rotation = {0.1, 0.05, 0.0, 1.0};   // lands on an edge and tips flat
+    const int id = w.add_body(b);
+    for (int i = 0; i < 240; ++i) w.step(1.0 / 60, 2);
+    CHECK(z_of(w, id) == Approx(0.5).margin(0.02));
+    CHECK(!w.is_active(id));
+    // flat on a face: the rotation is a multiple of 90 degrees about some axis -> |q| components
+    const auto t = w.transforms();
+    const double up = 1 - 2 * (t[7 + 3] * t[7 + 3] + t[7 + 4] * t[7 + 4]);   // R[2][2]: how much local z stays up
+    const bool face_down = std::abs(std::abs(up) - 1) < 0.02 || std::abs(up) < 0.02;
+    CHECK(face_down);
+}
+
+TEST_CASE("physics: restitution bounces, friction stops a slide", "[physics]") {
+    PhysicsWorld w;
+    BodyDesc g = ground();
+    g.restitution = 1.0;
+    g.friction = 1.0;
+    w.add_body(g);
+    BodyDesc ball;
+    ball.shape = BodyShape::Sphere;
+    ball.verts = cube(0.25);
+    ball.position = {0, 0, 2};
+    ball.restitution = 0.8;
+    ball.linear_damping = 0;
+    const int bouncy = w.add_body(ball);
+    BodyDesc slider;
+    slider.shape = BodyShape::Box;
+    slider.verts = cube(0.25);
+    slider.position = {5, 0, 0.25};
+    slider.friction = 1.0;
+    slider.linear_velocity = {4, 0, 0};
+    const int slide = w.add_body(slider);
+    double peak_after = 0;
+    bool hit = false;
+    for (int i = 0; i < 180; ++i) {
+        w.step(1.0 / 60, 2);
+        const double z = z_of(w, bouncy);
+        if (z < 0.3) hit = true;
+        if (hit) peak_after = std::max(peak_after, z);
+    }
+    CHECK(hit);
+    CHECK(peak_after > 0.25 + 0.4 * 1.75);   // comes back up a good part of the drop
+    CHECK(w.linear_velocity(slide).length() < 0.05);
+    const double x = w.transforms()[static_cast<size_t>(slide) * 7];
+    CHECK(x == Approx(5 + 16 / (2 * 9.81)).margin(0.4));   // v^2 / (2 mu g) with mu = 1
+}
+
+TEST_CASE("physics: kinematic pushers, impulses, ray casts and mesh colliders", "[physics]") {
+    PhysicsWorld w(Vec3(0, 0, 0));
+    BodyDesc plate;
+    plate.shape = BodyShape::Mesh;
+    plate.motion = BodyMotion::Static;
+    plate.verts = {-5, -5, 0, 5, -5, 0, 5, 5, 0, -5, 5, 0};
+    plate.tris = {0, 1, 2, 0, 2, 3};
+    const int floor = w.add_body(plate);
+    BodyDesc b;
+    b.shape = BodyShape::Box;
+    b.verts = cube(0.5);
+    b.position = {0, 0, 2};
+    const int box = w.add_body(b);
+    w.add_impulse(box, Vec3(2, 0, 0), Vec3(0, 0, 2));   // 1 kg: 2 m/s along x
+    w.step(0.5, 1);
+    CHECK(w.transforms()[static_cast<size_t>(box) * 7] == Approx(1.0).margin(0.02));
+    RayHit h = w.raycast(Vec3(1, 0, 10), Vec3(0, 0, -1), 100);
+    CHECK(h.body == box);
+    CHECK(h.position.z == Approx(2.5).margin(0.02));
+    CHECK(h.normal.z == Approx(1.0).margin(1e-3));
+    h = w.raycast(Vec3(3, 3, 10), Vec3(0, 0, -1), 100);
+    CHECK(h.body == floor);
+    CHECK(h.t == Approx(10.0).margin(1e-3));
+    CHECK(w.raycast(Vec3(30, 0, 10), Vec3(0, 0, -1), 100).body == -1);
+    BodyDesc k;
+    k.shape = BodyShape::Box;
+    k.motion = BodyMotion::Kinematic;
+    k.verts = cube(0.5);
+    k.position = {-3, 0, 4};
+    const int pusher = w.add_body(k);
+    for (int i = 0; i < 30; ++i) {
+        w.move_kinematic(pusher, Vec3(-3 + 0.1 * (i + 1), 0, 4), {0, 0, 0, 1}, 1.0 / 30);
+        w.step(1.0 / 30, 1);
+    }
+    CHECK(w.transforms()[static_cast<size_t>(pusher) * 7] == Approx(0.0).margin(1e-3));
+    CHECK(w.linear_velocity(pusher).x == Approx(3.0).margin(0.01));
+}

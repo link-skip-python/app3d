@@ -1,0 +1,291 @@
+// Rigid body world on Jolt Physics (see physics.hpp).
+#include "easy3d/physics.hpp"
+
+#include <Jolt/Jolt.h>
+
+#include <Jolt/Core/Factory.h>
+#include <Jolt/Core/JobSystemThreadPool.h>
+#include <Jolt/Core/TempAllocator.h>
+#include <Jolt/Physics/Body/BodyCreationSettings.h>
+#include <Jolt/Physics/Collision/CastResult.h>
+#include <Jolt/Physics/Collision/RayCast.h>
+#include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
+#include <Jolt/Physics/Collision/Shape/MeshShape.h>
+#include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
+#include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/PhysicsSettings.h>
+#include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/RegisterTypes.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdarg>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+#include <unordered_map>
+
+namespace easy3d {
+
+namespace {
+
+using JPH::uint;
+
+// Two object layers: things that never move, and everything else (dynamic and kinematic).
+namespace layers {
+constexpr JPH::ObjectLayer STATIC = 0;
+constexpr JPH::ObjectLayer MOVING = 1;
+constexpr JPH::ObjectLayer COUNT = 2;
+}  // namespace layers
+
+namespace bp {
+constexpr JPH::BroadPhaseLayer STATIC(0);
+constexpr JPH::BroadPhaseLayer MOVING(1);
+constexpr uint COUNT = 2;
+}  // namespace bp
+
+class PairFilter final : public JPH::ObjectLayerPairFilter {
+public:
+    bool ShouldCollide(JPH::ObjectLayer a, JPH::ObjectLayer b) const override {
+        return a == layers::MOVING || b == layers::MOVING;
+    }
+};
+
+class BroadPhaseLayers final : public JPH::BroadPhaseLayerInterface {
+public:
+    uint GetNumBroadPhaseLayers() const override { return bp::COUNT; }
+    JPH::BroadPhaseLayer GetBroadPhaseLayer(JPH::ObjectLayer l) const override {
+        return l == layers::STATIC ? bp::STATIC : bp::MOVING;
+    }
+#if defined(JPH_EXTERNAL_PROFILE) || defined(JPH_PROFILE_ENABLED)
+    const char* GetBroadPhaseLayerName(JPH::BroadPhaseLayer l) const override {
+        return l == bp::STATIC ? "static" : "moving";
+    }
+#endif
+};
+
+class ObjectVsBroadPhase final : public JPH::ObjectVsBroadPhaseLayerFilter {
+public:
+    bool ShouldCollide(JPH::ObjectLayer l, JPH::BroadPhaseLayer b) const override {
+        return l == layers::MOVING || b == bp::MOVING;
+    }
+};
+
+void trace_silent(const char*, ...) {}
+
+void jolt_init() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        JPH::RegisterDefaultAllocator();
+        JPH::Trace = trace_silent;
+        JPH::Factory::sInstance = new JPH::Factory();
+        JPH::RegisterTypes();
+    });
+}
+
+JPH::Vec3 jv(const Vec3& v) { return JPH::Vec3(static_cast<float>(v.x), static_cast<float>(v.y), static_cast<float>(v.z)); }
+JPH::RVec3 jr(const Vec3& v) { return JPH::RVec3(static_cast<JPH::Real>(v.x), static_cast<JPH::Real>(v.y), static_cast<JPH::Real>(v.z)); }
+Vec3 ev(JPH::Vec3Arg v) { return Vec3(v.GetX(), v.GetY(), v.GetZ()); }
+JPH::Quat jq(const std::array<double, 4>& q) {
+    JPH::Quat r(static_cast<float>(q[0]), static_cast<float>(q[1]), static_cast<float>(q[2]), static_cast<float>(q[3]));
+    return r.LengthSq() > 1e-12f ? r.Normalized() : JPH::Quat::sIdentity();
+}
+
+JPH::RefConst<JPH::Shape> build(const JPH::ShapeSettings& s) {
+    JPH::ShapeSettings::ShapeResult r = s.Create();
+    if (r.HasError()) return nullptr;
+    return r.Get();
+}
+
+// Box / sphere / capsule fitted to the vertices' bounds, centred where the bounds are.
+JPH::RefConst<JPH::Shape> primitive(BodyShape kind, const Vec3& lo, const Vec3& hi) {
+    const Vec3 c = (lo + hi) * 0.5;
+    Vec3 half = (hi - lo) * 0.5;
+    const double min_half = 0.005;   // flat meshes (a ground plane) still get some thickness
+    half = Vec3(std::max(half.x, min_half), std::max(half.y, min_half), std::max(half.z, min_half));
+    JPH::RefConst<JPH::Shape> inner;
+    JPH::Quat rot = JPH::Quat::sIdentity();
+    if (kind == BodyShape::Sphere) {
+        inner = new JPH::SphereShape(static_cast<float>(std::max({half.x, half.y, half.z})));
+    } else if (kind == BodyShape::Capsule) {   // along Z; Jolt's capsules run along Y
+        const double r = std::max(half.x, half.y);
+        const double hh = std::max(half.z - r, 0.001);
+        inner = new JPH::CapsuleShape(static_cast<float>(hh), static_cast<float>(r));
+        rot = JPH::Quat::sRotation(JPH::Vec3::sAxisX(), 0.5f * JPH::JPH_PI);
+    } else {
+        const double smallest = std::min({half.x, half.y, half.z});
+        const float cr = static_cast<float>(std::min(0.05, smallest * 0.5));
+        inner = new JPH::BoxShape(jv(half), cr);
+    }
+    if (c.dot(c) < 1e-18 && kind != BodyShape::Capsule) return inner;
+    return build(JPH::RotatedTranslatedShapeSettings(jv(c), rot, inner));
+}
+
+}  // namespace
+
+struct PhysicsWorld::Impl {
+    BroadPhaseLayers bpl;
+    ObjectVsBroadPhase ovb;
+    PairFilter pairs;
+    std::unique_ptr<JPH::TempAllocatorImpl> temp;
+    std::unique_ptr<JPH::JobSystemThreadPool> jobs;
+    JPH::PhysicsSystem system;
+    std::vector<JPH::BodyID> bodies;
+    std::unordered_map<uint32_t, int> index_of;
+
+    ~Impl() {
+        JPH::BodyInterface& bi = system.GetBodyInterface();
+        for (const JPH::BodyID& id : bodies) {
+            if (bi.IsAdded(id)) bi.RemoveBody(id);
+            bi.DestroyBody(id);
+        }
+    }
+    const JPH::BodyID& id(int body) const {
+        if (body < 0 || static_cast<size_t>(body) >= bodies.size()) throw std::out_of_range("no such body");
+        return bodies[static_cast<size_t>(body)];
+    }
+};
+
+PhysicsWorld::PhysicsWorld(Vec3 gravity, int max_bodies) : impl_(std::make_unique<Impl>()) {
+    jolt_init();
+    impl_->temp = std::make_unique<JPH::TempAllocatorImpl>(64 * 1024 * 1024);
+    const int threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()) - 1);
+    impl_->jobs = std::make_unique<JPH::JobSystemThreadPool>(JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers, threads);
+    const uint n = static_cast<uint>(std::max(16, max_bodies));
+    impl_->system.Init(n, 0, n, std::max<uint>(n, 10240), impl_->bpl, impl_->ovb, impl_->pairs);
+    impl_->system.SetGravity(jv(gravity));
+}
+
+PhysicsWorld::~PhysicsWorld() = default;
+
+int PhysicsWorld::add_body(const BodyDesc& d) {
+    const size_t nv = d.verts.size() / 3;
+    if (nv == 0) throw std::invalid_argument("a rigid body needs vertices");
+    Vec3 lo(1e300, 1e300, 1e300), hi(-1e300, -1e300, -1e300);
+    for (size_t i = 0; i < nv; ++i) {
+        const Vec3 p(d.verts[3 * i], d.verts[3 * i + 1], d.verts[3 * i + 2]);
+        lo = Vec3(std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z));
+        hi = Vec3(std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z));
+    }
+    BodyShape kind = d.shape;
+    if (kind == BodyShape::Mesh && d.motion == BodyMotion::Dynamic) kind = BodyShape::ConvexHull;   // Jolt: no mesh vs mesh
+    JPH::RefConst<JPH::Shape> shape;
+    if (kind == BodyShape::ConvexHull) {
+        JPH::Array<JPH::Vec3> pts;
+        const size_t stride = std::max<size_t>(1, nv / 4000);   // the hull builder is O(n log n); thin dense meshes
+        for (size_t i = 0; i < nv; i += stride) pts.push_back(JPH::Vec3(static_cast<float>(d.verts[3 * i]),
+                                                                          static_cast<float>(d.verts[3 * i + 1]),
+                                                                          static_cast<float>(d.verts[3 * i + 2])));
+        shape = build(JPH::ConvexHullShapeSettings(pts, 0.01f));
+        if (!shape) kind = BodyShape::Box;   // flat or degenerate: a (thin) box
+    } else if (kind == BodyShape::Mesh) {
+        JPH::VertexList vl;
+        vl.reserve(nv);
+        for (size_t i = 0; i < nv; ++i)
+            vl.push_back(JPH::Float3(static_cast<float>(d.verts[3 * i]), static_cast<float>(d.verts[3 * i + 1]),
+                                     static_cast<float>(d.verts[3 * i + 2])));
+        JPH::IndexedTriangleList tl;
+        for (size_t t = 0; t + 2 < d.tris.size(); t += 3) {
+            const int a = d.tris[t], b = d.tris[t + 1], c = d.tris[t + 2];
+            if (a < 0 || b < 0 || c < 0 || static_cast<size_t>(std::max({a, b, c})) >= nv) continue;
+            tl.push_back(JPH::IndexedTriangle(static_cast<uint32_t>(a), static_cast<uint32_t>(b), static_cast<uint32_t>(c)));
+        }
+        if (!tl.empty()) shape = build(JPH::MeshShapeSettings(vl, tl));
+        if (!shape) kind = BodyShape::Box;
+    }
+    if (!shape) shape = primitive(kind, lo, hi);
+    if (!shape) throw std::runtime_error("could not build a collision shape");
+
+    const JPH::EMotionType motion = d.motion == BodyMotion::Static     ? JPH::EMotionType::Static
+                                    : d.motion == BodyMotion::Kinematic ? JPH::EMotionType::Kinematic
+                                                                        : JPH::EMotionType::Dynamic;
+    JPH::BodyCreationSettings s(shape, jr(d.position), jq(d.rotation), motion,
+                                d.motion == BodyMotion::Static ? layers::STATIC : layers::MOVING);
+    s.mFriction = static_cast<float>(std::max(d.friction, 0.0));
+    s.mRestitution = static_cast<float>(std::clamp(d.restitution, 0.0, 1.0));
+    s.mLinearDamping = static_cast<float>(std::max(d.linear_damping, 0.0));
+    s.mAngularDamping = static_cast<float>(std::max(d.angular_damping, 0.0));
+    if (d.motion == BodyMotion::Dynamic) {
+        s.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
+        s.mMassPropertiesOverride.mMass = static_cast<float>(std::max(d.mass, 1e-3));
+        s.mMotionQuality = JPH::EMotionQuality::LinearCast;   // fast small things do not tunnel
+        s.mLinearVelocity = jv(d.linear_velocity);
+        s.mAngularVelocity = jv(d.angular_velocity);
+    }
+    s.mAllowSleeping = true;
+    JPH::BodyInterface& bi = impl_->system.GetBodyInterface();
+    const bool wake = d.motion != BodyMotion::Static && !d.start_asleep;
+    const JPH::BodyID id = bi.CreateAndAddBody(s, wake ? JPH::EActivation::Activate : JPH::EActivation::DontActivate);
+    if (id.IsInvalid()) throw std::runtime_error("too many rigid bodies");
+    const int index = static_cast<int>(impl_->bodies.size());
+    impl_->bodies.push_back(id);
+    impl_->index_of[id.GetIndexAndSequenceNumber()] = index;
+    return index;
+}
+
+int PhysicsWorld::body_count() const { return static_cast<int>(impl_->bodies.size()); }
+
+void PhysicsWorld::step(double dt, int substeps) {
+    if (dt <= 0) return;
+    impl_->system.OptimizeBroadPhase();
+    impl_->system.Update(static_cast<float>(dt), std::max(1, substeps), impl_->temp.get(), impl_->jobs.get());
+}
+
+std::vector<double> PhysicsWorld::transforms() const {
+    std::vector<double> out;
+    out.reserve(impl_->bodies.size() * 7);
+    const JPH::BodyInterface& bi = impl_->system.GetBodyInterface();
+    for (const JPH::BodyID& id : impl_->bodies) {
+        JPH::RVec3 p;
+        JPH::Quat q;
+        bi.GetPositionAndRotation(id, p, q);
+        out.insert(out.end(), {static_cast<double>(p.GetX()), static_cast<double>(p.GetY()), static_cast<double>(p.GetZ()),
+                               static_cast<double>(q.GetX()), static_cast<double>(q.GetY()), static_cast<double>(q.GetZ()),
+                               static_cast<double>(q.GetW())});
+    }
+    return out;
+}
+
+Vec3 PhysicsWorld::linear_velocity(int body) const { return ev(impl_->system.GetBodyInterface().GetLinearVelocity(impl_->id(body))); }
+Vec3 PhysicsWorld::angular_velocity(int body) const { return ev(impl_->system.GetBodyInterface().GetAngularVelocity(impl_->id(body))); }
+bool PhysicsWorld::is_active(int body) const { return impl_->system.GetBodyInterface().IsActive(impl_->id(body)); }
+
+void PhysicsWorld::move_kinematic(int body, const Vec3& position, const std::array<double, 4>& rotation, double dt) {
+    impl_->system.GetBodyInterface().MoveKinematic(impl_->id(body), jr(position), jq(rotation), static_cast<float>(std::max(dt, 1e-6)));
+}
+
+void PhysicsWorld::set_velocity(int body, const Vec3& linear, const Vec3& angular) {
+    JPH::BodyInterface& bi = impl_->system.GetBodyInterface();
+    bi.SetLinearAndAngularVelocity(impl_->id(body), jv(linear), jv(angular));
+    bi.ActivateBody(impl_->id(body));
+}
+
+void PhysicsWorld::add_impulse(int body, const Vec3& impulse, const Vec3& point) {
+    JPH::BodyInterface& bi = impl_->system.GetBodyInterface();
+    bi.AddImpulse(impl_->id(body), jv(impulse), jr(point));
+    bi.ActivateBody(impl_->id(body));
+}
+
+void PhysicsWorld::set_gravity(const Vec3& g) { impl_->system.SetGravity(jv(g)); }
+
+RayHit PhysicsWorld::raycast(const Vec3& origin, const Vec3& dir, double max_t) const {
+    RayHit out;
+    const double len = dir.length();
+    if (len <= 0 || max_t <= 0) return out;
+    const Vec3 d = dir * (1.0 / len);
+    JPH::RRayCast ray{jr(origin), jv(d * max_t)};
+    JPH::RayCastResult hit;
+    if (!impl_->system.GetNarrowPhaseQuery().CastRay(ray, hit)) return out;
+    auto it = impl_->index_of.find(hit.mBodyID.GetIndexAndSequenceNumber());
+    out.body = it == impl_->index_of.end() ? -1 : it->second;
+    out.t = hit.mFraction * max_t;
+    const JPH::RVec3 p = ray.GetPointOnRay(hit.mFraction);
+    out.position = Vec3(p.GetX(), p.GetY(), p.GetZ());
+    JPH::BodyLockRead lock(impl_->system.GetBodyLockInterface(), hit.mBodyID);
+    if (lock.Succeeded()) out.normal = ev(lock.GetBody().GetWorldSpaceSurfaceNormal(hit.mSubShapeID2, p));
+    return out;
+}
+
+}  // namespace easy3d

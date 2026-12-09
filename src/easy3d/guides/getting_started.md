@@ -66,6 +66,15 @@ material's Base Color through the UVs (brushes DRAW, SOFTEN; same blend modes). 
 (`paint_texture_new`: 1024 px PNG, UVs unwrapped if missing). `paint_texture_fill`, `paint_texture_sample`.
 The PNG is saved after each stroke; Material Preview shows it.
 
+## Rigid bodies
+`rigidbody.add` makes an object fall and collide (`type="ACTIVE"`) or stay put and only collide
+(`type="PASSIVE"`: floors, walls; `animated=true` makes it follow its keyframes and shove things).
+Pick `shape` BOX / SPHERE / CAPSULE for simple objects, CONVEX_HULL (default) for most, MESH for
+detailed passive scenery. The simulation runs from the first frame: `scene.frame_set` to a later
+frame, or `rigidbody.bake`, then `screenshot` to see where things landed. Change anything at the
+first frame and the simulation starts again. `rigidbody.apply` keeps the current pose as the new
+start (let a pile settle, then apply). `initial_velocity` throws an object.
+
 ## Things to know
 - Tools whose description says **NOT IMPLEMENTED YET** are placeholders. They only log a message.
 - Destructive tools (delete, bake all, open file) **ask the user** in the app first and may be

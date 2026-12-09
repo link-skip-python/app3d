@@ -341,7 +341,7 @@ def motion_slices(scene, view, width, height, base_items, samples):
     shutter = float(getattr(r, "motion_blur_shutter", 0.5))
     if not getattr(r, "use_motion_blur", False) or shutter <= 0.0:
         return None
-    if not any(anim.is_animated(o) for o in scene.objects):
+    if not anim.scene_moves(scene):
         return None
     n = max(1, min(MOTION_STEPS, int(samples)))
     cam = scene_camera(scene)
@@ -363,6 +363,8 @@ def motion_slices(scene, view, width, height, base_items, samples):
                         list(camera_view(cam, width, height)[0].m) if follow else None))
     finally:
         anim.restore(snap)
+        for ev in anim.EVALUATORS:   # simulation caches back to the current frame
+            ev.evaluate(scene, frame)
     return out
 
 
