@@ -2,7 +2,9 @@
 
 Working: pan (middle mouse), zoom (wheel), move nodes, connect sockets by
 dragging from an output to an input, Shift+A add node, X / Delete remove.
-TODO(impl): evaluation, frames/reroutes, node groups, input value widgets.
+The side panel edits the selected node's unlinked input values and settings. Geometry trees
+pick the node group from the header (groups are used by Geometry Nodes modifiers).
+TODO(impl): frames / reroutes, nested node groups.
 """
 
 import math
@@ -10,14 +12,14 @@ import math
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QBrush, QColor, QCursor, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
-    QComboBox, QGraphicsItem, QGraphicsPathItem, QGraphicsScene, QGraphicsView, QLabel,
-    QMenu, QPushButton, QVBoxLayout, QWidget,
+    QComboBox, QFormLayout, QGraphicsItem, QGraphicsPathItem, QGraphicsScene, QGraphicsView, QHBoxLayout,
+    QLabel, QMenu, QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
 from ...core import events
 from ...materials.nodes import CATEGORY_COLORS, NODE_TYPES, SOCKET_COLORS, TREE_TYPES
 from .. import theme
-from ..widgets import EditorHeader
+from ..widgets import ColorButton, EditorHeader, FloatField, Vec3Field
 
 def _kv(k):
     return k.value if hasattr(k, "value") else int(k)
@@ -228,6 +230,14 @@ class NodeEditor(QWidget):
             self.type_combo.addItem(label, tid)
         self.type_combo.currentIndexChanged.connect(lambda *_: self.load())
         h.add(self.type_combo)
+        self.group_combo = QComboBox()
+        self.group_combo.setToolTip("Geometry Nodes group")
+        self.group_combo.activated.connect(lambda *_: self.load())
+        h.add(self.group_combo)
+        newg = QPushButton("New Group")
+        newg.clicked.connect(self._new_group)
+        self.new_group_btn = newg
+        h.add(newg)
         self.info = QLabel()
         h.add(self.info)
         h.add_stretch()
@@ -239,9 +249,21 @@ class NodeEditor(QWidget):
         self.scene = NodeScene()
         self.view = NodeView(self)
         self.view.setScene(self.scene)
-        lay.addWidget(self.view, 1)
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+        body.addWidget(self.view, 1)
+        self.side = QScrollArea()
+        self.side.setWidgetResizable(True)
+        self.side.setFixedWidth(250)
+        body.addWidget(self.side)
+        lay.addLayout(body, 1)
+        self.scene.selectionChanged.connect(self._fill_side)
         for topic in ("selection", "material"):
             events.subscribe(topic, lambda *_: self.load() if self.tree_type == "SHADER" else None)
+        for topic in ("nodes", "scene"):
+            events.subscribe(topic, lambda *_: self._external_change())
+        self._own_edit = False
         self.load()
 
     @property
@@ -255,10 +277,54 @@ class NodeEditor(QWidget):
             if mat is None:
                 return None, "No active material - add one in Properties ▸ Material"
             return mat.node_tree, f"Material: {mat.name}"
-        tree = self.ctx.scene.node_trees.get(self.tree_type)
+        key = self.tree_type
+        if key == "GEOMETRY":
+            key = self.group_combo.currentData() or "GEOMETRY"
+        tree = self.ctx.scene.node_trees.get(key)
         return tree, (tree.name if tree else "")
 
+    def _fill_groups(self):
+        geo = self.tree_type == "GEOMETRY"
+        self.group_combo.setVisible(geo)
+        self.new_group_btn.setVisible(geo)
+        if not geo:
+            return
+        current = self.group_combo.currentData() or "GEOMETRY"
+        self.group_combo.blockSignals(True)
+        self.group_combo.clear()
+        for key, t in self.ctx.scene.node_trees.items():
+            if t.tree_type == "GEOMETRY":
+                self.group_combo.addItem(t.name if key == t.name else f"{t.name} ({key})", key)
+        i = self.group_combo.findData(current)
+        self.group_combo.setCurrentIndex(max(0, i))
+        self.group_combo.blockSignals(False)
+
+    def _new_group(self):
+        from ...core import operators
+        n = 1
+        while f"Geometry Nodes.{n:03d}" in self.ctx.scene.node_trees:
+            n += 1
+        name = f"Geometry Nodes.{n:03d}"
+        operators.call("node.group_new", name=name)
+        self._fill_groups()
+        self.group_combo.setCurrentIndex(self.group_combo.findData(name))
+        self.load()
+
+    def _external_change(self):
+        if not self._own_edit:
+            self.load()
+
+    def edited(self):
+        """The tree changed here: re-evaluate whatever uses it."""
+        self._own_edit = True
+        try:
+            events.emit("nodes")
+            events.emit("redraw")
+        finally:
+            self._own_edit = False
+
     def load(self):
+        self._fill_groups()
         self.scene.clear()
         self.items, self.link_items = {}, []
         self.tree, info = self._resolve_tree()
@@ -271,6 +337,7 @@ class NodeEditor(QWidget):
             self.items[node.id] = item
         self.update_links()
         self.frame_all()
+        self._fill_side()
 
     def frame_all(self):
         rect = self.scene.itemsBoundingRect().adjusted(-200, -150, 200, 150)
@@ -297,12 +364,16 @@ class NodeEditor(QWidget):
     def connect(self, from_item, from_idx, to_item, to_idx):
         self.tree.link(from_item.node, from_idx, to_item.node, to_idx)
         self.update_links()
+        self._fill_side()
+        self.edited()
 
     def disconnect_input(self, item, idx):
         for link in list(self.tree.links):
             if link.to_node is item.node and link.to_socket == idx:
                 self.tree.unlink(link)
         self.update_links()
+        self._fill_side()
+        self.edited()
 
     def add_node_menu(self, scene_pos):
         m = QMenu(self)
@@ -324,6 +395,7 @@ class NodeEditor(QWidget):
         item = NodeItem(node, self)
         self.scene.addItem(item)
         self.items[node.id] = item
+        self.edited()
 
     def delete_selected(self):
         for item in self.scene.selectedItems():
@@ -332,3 +404,98 @@ class NodeEditor(QWidget):
                 self.items.pop(item.node.id, None)
                 self.scene.removeItem(item)
         self.update_links()
+        self.edited()
+
+    # -- side panel: the selected node's values -----------------------------------------------
+    def _selected_node(self):
+        sel = [i for i in self.scene.selectedItems() if isinstance(i, NodeItem)]
+        return sel[0].node if len(sel) == 1 else None
+
+    def _fill_side(self):
+        page = QWidget()
+        form = QFormLayout(page)
+        form.setContentsMargins(8, 8, 8, 8)
+        node = self._selected_node() if self.tree is not None else None
+        self.side_fields = {}
+        if node is None:
+            form.addRow(QLabel("Select one node to edit its values."))
+            self.side.setWidget(page)
+            return
+        form.addRow(QLabel(f"<b>{node.type.label}</b>"))
+        linked = {l.to_socket for l in self.tree.links if l.to_node is node}
+        seen = {}
+        for i, (name, kind) in enumerate(node.type.inputs):
+            nth = seen.get(name, 0)
+            seen[name] = nth + 1
+            if i in linked or kind not in ("float", "vector", "color"):
+                continue
+            key = name if nth == 0 else f"{name}.{nth}"
+            w = self._value_widget(node, key, name, kind)
+            if w is not None:
+                form.addRow(key, w)
+                self.side_fields[key] = w
+        for key, choices in self._settings(node).items():
+            w = self._setting_widget(node, key, choices)
+            form.addRow(key.replace("_", " ").title(), w)
+            self.side_fields[key] = w
+        self.side.setWidget(page)
+
+    def _default(self, node, name):
+        if self.tree_type == "GEOMETRY":
+            from ...core import geonodes
+            d = geonodes.DEFAULTS.get(node.type.idname, {}).get(name)
+            return tuple(d) if d is not None and not isinstance(d, (int, float)) else d
+        if self.tree_type == "SHADER":
+            from ...materials.compiler import DEFAULTS
+            return DEFAULTS.get(node.type.idname, {}).get(name)
+        return None
+
+    def _value_widget(self, node, key, name, kind):
+        v = node.values.get(key)
+        if v is None:
+            v = self._default(node, name)
+        if kind == "float":
+            w = FloatField(float(v if isinstance(v, (int, float)) else 0.0))
+            w.valueChanged.connect(lambda x, k=key: self._set_value(node, k, float(x)))
+        elif kind == "vector":
+            vv = tuple(v)[:3] if isinstance(v, (list, tuple)) and len(v) >= 3 else (0.0, 0.0, 0.0)
+            w = Vec3Field(vv)
+            w.valueChanged.connect(lambda x, k=key: self._set_value(node, k, list(x)))
+        else:
+            vv = tuple(v)[:3] if isinstance(v, (list, tuple)) and len(v) >= 3 else (0.8, 0.8, 0.8)
+            w = ColorButton(vv)
+            w.colorChanged.connect(lambda x, k=key: self._set_value(node, k, list(x)))
+        return w
+
+    def _settings(self, node):
+        if self.tree_type == "GEOMETRY":
+            from ...core import geonodes
+            return geonodes.SETTINGS.get(node.type.idname, {})
+        if self.tree_type == "SHADER" and node.type.idname in ("math", "vector_math"):
+            from ...materials import compiler
+            ops = compiler.MATH_OPS if node.type.idname == "math" else compiler.VECTOR_OPS
+            return {"operation": list(ops)}
+        return {}
+
+    def _setting_widget(self, node, key, choices):
+        if key == "object":
+            w = QComboBox()
+            w.addItems([""] + [o.name for o in self.ctx.scene.objects])
+            w.setCurrentText(str(node.values.get(key, "")))
+            w.currentTextChanged.connect(lambda x: self._set_value(node, key, x))
+        elif isinstance(choices, list):
+            w = QComboBox()
+            w.addItems(choices)
+            w.setCurrentText(str(node.values.get(key, choices[0])))
+            w.currentTextChanged.connect(lambda x: self._set_value(node, key, x))
+        else:
+            w = FloatField(float(node.values.get(key, choices or 0.0)))
+            w.valueChanged.connect(lambda x: self._set_value(node, key, float(x)))
+        return w
+
+    def _set_value(self, node, key, value):
+        node.values[key] = value
+        item = self.items.get(node.id)
+        if item is not None:
+            item.update()
+        self.edited()

@@ -34,6 +34,21 @@ Key a value directly, without moving the object first:
 `props.<name>` (e.g. `props.power` on lights, `props.lens` on cameras). Keys ease in and out (BEZIER)
 unless you pass `interpolation="LINEAR"` or `"CONSTANT"`. `scene_frame_set` shows any frame.
 
+## Modifiers and Geometry Nodes
+Modifiers change what is rendered without touching the mesh:
+`object_modifier_add(object="Cube", type="SUBSURF", settings={"levels": 2})`. Types: SUBSURF, MIRROR,
+ARRAY, SOLIDIFY, BEVEL, BOOLEAN (`{"object": "Cutter"}`, follows the cutter live), SMOOTH, WELD,
+TRIANGULATE, DISPLACE, NODES. `object_modifier_list` shows the stack and the result's size;
+`object_modifier_apply` bakes one in.
+
+Geometry Nodes: `node_group_new(name="Scatter")` makes Group Input -> Group Output. Add nodes with
+`node_add(tree="Scatter", node="distribute_points", values={"Density": 20})` (returns the id), wire
+them with `node_link(tree=..., from_node=id, from_socket="Points", to_node=id, to_socket="Points")`
+(Join Geometry has four "Geometry" inputs: pick one with `to_index`), then
+`object_modifier_add(type="NODES", settings={"group": "Scatter"})`. `node_tree` describes a tree;
+`node_evaluate` reports the result's size and bounds. Position, Normal, Index, Random Value and
+Noise Texture are fields, evaluated per vertex / point by the node they feed. Rotations are degrees.
+
 ## Things to know
 - Tools whose description says **NOT IMPLEMENTED YET** are placeholders. They only log a message.
 - Destructive tools (delete, bake all, open file) **ask the user** in the app first and may be

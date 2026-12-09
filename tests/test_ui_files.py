@@ -193,3 +193,24 @@ def test_modifier_page(ctx, win):
     assert len(modifiers.evaluated(cube).faces) == 6 * 4 ** 3
     props._mod_op("object.modifier_apply", cube, modifier=0)
     assert cube.modifiers == [] and len(cube.data.faces) == 384
+
+
+def test_node_editor_edits_geometry_nodes(ctx, win):
+    from easy3d.core import editmesh as em
+    from easy3d.core import modifiers
+    from easy3d.ui.editors.node_editor import NodeEditor
+    from easy3d.ui.widgets import Vec3Field
+    ed = NodeEditor(ctx)
+    cube = operators.call("object.add", kind="CUBE")
+    operators.call("object.modifier_add", type="NODES")
+    ed.type_combo.setCurrentIndex(ed.type_combo.findData("GEOMETRY"))
+    ed.load()
+    assert ed.tree is ctx.scene.node_trees["GEOMETRY"]
+    tf = next(i for i in ed.items.values() if i.node.type.idname == "transform")
+    tf.setSelected(True)
+    scale = ed.side_fields["Scale"]
+    assert isinstance(scale, Vec3Field)
+    scale.fields[2].setValue(2.0)
+    assert em.volume(modifiers.evaluated(cube)) == pytest.approx(16)
+    ed._new_group()
+    assert ed.tree.name.startswith("Geometry Nodes.") and ed.group_combo.isVisibleTo(ed)

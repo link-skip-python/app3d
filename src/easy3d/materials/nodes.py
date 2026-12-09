@@ -1,7 +1,7 @@
 """Node tree data model shared by the Shader, Geometry, Sound and Compositor editors.
 
-Shader trees are compiled for the path tracer by materials/compiler.py. Still stubs:
-    TODO(impl): geometry nodes evaluator
+Shader trees are compiled for the path tracer by materials/compiler.py; geometry trees are
+evaluated by core/geonodes.py (the Geometry Nodes modifier). Still stubs:
     TODO(impl): sound node graph -> audio.synth
 """
 
@@ -37,6 +37,11 @@ CATEGORY_COLORS = {
     "Converter": "#246283",
     "Geometry": "#1a6d5a",
     "Audio": "#7a2d5a",
+    "Mesh": "#1a6d5a",
+    "Mesh Primitives": "#1a6d5a",
+    "Point": "#1a6d5a",
+    "Instances": "#1a6d5a",
+    "Utilities": "#246283",
 }
 
 
@@ -133,10 +138,63 @@ _nt("SHADER", "material_output", "Material Output", "Output", [("Surface", "shad
 _nt("GEOMETRY", "group_input", "Group Input", "Input", [], [("Geometry", "geometry")])
 _nt("GEOMETRY", "group_output", "Group Output", "Output", [("Geometry", "geometry")], [])
 _nt("GEOMETRY", "transform", "Transform Geometry", "Geometry", [("Geometry", "geometry"), ("Translation", "vector"), ("Rotation", "vector"), ("Scale", "vector")], [("Geometry", "geometry")])
-_nt("GEOMETRY", "set_position", "Set Position", "Geometry", [("Geometry", "geometry"), ("Position", "vector"), ("Offset", "vector")], [("Geometry", "geometry")])
+_nt("GEOMETRY", "set_position", "Set Position", "Geometry", [("Geometry", "geometry"), ("Position", "vector"), ("Offset", "vector"), ("Selection", "float")], [("Geometry", "geometry")])
 _nt("GEOMETRY", "subdivide", "Subdivide Mesh", "Geometry", [("Mesh", "geometry"), ("Level", "float")], [("Mesh", "geometry")])
-_nt("GEOMETRY", "instance_on_points", "Instance on Points", "Geometry", [("Points", "geometry"), ("Instance", "geometry")], [("Instances", "geometry")])
-_nt("GEOMETRY", "distribute_points", "Distribute Points on Faces", "Geometry", [("Mesh", "geometry"), ("Density", "float")], [("Points", "geometry")])
+_nt("GEOMETRY", "instance_on_points", "Instance on Points", "Instances",
+    [("Points", "geometry"), ("Instance", "geometry"), ("Selection", "float"), ("Rotation", "vector"), ("Scale", "vector")],
+    [("Instances", "geometry")])
+_nt("GEOMETRY", "distribute_points", "Distribute Points on Faces", "Point",
+    [("Mesh", "geometry"), ("Density", "float"), ("Seed", "float"), ("Selection", "float")],
+    [("Points", "geometry"), ("Normal", "vector"), ("Rotation", "vector")])
+# inputs
+_nt("GEOMETRY", "object_info", "Object Info", "Input", [], [("Geometry", "geometry"), ("Location", "vector"), ("Rotation", "vector"), ("Scale", "vector")])
+_nt("GEOMETRY", "position", "Position", "Input", [], [("Position", "vector")])
+_nt("GEOMETRY", "normal", "Normal", "Input", [], [("Normal", "vector")])
+_nt("GEOMETRY", "index", "Index", "Input", [], [("Index", "float")])
+_nt("GEOMETRY", "value", "Value", "Input", [], [("Value", "float")])
+_nt("GEOMETRY", "scene_time", "Scene Time", "Input", [], [("Seconds", "float"), ("Frame", "float")])
+_nt("GEOMETRY", "random_value", "Random Value", "Input", [("Min", "float"), ("Max", "float"), ("Seed", "float")],
+    [("Value", "float"), ("Vector", "vector")])
+# mesh primitives
+_nt("GEOMETRY", "mesh_cube", "Cube", "Mesh Primitives", [("Size", "vector")], [("Mesh", "geometry")])
+_nt("GEOMETRY", "mesh_grid", "Grid", "Mesh Primitives",
+    [("Size X", "float"), ("Size Y", "float"), ("Vertices X", "float"), ("Vertices Y", "float")], [("Mesh", "geometry")])
+_nt("GEOMETRY", "mesh_uv_sphere", "UV Sphere", "Mesh Primitives", [("Segments", "float"), ("Rings", "float"), ("Radius", "float")], [("Mesh", "geometry")])
+_nt("GEOMETRY", "mesh_ico_sphere", "Ico Sphere", "Mesh Primitives", [("Radius", "float"), ("Subdivisions", "float")], [("Mesh", "geometry")])
+_nt("GEOMETRY", "mesh_cylinder", "Cylinder", "Mesh Primitives", [("Vertices", "float"), ("Radius", "float"), ("Depth", "float")], [("Mesh", "geometry")])
+_nt("GEOMETRY", "mesh_cone", "Cone", "Mesh Primitives", [("Vertices", "float"), ("Radius", "float"), ("Depth", "float")], [("Mesh", "geometry")])
+_nt("GEOMETRY", "mesh_torus", "Torus", "Mesh Primitives", [("Major Radius", "float"), ("Minor Radius", "float")], [("Mesh", "geometry")])
+_nt("GEOMETRY", "mesh_line", "Mesh Line", "Mesh Primitives", [("Count", "float"), ("Start", "vector"), ("Offset", "vector")], [("Mesh", "geometry")])
+_nt("GEOMETRY", "mesh_circle", "Mesh Circle", "Mesh Primitives", [("Vertices", "float"), ("Radius", "float")], [("Mesh", "geometry")])
+# geometry operations
+_nt("GEOMETRY", "join_geometry", "Join Geometry", "Geometry",
+    [("Geometry", "geometry"), ("Geometry", "geometry"), ("Geometry", "geometry"), ("Geometry", "geometry")], [("Geometry", "geometry")])
+_nt("GEOMETRY", "realize_instances", "Realize Instances", "Instances", [("Geometry", "geometry")], [("Geometry", "geometry")])
+_nt("GEOMETRY", "delete_geometry", "Delete Geometry", "Geometry", [("Geometry", "geometry"), ("Selection", "float")], [("Geometry", "geometry")])
+_nt("GEOMETRY", "extrude_mesh", "Extrude Mesh", "Mesh",
+    [("Mesh", "geometry"), ("Selection", "float"), ("Offset Scale", "float")], [("Mesh", "geometry"), ("Top", "float"), ("Side", "float")])
+_nt("GEOMETRY", "mesh_to_points", "Mesh to Points", "Point", [("Mesh", "geometry"), ("Selection", "float")], [("Points", "geometry")])
+_nt("GEOMETRY", "merge_by_distance", "Merge by Distance", "Geometry", [("Geometry", "geometry"), ("Distance", "float")], [("Geometry", "geometry")])
+_nt("GEOMETRY", "triangulate", "Triangulate", "Mesh", [("Mesh", "geometry")], [("Mesh", "geometry")])
+_nt("GEOMETRY", "flip_faces", "Flip Faces", "Mesh", [("Mesh", "geometry")], [("Mesh", "geometry")])
+_nt("GEOMETRY", "subdivision_surface", "Subdivision Surface", "Mesh", [("Mesh", "geometry"), ("Level", "float")], [("Mesh", "geometry")])
+_nt("GEOMETRY", "mesh_boolean", "Mesh Boolean", "Mesh", [("Mesh A", "geometry"), ("Mesh B", "geometry")], [("Mesh", "geometry")])
+_nt("GEOMETRY", "bounding_box", "Bounding Box", "Geometry", [("Geometry", "geometry")], [("Bounding Box", "geometry"), ("Min", "vector"), ("Max", "vector")])
+_nt("GEOMETRY", "set_shade_smooth", "Set Shade Smooth", "Mesh", [("Geometry", "geometry"), ("Angle", "float")], [("Geometry", "geometry")])
+_nt("GEOMETRY", "switch", "Switch", "Utilities", [("Switch", "float"), ("False", "geometry"), ("True", "geometry")], [("Output", "geometry")])
+# utilities (fields)
+_nt("GEOMETRY", "math", "Math", "Utilities", [("Value", "float"), ("Value", "float"), ("Value", "float")], [("Value", "float")])
+_nt("GEOMETRY", "vector_math", "Vector Math", "Utilities", [("Vector", "vector"), ("Vector", "vector"), ("Scale", "float")],
+    [("Vector", "vector"), ("Value", "float")])
+_nt("GEOMETRY", "combine_xyz", "Combine XYZ", "Utilities", [("X", "float"), ("Y", "float"), ("Z", "float")], [("Vector", "vector")])
+_nt("GEOMETRY", "separate_xyz", "Separate XYZ", "Utilities", [("Vector", "vector")], [("X", "float"), ("Y", "float"), ("Z", "float")])
+_nt("GEOMETRY", "map_range", "Map Range", "Utilities",
+    [("Value", "float"), ("From Min", "float"), ("From Max", "float"), ("To Min", "float"), ("To Max", "float")], [("Result", "float")])
+_nt("GEOMETRY", "clamp", "Clamp", "Utilities", [("Value", "float"), ("Min", "float"), ("Max", "float")], [("Result", "float")])
+_nt("GEOMETRY", "compare", "Compare", "Utilities", [("A", "float"), ("B", "float")], [("Result", "float")])
+_nt("GEOMETRY", "noise_texture", "Noise Texture", "Texture",
+    [("Vector", "vector"), ("Scale", "float"), ("Detail", "float"), ("Roughness", "float")], [("Fac", "float"), ("Color", "vector")])
+_nt("GEOMETRY", "align_euler_to_vector", "Align Euler to Vector", "Utilities", [("Vector", "vector")], [("Rotation", "vector")])
 
 # -- Sound nodes (feed the SFX synth) ---------------------------------------
 _nt("SOUND", "oscillator", "Oscillator", "Audio", [("Frequency", "float"), ("Amplitude", "float")], [("Audio", "audio")])

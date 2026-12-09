@@ -61,6 +61,11 @@ def _signature(obj, scene, render):
             if other is not None and isinstance(other.data, Mesh):
                 parts.append((id(other.data), other.data.version, tuple(other.matrix_world().m),
                               tuple(obj.matrix_world().m)))
+        if m.get("type") == "NODES" and scene is not None:
+            tree = scene.node_trees.get(m.get("group") or "GEOMETRY")
+            if tree is not None:
+                from . import geonodes
+                parts.append((_freeze(tree.to_dict()), geonodes.dependencies(tree, scene, obj)))
     return tuple(parts)
 
 
@@ -419,3 +424,13 @@ def displace(mesh, s, obj, scene):
         verts.append(v + n * (d * k))
     out.verts = verts
     return out
+
+
+@modifier("NODES", "Geometry Nodes", group="GEOMETRY")
+def nodes(mesh, s, obj, scene):
+    """Run a geometry node tree (a key of scene.node_trees) on the mesh."""
+    from . import geonodes
+    tree = scene.node_trees.get(s.get("group") or "GEOMETRY") if scene is not None else None
+    if tree is None or tree.tree_type != "GEOMETRY":
+        raise ValueError(f"No geometry node group {s.get('group')!r}")
+    return geonodes.evaluate_tree(tree, mesh, obj, scene)
