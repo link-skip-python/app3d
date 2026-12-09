@@ -166,3 +166,21 @@ def unwrap(mesh, padding=2, resolution=1024):
 
 
 __all__ = ["available", "boolean", "unwrap", "object_matrix_to", "Mat4"]
+
+
+def voxel_remesh(mesh, voxel_size):
+    """Rebuild a closed mesh as an even triangle mesh with edges about `voxel_size` long (UVs are
+    dropped: the surface is new). Returns the new face count."""
+    if not (HAS_NATIVE and hasattr(core, "voxel_remesh")):
+        raise RuntimeError("voxel remesh needs the native core (easy3d._core)")
+    verts, faces, _ = _input(mesh)
+    r = core.voxel_remesh(verts, faces, float(voxel_size))
+    v = r["verts"]
+    t = r["tris"]
+    from . import editmesh as em
+    from .mathutils import Vec3
+    em._set(mesh, [Vec3(v[i], v[i + 1], v[i + 2]) for i in range(0, len(v), 3)],
+            [(t[i], t[i + 1], t[i + 2]) for i in range(0, len(t), 3)], None, compact=False)
+    mesh.uvs = None
+    mesh.selected_verts, mesh.selected_faces = set(), set()
+    return len(mesh.faces)

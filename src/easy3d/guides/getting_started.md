@@ -49,6 +49,12 @@ them with `node_link(tree=..., from_node=id, from_socket="Points", to_node=id, t
 `node_evaluate` reports the result's size and bounds. Position, Normal, Index, Random Value and
 Noise Texture are fields, evaluated per vertex / point by the node they feed. Rotations are degrees.
 
+## Sculpting
+Give the mesh vertices first: `sculpt_remesh(object="Sphere", voxel_size=0.03)` (closed meshes).
+Then `sculpt_stroke(object=..., brush="DRAW", points=[[x, y, z], ...], radius=0.2, strength=0.5)`;
+points are world space and snap to the surface. `sculpt_raycast` finds surface points. GRAB and
+SNAKE_HOOK drag from the first point along the rest. X symmetry is on unless `symmetry=[false,false,false]`.
+
 ## Things to know
 - Tools whose description says **NOT IMPLEMENTED YET** are placeholders. They only log a message.
 - Destructive tools (delete, bake all, open file) **ask the user** in the app first and may be

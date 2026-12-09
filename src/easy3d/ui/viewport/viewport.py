@@ -50,6 +50,10 @@ _SPECIAL_KEYS = {
     _key_value(Qt.Key.Key_Delete): "Delete",
     _key_value(Qt.Key.Key_Home): "Home",
     _key_value(Qt.Key.Key_Period): ".",
+    _key_value(Qt.Key.Key_BracketLeft): "[",
+    _key_value(Qt.Key.Key_BracketRight): "]",
+    _key_value(Qt.Key.Key_BraceLeft): "[",       # Shift+[ arrives as { on most layouts
+    _key_value(Qt.Key.Key_BraceRight): "]",
 }
 
 
@@ -107,6 +111,8 @@ class Viewport(QWidget):
         self._moved = False
         self._box = None            # (QPointF start, QPointF end)
         self._stroke_logged = False
+        self._sculpt = None         # (Stroke, object, inverse matrix, anchor (world), view forward)
+        self._hover = None
 
         self._V = Mat4()
         self._P = Mat4()
@@ -256,6 +262,12 @@ class Viewport(QWidget):
             self._draw_gizmo(p)
         self._draw_nav_gizmo(p)
         self._draw_hud(p)
+        if self.ctx.mode == "SCULPT" and self._hover is not None:
+            from ...core import sculpt
+            rad = sculpt.settings["radius_px"]
+            p.setPen(QPen(QColor(255, 255, 255, 170), 1.5))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(self._hover, rad, rad)
         if self._box:
             r = QRectF(self._box[0], self._box[1]).normalized()
             p.setPen(QPen(QColor(255, 255, 255, 200), 1, Qt.PenStyle.DashLine))
@@ -580,7 +592,9 @@ class Viewport(QWidget):
                 lines.append("Rendered: path tracer needs a GPU with ray tracing - showing a raster preview")
             else:
                 lines.append(f"Rendered: {eng.label} preview")
-        if self.ctx.mode in ("SCULPT", "VERTEX_PAINT", "WEIGHT_PAINT", "TEXTURE_PAINT"):
+        if self.ctx.mode == "SCULPT":
+            lines.append("Sculpt: drag on the mesh - Ctrl inverts, Shift smooths, [ ] radius, Shift [ ] strength")
+        elif self.ctx.mode in ("VERTEX_PAINT", "WEIGHT_PAINT", "TEXTURE_PAINT"):
             lines.append("Brush tools are placeholders")
         for i, text in enumerate(lines):
             p.drawText(QPointF(14, 22 + i * 18), text)
@@ -634,13 +648,23 @@ class Viewport(QWidget):
                 self._start_modal(self._gizmo_kind(), pos, axis, release_confirms=True)
                 self._button = None
                 return
-            if self.ctx.mode in ("SCULPT", "VERTEX_PAINT", "WEIGHT_PAINT", "TEXTURE_PAINT"):
+            if self.ctx.mode == "SCULPT":
+                self._sculpt_begin(pos, shift, ctrl)
+            elif self.ctx.mode in ("VERTEX_PAINT", "WEIGHT_PAINT", "TEXTURE_PAINT"):
                 label = dict((t[0], t[2]) for t in TOOLS[self.ctx.mode]).get(self.ctx.tool, self.ctx.tool)
-                not_implemented(f"{label} brush stroke")   # TODO(impl): brush engine
+                not_implemented(f"{label} brush stroke")   # TODO(impl): paint brushes
                 self._stroke_logged = True
 
     def mouseMoveEvent(self, e):
         pos = e.position()
+        if self.ctx.mode == "SCULPT":
+            self._hover = QPointF(pos)
+            if self._sculpt is not None:
+                self._sculpt_move(pos)
+                self._last = pos
+                return
+            if self._last is None:
+                self.update()     # the brush circle follows the cursor
         if self.knife is not None:
             self.update()
             return
@@ -676,7 +700,11 @@ class Viewport(QWidget):
                 self._finish_modal(True)
             return
         shift = bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier)
-        if btn == Qt.MouseButton.LeftButton and self._button == Qt.MouseButton.LeftButton:
+        if self._sculpt is not None and btn == Qt.MouseButton.LeftButton:
+            obj = self._sculpt[1]
+            self._sculpt = None
+            events.emit("geometry", obj)
+        elif btn == Qt.MouseButton.LeftButton and self._button == Qt.MouseButton.LeftButton:
             if self._box:
                 self._box_select(QRectF(self._box[0], self._box[1]).normalized(), shift)
             elif not self._moved and self.ctx.mode in ("OBJECT", "EDIT", "POSE"):
@@ -816,6 +844,53 @@ class Viewport(QWidget):
         undo.stack.checkpoint("Knife")
         log.info(f"Knife: {len(mesh.faces) - before} new faces")
         events.emit("redraw")
+
+    # -- sculpting ------------------------------------------------------------------------------
+    def _sculpt_begin(self, pos, shift, ctrl):
+        from ...core import sculpt
+        obj = self.ctx.scene.active
+        if obj is None or not isinstance(obj.data, Mesh):
+            events.emit("status", "Sculpt: select a mesh object")
+            return False
+        if not sculpt.available():
+            log.warn("Sculpting needs the native core")
+            return False
+        mw = obj.matrix_world()
+        inv = mw.inverted()
+        o, d = self._screen_ray(pos)
+        hit = sculpt.raycast(obj.data, inv.transform3(o), inv.transform_dir(d))
+        if hit is None:
+            return False
+        f, _, _ = self.cam.basis()
+        anchor = mw.transform3(Vec3(*hit["position"]))
+        depth = (anchor - self.cam.eye()).dot(f)
+        scale = max(1e-9, (abs(obj.scale[0]) + abs(obj.scale[1]) + abs(obj.scale[2])) / 3.0)
+        radius = sculpt.settings["radius_px"] * self.cam.world_per_pixel(depth, self.height()) / scale
+        brush = "SMOOTH" if shift else sculpt.TOOL_BRUSH.get(self.ctx.tool, "DRAW")
+        stroke = sculpt.Stroke(obj.data, brush, radius, sculpt.settings["strength"], invert=ctrl,
+                               symmetry=sculpt.settings["symmetry"], spacing=sculpt.settings["spacing"])
+        stroke.add(hit["position"])
+        self._sculpt = (stroke, obj, inv, anchor, f)
+        self._button = None
+        self.update()
+        return True
+
+    def _sculpt_move(self, pos):
+        stroke, obj, inv, anchor, f = self._sculpt
+        o, d = self._screen_ray(pos)
+        if stroke.brush in ("GRAB", "SNAKE_HOOK"):
+            denom = d.dot(f)
+            if abs(denom) < 1e-9:
+                return
+            local = inv.transform3(o + d * ((anchor - o).dot(f) / denom))
+        else:
+            from ...core import sculpt
+            hit = sculpt.raycast(obj.data, inv.transform3(o), inv.transform_dir(d))
+            if hit is None:
+                return
+            local = hit["position"]
+        stroke.add(local)
+        self.update()
 
     def _screen_ray(self, q):
         """(origin, direction) of the view ray through screen point q (world space)."""
@@ -972,6 +1047,16 @@ class Viewport(QWidget):
         elif action == "knife_start":
             self.knife = []
             events.emit("status", "Knife: click points • Enter cut • Esc cancel")
+        elif action.startswith("brush:"):      # [ ] radius, Shift [ ] strength
+            from ...core import sculpt
+            what = action.split(":", 1)[1]
+            st = sculpt.settings
+            if what in ("smaller", "bigger"):
+                st["radius_px"] = max(2.0, min(800.0, st["radius_px"] * (0.8 if what == "smaller" else 1.25)))
+            else:
+                st["strength"] = max(0.0, min(1.0, st["strength"] + (-0.1 if what == "weaker" else 0.1)))
+            events.emit("status", f"Brush radius {st['radius_px']:.0f} px, strength {st['strength']:.2f}")
+            events.emit("tool")
         elif action in ("edit_select_all", "edit_deselect_all"):
             obj = scene.active
             if obj is not None and isinstance(obj.data, Mesh):

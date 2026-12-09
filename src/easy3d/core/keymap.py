@@ -75,7 +75,8 @@ VIEWPORT_KEYMAP = {
         "X": "op:mesh.delete",
         "Shift+N": "op:mesh.normals_recalc",
     },
-    "SCULPT": {"Ctrl+R": "op:sculpt.remesh"},
+    "SCULPT": {"Ctrl+R": "op:sculpt.remesh", "[": "brush:smaller", "]": "brush:bigger",
+               "Shift+[": "brush:weaker", "Shift+]": "brush:stronger"},
     "POSE": {"Shift+I": "op:pose.ik_add", "Alt+G": "op:pose.rest"},
 }
 

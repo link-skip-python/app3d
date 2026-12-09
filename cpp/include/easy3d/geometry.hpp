@@ -40,4 +40,9 @@ struct UnwrapResult {
 // Charts + packing (xatlas). `padding` in texels, `resolution` 0 = automatic.
 UnwrapResult uv_unwrap(const PolyMesh& m, int padding = 2, int resolution = 1024);
 
+// Voxel remesh: the solid enclosed by a closed mesh, rebuilt as an even triangle mesh with edges
+// about `voxel` long (signed distance on a grid, meshed by Manifold's level set). Result: verts and
+// tris of a BooleanResult (no UVs). Throws if the grid would be too large.
+BooleanResult voxel_remesh(const PolyMesh& m, double voxel, double adaptivity = 0.0);
+
 }  // namespace easy3d

@@ -15,6 +15,7 @@
 #include "easy3d/math.hpp"
 #include "easy3d/mesh.hpp"
 #include "easy3d/render_engine.hpp"
+#include "easy3d/sculpt.hpp"
 #include "easy3d/solvers.hpp"
 #include "easy3d/vk_viewport.hpp"
 
@@ -274,6 +275,73 @@ PYBIND11_MODULE(_core, m) {
         },
         py::arg("verts"), py::arg("faces"), py::arg("padding") = 2, py::arg("resolution") = 1024,
         "Charts and packing (xatlas): {uvs (flat uv per corner), charts, width, height}.");
+
+    m.def(
+        "voxel_remesh",
+        [to_poly](const std::vector<std::array<double, 3>>& verts, const std::vector<std::vector<int>>& faces, double voxel) {
+            PolyMesh p = to_poly(verts, faces, py::none());
+            BooleanResult r;
+            {
+                py::gil_scoped_release release;
+                r = voxel_remesh(p, voxel);
+            }
+            py::dict d;
+            d["verts"] = r.verts;
+            d["tris"] = r.tris;
+            return d;
+        },
+        py::arg("verts"), py::arg("faces"), py::arg("voxel"),
+        "The solid inside a closed mesh, rebuilt as an even triangle mesh: {verts (flat xyz), tris (flat)}.");
+
+    // -- sculpting -------------------------------------------------------------------------------
+    py::enum_<SculptBrush>(m, "SculptBrush")
+        .value("DRAW", SculptBrush::Draw).value("CLAY", SculptBrush::Clay).value("CREASE", SculptBrush::Crease)
+        .value("SMOOTH", SculptBrush::Smooth).value("FLATTEN", SculptBrush::Flatten).value("GRAB", SculptBrush::Grab)
+        .value("INFLATE", SculptBrush::Inflate).value("SNAKE_HOOK", SculptBrush::SnakeHook)
+        .value("MASK", SculptBrush::Mask).value("PINCH", SculptBrush::Pinch).value("SCRAPE", SculptBrush::Scrape)
+        .value("FILL", SculptBrush::Fill);
+    auto hit_dict = [](const SculptHit& h) -> py::object {
+        if (!h.hit) return py::none();
+        py::dict d;
+        d["t"] = h.t;
+        d["position"] = py::make_tuple(h.position.x, h.position.y, h.position.z);
+        d["normal"] = py::make_tuple(h.normal.x, h.normal.y, h.normal.z);
+        d["face"] = h.face;
+        return d;
+    };
+    auto v3 = [](const std::array<double, 3>& a) { return Vec3(a[0], a[1], a[2]); };
+    py::class_<SculptMesh>(m, "SculptMesh")
+        .def(py::init([to_poly](const std::vector<std::array<double, 3>>& verts, const std::vector<std::vector<int>>& faces) {
+                 return SculptMesh(to_poly(verts, faces, py::none()));
+             }),
+             py::arg("verts"), py::arg("faces"))
+        .def_property_readonly("vertex_count", &SculptMesh::vertex_count)
+        .def("raycast", [hit_dict, v3](const SculptMesh& s, const std::array<double, 3>& o, const std::array<double, 3>& d) {
+                 return hit_dict(s.raycast(v3(o), v3(d)));
+             }, py::arg("origin"), py::arg("direction"), "First hit {t, position, normal, face} or None.")
+        .def("closest_point", [hit_dict, v3](const SculptMesh& s, const std::array<double, 3>& q) {
+                 return hit_dict(s.closest_point(v3(q)));
+             }, py::arg("point"), "Nearest surface point {t (distance), position, normal, face} or None.")
+        .def("dab", [v3](SculptMesh& s, SculptBrush b, const std::array<double, 3>& c, double radius, double strength, bool invert) {
+                 py::gil_scoped_release release;
+                 return s.dab(b, v3(c), radius, strength, invert);
+             }, py::arg("brush"), py::arg("center"), py::arg("radius"), py::arg("strength") = 0.5, py::arg("invert") = false,
+             "One brush dab; returns the changed vertex indices.")
+        .def("grab_begin", [v3](SculptMesh& s, const std::array<double, 3>& c, double r) { s.grab_begin(v3(c), r); },
+             py::arg("center"), py::arg("radius"))
+        .def("grab_update", [v3](SculptMesh& s, const std::array<double, 3>& d, double k) { return s.grab_update(v3(d), k); },
+             py::arg("delta"), py::arg("strength") = 1.0)
+        .def("snake", [v3](SculptMesh& s, const std::array<double, 3>& a, const std::array<double, 3>& b, double r, double k) {
+                 return s.snake(v3(a), v3(b), r, k);
+             }, py::arg("from_"), py::arg("to"), py::arg("radius"), py::arg("strength") = 1.0)
+        .def("positions", &SculptMesh::positions, py::arg("indices") = std::vector<int>{},
+             "Flat xyz of the given vertices (all when empty).")
+        .def("set_positions", &SculptMesh::set_positions, py::arg("indices"), py::arg("xyz"))
+        .def("get_mask", [](SculptMesh& s) { return s.mask(); })
+        .def("set_mask", [](SculptMesh& s, const std::vector<float>& mk) {
+                 if (mk.size() != s.mask().size()) throw std::invalid_argument("one mask value per vertex");
+                 s.mask() = mk;
+             });
 
     m.def(
         "vdb_grids",

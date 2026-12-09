@@ -93,3 +93,22 @@ TEST_CASE("xatlas unwraps polygons of mixed sizes", "[geometry]") {
         base += n;
     }
 }
+
+TEST_CASE("voxel remesh keeps the volume of a closed box and refuses open meshes", "[geometry]") {
+    PolyMesh b = box(0, 0, 0, 2);
+    BooleanResult r = voxel_remesh(b, 0.1);
+    REQUIRE(r.tris.size() > 1000);
+    CHECK(volume(r) == Approx(8.0).epsilon(0.03));
+    double lo = 1e9, hi = -1e9;
+    for (size_t i = 0; i < r.verts.size(); i += 3) {
+        lo = std::min(lo, r.verts[i]);
+        hi = std::max(hi, r.verts[i]);
+    }
+    CHECK(lo == Approx(0).margin(0.06));
+    CHECK(hi == Approx(2).margin(0.06));
+    PolyMesh open = b;
+    open.face_sizes.pop_back();
+    open.indices.resize(open.indices.size() - 4);
+    CHECK_THROWS(voxel_remesh(open, 0.1));
+    CHECK_THROWS(voxel_remesh(b, 0.001));        // too many voxels
+}

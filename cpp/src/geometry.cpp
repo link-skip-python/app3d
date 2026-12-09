@@ -222,3 +222,209 @@ UnwrapResult uv_unwrap(const PolyMesh& m, int padding, int resolution) {
 }
 
 }  // namespace easy3d
+
+// =============================================================================================
+// Voxel remesh
+// =============================================================================================
+namespace easy3d {
+namespace {
+
+struct P3 {
+    double x, y, z;
+};
+P3 sub3(P3 a, P3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+double dot3(P3 a, P3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+P3 mad3(P3 a, P3 b, double s) { return {a.x + b.x * s, a.y + b.y * s, a.z + b.z * s}; }
+
+// Squared distance from q to triangle abc (Ericson 5.1.5)
+double tri_dist2(P3 q, P3 a, P3 b, P3 c) {
+    P3 ab = sub3(b, a), ac = sub3(c, a), ap = sub3(q, a), pt;
+    double d1 = dot3(ab, ap), d2 = dot3(ac, ap);
+    if (d1 <= 0 && d2 <= 0) {
+        pt = a;
+    } else {
+        P3 bp = sub3(q, b);
+        double d3 = dot3(ab, bp), d4 = dot3(ac, bp);
+        if (d3 >= 0 && d4 <= d3) {
+            pt = b;
+        } else {
+            double vc = d1 * d4 - d3 * d2;
+            if (vc <= 0 && d1 >= 0 && d3 <= 0) {
+                pt = mad3(a, ab, d1 / (d1 - d3));
+            } else {
+                P3 cp = sub3(q, c);
+                double d5 = dot3(ab, cp), d6 = dot3(ac, cp);
+                if (d6 >= 0 && d5 <= d6) {
+                    pt = c;
+                } else {
+                    double vb = d5 * d2 - d1 * d6;
+                    if (vb <= 0 && d2 >= 0 && d6 <= 0) {
+                        pt = mad3(a, ac, d2 / (d2 - d6));
+                    } else {
+                        double va = d3 * d6 - d5 * d4;
+                        if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) {
+                            pt = mad3(b, sub3(c, b), (d4 - d3) / ((d4 - d3) + (d5 - d6)));
+                        } else {
+                            double den = 1.0 / (va + vb + vc);
+                            pt = mad3(mad3(a, ab, vb * den), ac, vc * den);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    P3 d = sub3(q, pt);
+    return dot3(d, d);
+}
+
+}  // namespace
+
+BooleanResult voxel_remesh(const PolyMesh& m, double voxel, double /*adaptivity*/) {
+    if (!(voxel > 0)) throw std::invalid_argument("voxel size must be positive");
+    std::vector<int> tri_face;
+    const std::vector<int> corner_tris = triangulate_faces(m, tri_face);
+    const size_t nt = corner_tris.size() / 3;
+    if (nt == 0) throw std::invalid_argument("the mesh has no faces");
+    auto vert = [&](size_t t, int k) {
+        const size_t v = static_cast<size_t>(m.indices[static_cast<size_t>(corner_tris[3 * t + static_cast<size_t>(k)])]);
+        return P3{m.verts[3 * v], m.verts[3 * v + 1], m.verts[3 * v + 2]};
+    };
+    // closed check: every edge used by exactly two triangles, in opposite directions
+    {
+        std::vector<std::pair<long long, int>> edges;
+        edges.reserve(nt * 3);
+        for (size_t t = 0; t < nt; ++t)
+            for (int k = 0; k < 3; ++k) {
+                long long a = m.indices[static_cast<size_t>(corner_tris[3 * t + static_cast<size_t>(k)])];
+                long long b = m.indices[static_cast<size_t>(corner_tris[3 * t + static_cast<size_t>((k + 1) % 3)])];
+                edges.push_back({std::min(a, b) * 4000000000LL + std::max(a, b), a < b ? 1 : -1});
+            }
+        std::sort(edges.begin(), edges.end());
+        for (size_t i = 0; i < edges.size();) {
+            size_t j = i;
+            int sum = 0;
+            while (j < edges.size() && edges[j].first == edges[i].first) sum += edges[j++].second;
+            if (j - i != 2 || sum != 0)
+                throw std::runtime_error("voxel remesh needs a closed mesh (no holes or loose edges)");
+            i = j;
+        }
+    }
+    double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
+    for (size_t i = 0; i + 2 < m.verts.size(); i += 3)
+        for (int k = 0; k < 3; ++k) {
+            lo[k] = std::min(lo[k], m.verts[i + static_cast<size_t>(k)]);
+            hi[k] = std::max(hi[k], m.verts[i + static_cast<size_t>(k)]);
+        }
+    int n[3];
+    double total = 1;
+    for (int k = 0; k < 3; ++k) {
+        lo[k] -= 2 * voxel;
+        hi[k] += 2 * voxel;
+        n[k] = static_cast<int>(std::ceil((hi[k] - lo[k]) / voxel)) + 1;
+        hi[k] = lo[k] + (n[k] - 1) * voxel;
+        total *= n[k];
+    }
+    if (total > 300.0 * 300.0 * 300.0)
+        throw std::runtime_error("voxel size too small for this object (over 27 million voxels); use a larger one");
+    const size_t nx = static_cast<size_t>(n[0]), ny = static_cast<size_t>(n[1]), nz = static_cast<size_t>(n[2]);
+    auto at = [&](size_t i, size_t j, size_t k) { return (k * ny + j) * nx + i; };
+    const double band = 2.0 * voxel;
+    std::vector<float> dist(nx * ny * nz, static_cast<float>(band));
+    // narrow band of exact distances
+    for (size_t t = 0; t < nt; ++t) {
+        P3 a = vert(t, 0), b = vert(t, 1), c = vert(t, 2);
+        int r0[3], r1[3];
+        const double pa[3] = {a.x, a.y, a.z}, pb[3] = {b.x, b.y, b.z}, pc[3] = {c.x, c.y, c.z};
+        for (int k = 0; k < 3; ++k) {
+            double mn = std::min({pa[k], pb[k], pc[k]}) - band, mx = std::max({pa[k], pb[k], pc[k]}) + band;
+            r0[k] = std::max(0, static_cast<int>(std::floor((mn - lo[k]) / voxel)));
+            r1[k] = std::min(n[k] - 1, static_cast<int>(std::ceil((mx - lo[k]) / voxel)));
+        }
+        for (int k = r0[2]; k <= r1[2]; ++k)
+            for (int j = r0[1]; j <= r1[1]; ++j)
+                for (int i = r0[0]; i <= r1[0]; ++i) {
+                    P3 q{lo[0] + i * voxel, lo[1] + j * voxel, lo[2] + k * voxel};
+                    float d = static_cast<float>(std::sqrt(tri_dist2(q, a, b, c)));
+                    float& cell = dist[at(static_cast<size_t>(i), static_cast<size_t>(j), static_cast<size_t>(k))];
+                    if (d < cell) cell = d;
+                }
+    }
+    // inside / outside: crossings of a vertical line through each column (parity)
+    std::vector<std::vector<int>> bins(nx * ny);
+    for (size_t t = 0; t < nt; ++t) {
+        P3 a = vert(t, 0), b = vert(t, 1), c = vert(t, 2);
+        int i0 = std::max(0, static_cast<int>(std::floor((std::min({a.x, b.x, c.x}) - lo[0]) / voxel)));
+        int i1 = std::min(n[0] - 1, static_cast<int>(std::ceil((std::max({a.x, b.x, c.x}) - lo[0]) / voxel)));
+        int j0 = std::max(0, static_cast<int>(std::floor((std::min({a.y, b.y, c.y}) - lo[1]) / voxel)));
+        int j1 = std::min(n[1] - 1, static_cast<int>(std::ceil((std::max({a.y, b.y, c.y}) - lo[1]) / voxel)));
+        for (int j = j0; j <= j1; ++j)
+            for (int i = i0; i <= i1; ++i) bins[static_cast<size_t>(j) * nx + static_cast<size_t>(i)].push_back(static_cast<int>(t));
+    }
+    const double jx = voxel * 1.3e-5, jy = voxel * 2.7e-5;   // dodge edges and vertices exactly on a column
+    std::vector<double> zs;
+    for (size_t j = 0; j < ny; ++j)
+        for (size_t i = 0; i < nx; ++i) {
+            const double x = lo[0] + static_cast<double>(i) * voxel + jx, y = lo[1] + static_cast<double>(j) * voxel + jy;
+            zs.clear();
+            for (int t : bins[j * nx + i]) {
+                P3 a = vert(static_cast<size_t>(t), 0), b = vert(static_cast<size_t>(t), 1), c = vert(static_cast<size_t>(t), 2);
+                double d = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
+                if (std::abs(d) < 1e-30) continue;
+                double u = ((b.x - x) * (c.y - y) - (c.x - x) * (b.y - y)) / d;
+                double v = ((c.x - x) * (a.y - y) - (a.x - x) * (c.y - y)) / d;
+                double w = 1.0 - u - v;
+                if (u < 0 || v < 0 || w < 0) continue;
+                zs.push_back(u * a.z + v * b.z + w * c.z);
+            }
+            std::sort(zs.begin(), zs.end());
+            size_t below = 0;
+            for (size_t k = 0; k < nz; ++k) {
+                const double z = lo[2] + static_cast<double>(k) * voxel;
+                while (below < zs.size() && zs[below] < z) ++below;
+                if (below % 2 == 1) dist[at(i, j, k)] = -dist[at(i, j, k)];   // negative = inside here
+            }
+        }
+    auto sdf = [&](manifold::vec3 p) -> double {
+        double f[3] = {(p.x - lo[0]) / voxel, (p.y - lo[1]) / voxel, (p.z - lo[2]) / voxel};
+        size_t c0[3];
+        double w[3];
+        for (int k = 0; k < 3; ++k) {
+            double g = std::clamp(f[k], 0.0, static_cast<double>(n[k] - 1) - 1e-9);
+            c0[k] = static_cast<size_t>(g);
+            w[k] = g - static_cast<double>(c0[k]);
+        }
+        double s = 0;
+        for (int dz = 0; dz < 2; ++dz)
+            for (int dy = 0; dy < 2; ++dy)
+                for (int dx = 0; dx < 2; ++dx) {
+                    size_t i = std::min(c0[0] + static_cast<size_t>(dx), nx - 1);
+                    size_t j = std::min(c0[1] + static_cast<size_t>(dy), ny - 1);
+                    size_t k = std::min(c0[2] + static_cast<size_t>(dz), nz - 1);
+                    s += (dx ? w[0] : 1 - w[0]) * (dy ? w[1] : 1 - w[1]) * (dz ? w[2] : 1 - w[2]) * dist[at(i, j, k)];
+                }
+        return -s;   // Manifold: positive inside
+    };
+    manifold::Box box(manifold::vec3(lo[0], lo[1], lo[2]), manifold::vec3(hi[0], hi[1], hi[2]));
+    manifold::Manifold r = manifold::Manifold::LevelSet(sdf, box, voxel, 0.0, -1, false);
+    if (r.Status() != manifold::Manifold::Error::NoError)
+        throw std::runtime_error(std::string("voxel remesh failed: ") + status_text(r.Status()));
+    const manifold::MeshGL g = r.GetMeshGL();
+    BooleanResult out;
+    std::vector<uint32_t> canon(g.NumVert());
+    for (size_t i = 0; i < canon.size(); ++i) canon[i] = static_cast<uint32_t>(i);
+    for (size_t k = 0; k < g.mergeFromVert.size(); ++k) canon[g.mergeFromVert[k]] = g.mergeToVert[k];
+    std::vector<int> index(canon.size(), -1);
+    for (size_t i = 0; i < canon.size(); ++i) {
+        const uint32_t c = canon[i];
+        if (index[c] < 0) {
+            index[c] = static_cast<int>(out.verts.size() / 3);
+            for (int k = 0; k < 3; ++k) out.verts.push_back(g.vertProperties[c * g.numProp + static_cast<uint32_t>(k)]);
+        }
+        index[i] = index[c];
+    }
+    out.tris.reserve(g.triVerts.size());
+    for (uint32_t v : g.triVerts) out.tris.push_back(index[v]);
+    return out;
+}
+
+}  // namespace easy3d

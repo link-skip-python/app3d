@@ -231,7 +231,8 @@ F3 search, presets and agents all go through the same path.
 - [x] Automatic UVs with xatlas (`uv.unwrap`, U): charts + packing for polygon meshes (xatlas patched for mixed face sizes)
 - [x] Modifier stack (`core/modifiers.py`): Subdivision (Catmull-Clark, separate render levels), Mirror, Array, Solidify, Bevel, Boolean (live, follows the cutter), Smooth, Weld, Triangulate, Displace (fractal noise). Viewport / render visibility per modifier; evaluated meshes are cached and used by the viewport, path tracer, raster render and glTF / OBJ export. Operators `object.modifier_add` / `set` / `remove` / `move` / `apply` / `apply_all` / `list`; Properties page with per-type fields
 - [x] Geometry nodes engine (`core/geonodes.py`): fields (position, normal, index, random, noise, math on fields), 45 nodes: primitives, transform / set position / extrude / delete / subdivide / subdivision surface / boolean / merge / bounding box, distribute points, instance on points (rotation / scale fields), join, realize, object info, scene time. NODES modifier (one node group per modifier, groups in `scene.node_trees`); `node.*` operators for agents; node editor side panel edits values and settings, group picker, live viewport updates
-- [ ] Sculpting · texture / vertex / weight painting
+- [x] Sculpting (`cpp/src/sculpt.cpp`, `core/sculpt.py`): native SculptMesh with Draw, Clay, Crease, Smooth, Flatten, Scrape, Fill, Inflate, Pinch, Grab, Snake Hook and Mask brushes (smooth falloff, X / Y / Z symmetry, spaced dabs). Viewport strokes under the mouse with a brush circle, Ctrl inverts, Shift smooths, [ ] radius; `sculpt.stroke` / `sculpt.raycast` / `sculpt.mask_clear` for agents. Voxel remesh (narrow-band distance + parity on a grid, meshed by Manifold's level set; `sculpt.remesh`, Ctrl R)
+- [ ] Texture / vertex / weight painting
 
 ### Phase 6: Simulation and VFX
 Jolt rigid bodies · pre-fracture + activation · ballistics with slow-motion time scale · impact

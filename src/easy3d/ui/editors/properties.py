@@ -111,7 +111,27 @@ class PropertiesEditor(QWidget):
         p = CollapsiblePanel(f"{glyph}  {label}")
         p.add_row("Mode", _label(self.ctx.mode.title().replace("_", " "), False))
         p.add_row("Status", _label("Implemented" if implemented else "Placeholder - settings TODO", False))
-        if self.ctx.mode in ("SCULPT", "VERTEX_PAINT", "WEIGHT_PAINT", "TEXTURE_PAINT"):
+        if self.ctx.mode == "SCULPT":
+            from ...core import sculpt
+            st = sculpt.settings
+            rad = FloatField(st["radius_px"], 1.0, 0, 2, 800, " px")
+            rad.valueChanged.connect(lambda v: st.__setitem__("radius_px", float(v)))
+            p.add_row("Radius", rad)
+            strength = FloatField(st["strength"], 0.05, 2, 0, 1)
+            strength.valueChanged.connect(lambda v: st.__setitem__("strength", float(v)))
+            p.add_row("Strength", strength)
+            sym = QWidget()
+            h = QHBoxLayout(sym)
+            h.setContentsMargins(0, 0, 0, 0)
+            for i, axis in enumerate("XYZ"):
+                c = QCheckBox(axis)
+                c.setChecked(bool(st["symmetry"][i]))
+                c.toggled.connect(lambda v, i=i: st["symmetry"].__setitem__(i, bool(v)))
+                h.addWidget(c)
+            p.add_row("Symmetry", sym)
+            p.add_row("", _label("Drag on the mesh. Ctrl inverts, Shift smooths, [ ] radius, Shift [ ] strength. "
+                                 "Sculpting needs vertices: subdivide or add a Subdivision modifier and apply it."))
+        elif self.ctx.mode in ("VERTEX_PAINT", "WEIGHT_PAINT", "TEXTURE_PAINT"):
             p.add_row("Radius", FloatField(50.0, 1.0, 0, 1, 500, " px"))
             p.add_row("Strength", FloatField(0.5, 0.05, 2, 0, 1))
             p.add_row("Falloff", self._combo(["Smooth", "Sphere", "Root", "Sharp", "Linear", "Constant"]))
