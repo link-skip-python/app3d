@@ -266,7 +266,7 @@ class PropertiesEditor(QWidget):
         b1 = QPushButton("◫  Render Image  (F12)")
         b1.clicked.connect(lambda: operators.call("render.render"))
         b2 = QPushButton("Render Animation  •")
-        b2.clicked.connect(lambda: operators.call("render.render_animation"))
+        b2.clicked.connect(lambda: operators.call("render.animation_window"))
         btns.addWidget(b1)
         btns.addWidget(b2)
         lay.addLayout(btns)

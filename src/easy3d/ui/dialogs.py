@@ -1,10 +1,13 @@
 """Dialogs: render result window, preferences, F3 operator search."""
 
+import os
+import time
+
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QPushButton, QScrollArea, QTableWidget, QTableWidgetItem,
+    QListWidget, QListWidgetItem, QProgressBar, QPushButton, QScrollArea, QTableWidget, QTableWidgetItem,
     QTabWidget, QVBoxLayout, QWidget,
 )
 
@@ -121,6 +124,138 @@ class RenderWindow(QDialog):
             output.save(result, path)
         except (OSError, ValueError) as exc:
             log.error(f"Could not save {path}: {exc}")
+
+
+class AnimationRenderWindow(QDialog):
+    """Renders an animation frame by frame without freezing the app: each path-traced frame runs on
+    the render worker thread while this window polls it, shows it refining and saves it when done.
+    Modal, so the scene is not edited mid-render; Stop (or closing) ends after the current chunk."""
+
+    def __init__(self, ctx, frames, paths, file_format, parent=None):
+        super().__init__(parent)
+        self.ctx, self.frames, self.paths, self.file_format = ctx, frames, paths, file_format
+        self.index, self.job, self.finished_at = 0, None, None
+        self.was = ctx.scene.frame_current
+        self.started = time.perf_counter()
+        self.setWindowTitle(f"{APP_NAME} Render Animation")
+        self.setModal(True)
+        from ..render import ops as render_ops
+        self.size = render_ops.render_size(ctx.scene)
+        w, h = self.size
+        self.resize(min(1280, w + 40), min(860, h + 140))
+        lay = QVBoxLayout(self)
+        top = QHBoxLayout()
+        self.info = QLabel()
+        top.addWidget(self.info, 1)
+        self.stop = QPushButton("Stop")
+        self.stop.clicked.connect(self._stop)
+        top.addWidget(self.stop)
+        lay.addLayout(top)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, len(frames))
+        lay.addWidget(self.bar)
+        self.label = QLabel()
+        self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        scroll = QScrollArea()
+        scroll.setWidget(self.label)
+        scroll.setWidgetResizable(True)
+        lay.addWidget(scroll, 1)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._tick)
+        self.timer.start(30)
+
+    @property
+    def running(self):
+        return self.timer.isActive()
+
+    def _preview(self, rgba, w, h):
+        if rgba is not None and len(rgba) >= w * h * 4:
+            img = QImage(rgba, w, h, w * 4, QImage.Format.Format_RGBA8888).copy()
+            self.label.setPixmap(QPixmap.fromImage(img).scaled(
+                self.label.width(), self.label.height(), Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation))
+
+    def _status(self, extra=""):
+        n = len(self.frames)
+        frame = self.frames[min(self.index, n - 1)]
+        elapsed = time.perf_counter() - self.started
+        self.info.setText(f"Frame {frame}  •  {min(self.index + 1, n)} of {n}  •  {elapsed:.0f} s" + extra)
+        self.bar.setValue(self.index)
+
+    def _start_frame(self):
+        from ..render import ops as render_ops
+        scene = self.ctx.scene
+        scene.set_frame(self.frames[self.index])
+        w, h = self.size
+        view, proj, aperture, focus = render_ops.render_view(scene, w, h)
+        engine = render_ops.render_engine(scene)
+        if hasattr(engine, "start"):
+            self.job = engine.start(scene, view, proj, w, h, aperture, focus)
+            self.job.start_thread()
+        else:   # raster: quick, render it here
+            self._save(engine.render(scene, view, proj, w, h))
+
+    def _save(self, result):
+        from ..render import output
+        if result is None:
+            raise RuntimeError("the render engine produced no image")
+        self._preview(result.rgba, result.width, result.height)
+        path = self.paths[self.index]
+        output.save(result, path, self.file_format)
+        log.info(f"Render Animation: frame {self.frames[self.index]} ({self.index + 1}/{len(self.frames)}) -> {path}")
+        self.index += 1
+
+    def _tick(self):
+        try:
+            if self.job is None:
+                if self.index >= len(self.frames):
+                    self._end(f"Rendered {len(self.frames)} frames to {os.path.dirname(self.paths[0])}")
+                    return
+                self._status()
+                self._start_frame()
+                return
+            job = self.job
+            self._preview(job.rgba, job.width, job.height)
+            self._status(f"  •  {job.samples}/{job.target} samples")
+            if not job.done:
+                return
+            self.job = None
+            if job.error is not None:
+                raise RuntimeError(str(job.error))
+            if job.cancelled:
+                self._end(f"Stopped after {self.index} of {len(self.frames)} frames")
+                return
+            self._save(job.result())
+        except (RuntimeError, OSError, ValueError) as exc:
+            self.job = None
+            log.error(f"Render Animation failed at frame {self.frames[min(self.index, len(self.frames) - 1)]}: {exc}")
+            self._end(f"Failed: {exc}")
+
+    def _end(self, text):
+        self.timer.stop()
+        self.stop.setText("Close")
+        self.stop.clicked.disconnect()
+        self.stop.clicked.connect(self.close)
+        self.ctx.scene.set_frame(self.was)
+        self.bar.setValue(self.index)
+        self.info.setText(f"{text}  •  {time.perf_counter() - self.started:.0f} s")
+        log.info(f"Render Animation: {text}")
+
+    def _stop(self):
+        if self.job is not None and not self.job.done:
+            self.job.cancel()
+            self.job.wait(30)   # the worker finishes its chunk
+        if self.running:
+            self.job = None
+            self._end(f"Stopped after {self.index} of {len(self.frames)} frames")
+
+    def closeEvent(self, ev):
+        self._stop()
+        super().closeEvent(ev)
+
+    def reject(self):
+        self._stop()
+        super().reject()
 
 
 # =========================================================================

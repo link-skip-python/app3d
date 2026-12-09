@@ -268,3 +268,24 @@ def test_widget_deleted_before_the_undo_checkpoint(ctx, win):
     shiboken.delete(button)
     f._flush()                                   # must not touch the deleted widget
     assert f._pending is None
+
+
+def test_render_animation_window_keeps_the_app_responsive(ctx, win, tmp_path):
+    """Render ▸ Render Animation returns at once and renders frame by frame from a timer (path-traced
+    frames on the render thread), so Windows never sees the app stop responding."""
+    import time
+    r = ctx.scene.render
+    r.engine, r.output_path = "RASTER", str(tmp_path) + os.sep
+    r.resolution_x, r.resolution_y, r.resolution_percent = 64, 36, 100
+    ctx.scene.frame_start, ctx.scene.frame_end = 1, 5
+    operators.call("scene.frame_set", frame=2)
+    t = time.perf_counter()
+    w = operators.call("render.animation_window", raise_errors=True)
+    assert time.perf_counter() - t < 1.0
+    deadline = time.perf_counter() + 60
+    while w.running and time.perf_counter() < deadline:
+        QApplication.processEvents()
+    assert not w.running
+    assert sorted(f for f in os.listdir(tmp_path) if f.endswith(".png")) == [f"{i:04d}.png" for i in range(1, 6)]
+    assert ctx.scene.frame_current == 2
+    w.close()

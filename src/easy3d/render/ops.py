@@ -14,11 +14,14 @@ from .engine import get_engine
 BOOLEAN = {"type": "boolean"}
 
 
-def _render(scene, width=None, height=None, samples=None, denoise=None):
-    """Render the scene's current frame from its camera: (RenderResult, engine, width, height)."""
+def render_size(scene, width=None, height=None):
     r = scene.render
-    w = int(width or max(4, r.resolution_x * r.resolution_percent // 100))
-    h = int(height or max(4, r.resolution_y * r.resolution_percent // 100))
+    return (int(width or max(4, r.resolution_x * r.resolution_percent // 100)),
+            int(height or max(4, r.resolution_y * r.resolution_percent // 100)))
+
+
+def render_view(scene, w, h):
+    """(view, projection, aperture, focus) of the scene camera, or Blender's default spot."""
     cam = pathtracer.scene_camera(scene)
     if cam is not None:
         view, proj, aperture, focus = pathtracer.camera_view(cam, w, h)
@@ -28,9 +31,22 @@ def _render(scene, width=None, height=None, samples=None, denoise=None):
         fov_y = 2 * (math.atan(math.tan(half) * h / w) if w >= h else half)
         proj = Mat4.perspective(math.degrees(fov_y), w / h, 0.1, 1000.0)
         aperture, focus = 0.0, 10.0
-    engine = get_engine(r.engine)
+    return view, proj, aperture, focus
+
+
+def render_engine(scene):
+    engine = get_engine(scene.render.engine)
     if engine is None or not getattr(engine, "available", lambda: True)():
         engine = get_engine("RASTER")
+    return engine
+
+
+def _render(scene, width=None, height=None, samples=None, denoise=None):
+    """Render the scene's current frame from its camera: (RenderResult, engine, width, height)."""
+    r = scene.render
+    w, h = render_size(scene, width, height)
+    view, proj, aperture, focus = render_view(scene, w, h)
+    engine = render_engine(scene)
     saved = (r.samples, getattr(r, "use_denoising", True))
     try:
         if samples is not None:
@@ -91,7 +107,6 @@ def frame_path(path, frame):
           "Render every frame from frame_start to frame_end (scene range by default) to numbered files: "
           "'#' in the name marks the frame number, a folder gets 0001.png, 0002.png... Uses motion blur "
           "when render.use_motion_blur is on. Will not replace existing files unless overwrite is true.",
-          shortcut="Ctrl F12",
           params=schema(filepath=described(STRING, "Output folder or name pattern; default: render.output_path"),
                         file_format=enum(*output.FORMATS),
                         frame_start=INTEGER, frame_end=INTEGER,
@@ -100,6 +115,27 @@ def frame_path(path, frame):
           undo=False)
 def render_animation(ctx, filepath=None, file_format=None, frame_start=None, frame_end=None, frame_step=1,
                      samples=None, width=None, height=None, denoise=None, overwrite=False):
+    scene = ctx.scene
+    frames, paths, file_format = animation_plan(ctx, filepath, file_format, frame_start, frame_end, frame_step,
+                                                overwrite)
+    was = scene.frame_current
+    started = time.perf_counter()
+    try:
+        for n, (f, path) in enumerate(zip(frames, paths)):
+            scene.set_frame(f)
+            result, engine, w, h = _render(scene, width, height, samples, denoise)
+            output.save(result, path, file_format)
+            log.info(f"render.render_animation: frame {f} ({n + 1}/{len(frames)}) -> {path}")
+    finally:
+        scene.set_frame(was)
+    return {"frames": len(frames), "first": paths[0], "last": paths[-1], "width": w, "height": h,
+            "seconds": round(time.perf_counter() - started, 2)}
+
+
+def animation_plan(ctx, filepath=None, file_format=None, frame_start=None, frame_end=None, frame_step=1,
+                   overwrite=False):
+    """(frames, output paths, file format) of an animation render; checks the range and existing files
+    and makes the output folder. Shared by the operator and the UI's render window."""
     scene = ctx.scene
     r = scene.render
     file_format = file_format or (output.format_for(filepath, r.file_format) if filepath else r.file_format)
@@ -119,15 +155,4 @@ def render_animation(ctx, filepath=None, file_format=None, frame_start=None, fra
     if clash and not overwrite:
         raise ValueError(f"{len(clash)} output file(s) exist, e.g. {clash[0]}; pass overwrite=true to replace them")
     os.makedirs(os.path.dirname(paths[0]), exist_ok=True)
-    was = scene.frame_current
-    started = time.perf_counter()
-    try:
-        for n, (f, path) in enumerate(zip(frames, paths)):
-            scene.set_frame(f)
-            result, engine, w, h = _render(scene, width, height, samples, denoise)
-            output.save(result, path, file_format)
-            log.info(f"render.render_animation: frame {f} ({n + 1}/{len(frames)}) -> {path}")
-    finally:
-        scene.set_frame(was)
-    return {"frames": len(frames), "first": paths[0], "last": paths[-1], "width": w, "height": h,
-            "seconds": round(time.perf_counter() - started, 2)}
+    return frames, paths, file_format

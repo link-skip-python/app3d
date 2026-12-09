@@ -28,7 +28,7 @@ from ..core.mathutils import Mat4
 from ..render import get_engine, pathtracer
 from . import file_ui, menus
 from .addon_api import AddonAPI
-from .dialogs import OperatorSearch, PreferencesDialog, RenderWindow
+from .dialogs import AnimationRenderWindow, OperatorSearch, PreferencesDialog, RenderWindow
 from .editors.info_log import InfoLog
 from .editors.node_editor import NodeEditor
 from .editors.outliner import Outliner
@@ -172,6 +172,10 @@ class MainWindow(QMainWindow):
     # =====================================================================
     def _register_ui_operators(self):
         operators.register("render.render", "Render Image", lambda ctx: self.render_image(), shortcut="F12")
+        operators.register("render.animation_window", "Render Animation",
+                           lambda ctx: self.render_animation(), shortcut="Ctrl F12", undo=False,
+                           description="Render every frame to the output folder in a window, keeping the app "
+                                       "responsive (agents: render.render_animation).")
         operators.register("wm.preferences", "Preferences", lambda ctx: PreferencesDialog(ctx, self.addon_api, self).exec(),
                            shortcut="Ctrl ,")
         operators.register("wm.search", "Search Operators", lambda ctx: self._search(), shortcut="F3")
@@ -231,6 +235,23 @@ class MainWindow(QMainWindow):
             log.info(f"Render finished in {result.time_ms:.1f} ms")
         self._render_windows.append(win)
         win.show()
+
+    def render_animation(self):
+        from ..render import ops as render_ops
+        try:
+            plan = render_ops.animation_plan(self.ctx)
+        except ValueError as exc:
+            if "exist" not in str(exc):
+                log.error(f"Render Animation: {exc}")
+                return
+            answer = QMessageBox.question(self, "Render Animation", f"{exc.args[0].split(';')[0]}. Replace them?")
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            plan = render_ops.animation_plan(self.ctx, overwrite=True)
+        win = AnimationRenderWindow(self.ctx, *plan, parent=self)
+        self._render_windows.append(win)
+        win.show()
+        return win
 
     def _search(self):
         dlg = OperatorSearch(self)
@@ -333,7 +354,7 @@ class MainWindow(QMainWindow):
 
         m = self.menus["Render"] = mb.addMenu("Render")
         sa(m, "render.render")
-        sa(m, "render.render_animation")
+        sa(m, "render.animation_window")
         menus.op_action(m, "render.view_render")
         m.addSeparator()
         m.addAction("Render Settings...").triggered.connect(lambda: log.info("See Properties ▸ Render tab"))
