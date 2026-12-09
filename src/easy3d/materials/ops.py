@@ -298,6 +298,21 @@ def uv_project(ctx, object=None, mode="BOX"):
     return f"{obj.name}: {mode} UVs on {len(obj.data.faces)} faces"
 
 
+@operator("uv.unwrap", "Unwrap",
+          "Automatic UVs (xatlas): the mesh is cut into charts that flatten with little stretch, packed "
+          "into the 0-1 square without overlaps. Good for baking and painting.", shortcut="U",
+          params=schema(object=OBJ_NAME, padding=described(INTEGER, "texels between charts"),
+                        resolution=described(INTEGER, "atlas size the padding is measured in")))
+def uv_unwrap(ctx, object=None, padding=4, resolution=1024):
+    from ..core import geometry
+    obj = _object(ctx, object)
+    if not isinstance(obj.data, Mesh):
+        raise ValueError(f"{obj.name} is not a mesh")
+    charts = geometry.unwrap(obj.data, padding, resolution)
+    _changed()
+    return f"{obj.name}: {charts} charts"
+
+
 @operator("uv.clear", "Clear UVs", "Remove an object's UV map.", params=schema(object=OBJ_NAME))
 def uv_clear(ctx, object=None):
     obj = _object(ctx, object)

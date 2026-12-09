@@ -63,9 +63,22 @@ else()
     target_compile_options(easy3d_basisu PRIVATE -w)
 endif()
 
+# Manifold (booleans) and xatlas (UV unwrapping), Phase 5 modeling
+file(GLOB MANIFOLD_SRCS ${TP}/manifold/src/*.cpp)
+add_library(easy3d_geom STATIC ${MANIFOLD_SRCS} ${TP}/xatlas/xatlas.cpp)
+target_include_directories(easy3d_geom SYSTEM PUBLIC ${TP}/manifold/include ${TP}/xatlas)
+target_compile_definitions(easy3d_geom PUBLIC MANIFOLD_PAR=-1)
+set_target_properties(easy3d_geom PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(MSVC)
+    target_compile_options(easy3d_geom PRIVATE /W0 /bigobj)
+else()
+    target_compile_options(easy3d_geom PRIVATE -w)
+endif()
+
 # --- Engine code shared by the module and the tests ------------------------------------------------
 add_library(easy3d_engine STATIC
     cpp/src/denoise.cpp
+    cpp/src/geometry.cpp
     cpp/src/hdr.cpp
     cpp/src/ktx2.cpp
     cpp/src/vdb.cpp
@@ -76,7 +89,7 @@ add_library(easy3d_engine STATIC
     cpp/src/vk/vk_viewport.cpp)
 add_dependencies(easy3d_engine easy3d_shaders)
 target_include_directories(easy3d_engine PUBLIC cpp/include PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
-target_link_libraries(easy3d_engine PUBLIC easy3d_vk PRIVATE easy3d_basisu)
+target_link_libraries(easy3d_engine PUBLIC easy3d_vk PRIVATE easy3d_basisu easy3d_geom)
 target_include_directories(easy3d_engine SYSTEM PRIVATE ${TP}/oidn/include)   # header only: the DLL loads at runtime
 set_target_properties(easy3d_engine PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
@@ -102,7 +115,7 @@ if(EASY3D_BUILD_TESTS)
     add_executable(easy3d_tests
         cpp/tests/test_math.cpp
         cpp/tests/test_vk_viewport.cpp
-        cpp/tests/test_pathtracer.cpp cpp/tests/test_materials.cpp cpp/tests/test_vdb.cpp
+        cpp/tests/test_pathtracer.cpp cpp/tests/test_materials.cpp cpp/tests/test_vdb.cpp cpp/tests/test_geometry.cpp
         ${TP}/catch2/catch_amalgamated.cpp)
     target_include_directories(easy3d_tests SYSTEM PRIVATE ${TP}/catch2)
     target_link_libraries(easy3d_tests PRIVATE easy3d_engine)

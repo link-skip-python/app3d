@@ -11,6 +11,8 @@ Update a dependency by replacing its folder and its commit below.
 | `vk-bootstrap` | github.com/charles-lunarg/vk-bootstrap | `12b136996dbe51010fceea76e2d81bb7a070c693` | 2026-11-25 | MIT | `src/*` |
 | `glm` | github.com/g-truc/glm | `6f14f4792a0cde5d0cf2c910506724d61cb95834` | 2026-04-07 | MIT (Happy Bunny) | `glm/` |
 | `basisu` | github.com/BinomialLLC/basis_universal | `c9891ef68870d5e9e46b4ba73a9d7be960e2a019` | 2026-12-07 | Apache-2.0 (`LICENSE`); bundled Zstd decoder BSD-3-Clause (`zstd/LICENSE`) | `transcoder/*`, `zstd/zstddeclib.c`, `zstd.h`, `zstd_errors.h`: decodes the KTX2 textures in the asset library |
+| `manifold` | github.com/elalish/manifold | `5693a0bf65cd2701866366a0deece9f68021032d` | 2026-12-09 | Apache-2.0 | `include/`, `src/` (no CMake; `version.h` written from `cmake/version.h.in`: 4.1.0-alpha.0). Built serial (`MANIFOLD_PAR=-1`), no TBB / Clipper. Booleans of Phase 5 |
+| `xatlas` | github.com/jpcy/xatlas | `f700c7790aaa030e794b52ba7791a05c085faf0c` | 2022-07-26 | MIT | `xatlas.cpp`, `xatlas.h`. **Patched** (marked "Easy3D patch"): polygon faces of mixed sizes read their indices at a running corner offset, and the polygon map stores corner positions, not vertex indices (upstream only worked for equal-sized faces without an index buffer) |
 | `catch2` | github.com/catchorg/Catch2 | tag `v3.16.1` | 2026-10-08 | BSL-1.0 | `extras/catch_amalgamated.hpp` / `.cpp` (sha256 `f354576b…` / `51cbc6fe…`), `LICENSE.txt`. Only built with `-DEASY3D_BUILD_TESTS=ON` |
 
 The only tool used from the Vulkan SDK is `glslangValidator`, which compiles shaders at build time

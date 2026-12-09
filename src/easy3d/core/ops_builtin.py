@@ -408,7 +408,6 @@ for _id, _label, _key in [
     ("object.constraint_add", "Add Constraint", ""),
     # mesh (Edit Mode)
     # uv / image
-    ("uv.unwrap", "Unwrap", "U"),
     ("uv.smart_project", "Smart UV Project", ""),
     ("uv.pack_islands", "Pack Islands", ""),
     ("image.open", "Open Image", ""),

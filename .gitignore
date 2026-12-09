@@ -29,3 +29,4 @@ assets/particles/**
 !assets/volumes/manifest.jsonl
 !assets/particles/manifest.jsonl
 build-tests/
+.claude-status.json

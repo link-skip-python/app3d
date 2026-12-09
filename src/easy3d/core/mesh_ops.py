@@ -254,3 +254,23 @@ def flip_normals(ctx, object=None):
     obj, m = _mesh(ctx, object)
     em.flip_normals(m)
     return _done(obj, "flipped")
+
+
+# -- booleans / UVs (native: Manifold, xatlas) ---------------------------------------------------
+@operator("object.boolean", "Boolean",
+          "Cut, join or intersect an object with another (both must be closed solids): DIFFERENCE carves "
+          "the cutter out, UNION merges, INTERSECT keeps the overlap. The cutter is hidden afterwards "
+          "unless hide_cutter is false. (For a live, editable cut use a Boolean modifier.)",
+          params=schema(["cutter"], object=OBJ, cutter=described(STRING, "The other object"),
+                        operation=enum("DIFFERENCE", "UNION", "INTERSECT"), hide_cutter=BOOL))
+def object_boolean(ctx, cutter, object=None, operation="DIFFERENCE", hide_cutter=True):
+    from . import geometry
+    obj, m = _mesh(ctx, object)
+    other, om = _mesh(ctx, cutter)
+    if other is obj:
+        raise ValueError("The cutter must be another object")
+    geometry.boolean(m, om, operation, geometry.object_matrix_to(other, obj))
+    if hide_cutter:
+        other.visible = False
+        events.emit("scene")
+    return _done(obj, f"{operation.lower()} with {other.name}")

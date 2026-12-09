@@ -1,4 +1,5 @@
 // pybind11 bindings -> Python module easy3d._core
+#include <array>
 #include <cstring>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -8,6 +9,7 @@
 #include <vector>
 
 #include "easy3d/denoise.hpp"
+#include "easy3d/geometry.hpp"
 #include "easy3d/ktx2.hpp"
 #include "easy3d/vdb.hpp"
 #include "easy3d/math.hpp"
@@ -214,6 +216,64 @@ PYBIND11_MODULE(_core, m) {
             return d;
         },
         py::arg("data"), "Decode a KTX2 (Basis Universal) texture to RGBA8: {width, height, srgb, rgba}.");
+
+    // -- modeling: booleans (Manifold), UV unwrap (xatlas) --------------------------------------
+    // Meshes are (verts [(x, y, z)], faces [[v, ...]], corner_uvs [(u, v)] per corner or None).
+    auto to_poly = [](const std::vector<std::array<double, 3>>& verts, const std::vector<std::vector<int>>& faces,
+                      const py::object& uvs) {
+        PolyMesh p;
+        for (const auto& v : verts) p.verts.insert(p.verts.end(), v.begin(), v.end());
+        for (const auto& f : faces) {
+            p.face_sizes.push_back(static_cast<int>(f.size()));
+            p.indices.insert(p.indices.end(), f.begin(), f.end());
+        }
+        if (!uvs.is_none()) {
+            for (const auto& uv : uvs.cast<std::vector<std::array<double, 2>>>()) p.corner_uvs.insert(p.corner_uvs.end(), uv.begin(), uv.end());
+            if (p.corner_uvs.size() != p.indices.size() * 2) throw std::invalid_argument("one UV per face corner");
+        }
+        return p;
+    };
+    m.def(
+        "mesh_boolean",
+        [to_poly](const std::vector<std::array<double, 3>>& av, const std::vector<std::vector<int>>& af,
+                  const py::object& auv, const std::vector<std::array<double, 3>>& bv,
+                  const std::vector<std::vector<int>>& bf, const py::object& buv, int op) {
+            PolyMesh a = to_poly(av, af, auv), b = to_poly(bv, bf, buv);
+            BooleanResult r;
+            {
+                py::gil_scoped_release release;
+                r = mesh_boolean(a, b, static_cast<BooleanOp>(op));
+            }
+            py::dict d;
+            d["verts"] = r.verts;
+            d["tris"] = r.tris;
+            d["tri_uvs"] = r.tri_uvs;
+            d["face_ids"] = r.face_ids;
+            return d;
+        },
+        py::arg("a_verts"), py::arg("a_faces"), py::arg("a_uvs"), py::arg("b_verts"), py::arg("b_faces"),
+        py::arg("b_uvs"), py::arg("op"),
+        "a op b (0 union, 1 difference, 2 intersect) of closed meshes: {verts (flat xyz), tris (flat), "
+        "tri_uvs (flat uv per triangle corner), face_ids (source face per triangle; b's after a's)}.");
+    m.def(
+        "uv_unwrap",
+        [to_poly](const std::vector<std::array<double, 3>>& verts, const std::vector<std::vector<int>>& faces,
+                  int padding, int resolution) {
+            PolyMesh p = to_poly(verts, faces, py::none());
+            UnwrapResult r;
+            {
+                py::gil_scoped_release release;
+                r = uv_unwrap(p, padding, resolution);
+            }
+            py::dict d;
+            d["uvs"] = r.corner_uvs;
+            d["charts"] = r.charts;
+            d["width"] = r.width;
+            d["height"] = r.height;
+            return d;
+        },
+        py::arg("verts"), py::arg("faces"), py::arg("padding") = 2, py::arg("resolution") = 1024,
+        "Charts and packing (xatlas): {uvs (flat uv per corner), charts, width, height}.");
 
     m.def(
         "vdb_grids",

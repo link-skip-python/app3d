@@ -227,7 +227,9 @@ F3 search, presets and agents all go through the same path.
 - [x] Operators for agents: `mesh.select` / `select_all` / `select_by_normal` / `info` (watertight check, volume) and all of the above
 - [x] Edit Mode UI: G / R / S on vertices (axis constraints, view-axis rotation), E extrudes then slides along the normal (Esc takes it back), Ctrl R cuts the loop under the cursor, K knife (click points, Enter), vertex / edge / face select with face dots, box select per mode
 - [x] Fixed: consecutive undos of geometry edits could stick on an "Edit" step
-- [ ] Booleans (manifold) · modifier stack · geometry nodes engine · xatlas UVs · sculpting · texture / vertex / weight painting
+- [x] Booleans with Manifold (`cpp/src/geometry.cpp`): union / difference / intersect of closed solids, any transforms (mirrors too), UVs carried through; triangles stitched back into n-gons per source face. `object.boolean` operator; open meshes are refused with a reason
+- [x] Automatic UVs with xatlas (`uv.unwrap`, U): charts + packing for polygon meshes (xatlas patched for mixed face sizes)
+- [ ] Modifier stack · geometry nodes engine · sculpting · texture / vertex / weight painting
 
 ### Phase 6: Simulation and VFX
 Jolt rigid bodies · pre-fracture + activation · ballistics with slow-motion time scale · impact

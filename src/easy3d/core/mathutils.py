@@ -96,6 +96,22 @@ class Mat4:
                              + a[i4 + 2] * b[8 + j] + a[i4 + 3] * b[12 + j])
         return Mat4(r)
 
+    def inverted(self):
+        """General 4x4 inverse (Gauss-Jordan); raises ValueError when singular."""
+        a = [self.m[r * 4:r * 4 + 4] + [1.0 if r == c else 0.0 for c in range(4)] for r in range(4)]
+        for col in range(4):
+            piv = max(range(col, 4), key=lambda r: abs(a[r][col]))
+            if abs(a[piv][col]) < 1e-15:
+                raise ValueError("matrix is not invertible")
+            a[col], a[piv] = a[piv], a[col]
+            p = a[col][col]
+            a[col] = [x / p for x in a[col]]
+            for r in range(4):
+                if r != col and a[r][col] != 0.0:
+                    f = a[r][col]
+                    a[r] = [x - f * y for x, y in zip(a[r], a[col])]
+        return Mat4([a[r][4 + c] for r in range(4) for c in range(4)])
+
     def transform(self, v):
         """Transform a point, returning homogeneous (x, y, z, w)."""
         x, y, z = v[0], v[1], v[2]
