@@ -388,7 +388,7 @@ def frame_range_set(ctx, start=None, end=None, fps=None):
 # Stubs - everything below is waiting to be implemented.  TODO(impl)
 # =========================================================================
 
-_DESTRUCTIVE_STUBS = {"mesh.delete", "object.join", "object.transform_apply"}
+_DESTRUCTIVE_STUBS = {"object.join", "object.transform_apply"}
 
 for _id, _label, _key in [
     # file
@@ -407,17 +407,6 @@ for _id, _label, _key in [
     ("object.snap", "Snap", "Shift S"),
     ("object.constraint_add", "Add Constraint", ""),
     # mesh (Edit Mode)
-    ("mesh.extrude", "Extrude", "E"),
-    ("mesh.inset", "Inset Faces", "I"),
-    ("mesh.bevel", "Bevel", "Ctrl B"),
-    ("mesh.loopcut", "Loop Cut", "Ctrl R"),
-    ("mesh.knife", "Knife", "K"),
-    ("mesh.subdivide", "Subdivide", ""),
-    ("mesh.delete", "Delete Vertices", "X"),
-    ("mesh.merge", "Merge Vertices", "M"),
-    ("mesh.fill", "Fill", "F"),
-    ("mesh.separate", "Separate", "P"),
-    ("mesh.normals_recalc", "Recalculate Normals", "Shift N"),
     # uv / image
     ("uv.unwrap", "Unwrap", "U"),
     ("uv.smart_project", "Smart UV Project", ""),
@@ -442,6 +431,7 @@ for _id, _label, _key in [
 ]:
     stub_operator(_id, _label, shortcut=_key, destructive=_id in _DESTRUCTIVE_STUBS)
 
+from . import mesh_ops as _mesh_ops  # noqa: E402,F401  (Edit Mode)
 from . import anim_ops as _anim_ops  # noqa: E402,F401  (keyframes)
 from ..io import ops as _io_ops  # noqa: E402,F401  (file, import / export and undo operators)
 from ..materials import ops as _material_ops  # noqa: E402,F401  (nodes, images, library, UVs)

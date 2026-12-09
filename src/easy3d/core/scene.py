@@ -16,6 +16,7 @@ class Mesh:
         self.faces = [tuple(f) for f in (faces or [])]
         self.uvs = None                 # per face: ((u, v) per corner), parallel to faces (core/uvs.py)
         self.selected_verts: set[int] = set()   # Edit Mode selection
+        self.selected_faces: set[int] = set()   # Face select (explicit: see core/editmesh.py)
         self.vertex_colors = None       # TODO(impl): Vertex Paint layer
         self.vertex_groups = {}         # TODO(impl): Weight Paint groups
         self.version = 0                # bump with touch() after editing verts/faces (GPU re-upload)

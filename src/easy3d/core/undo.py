@@ -102,6 +102,8 @@ def _object_state(o):
         "geometry": geometry(mesh) if mesh else None,
         "mesh_name": mesh.name if mesh else None,
         "smooth_angle": mesh.smooth_angle if mesh else None,
+        "edit_selection": (frozenset(mesh.selected_verts), frozenset(getattr(mesh, "selected_faces", ())))
+        if mesh else None,
         "location": _vec(o.location), "rotation": _vec(o.rotation), "scale": _vec(o.scale),
         "visible": o.visible,
         "materials": tuple(o.materials), "active_material": o.active_material,
@@ -149,9 +151,14 @@ def restore(scene, state):
                 mesh.uvs = None if g.uvs is None else list(g.uvs)
                 mesh.touch()
                 # the restored geometry is the snapshot's: reuse it under the new version
-                mesh._undo_geometry = _rekey(g, mesh)
+                # (and the snapshot takes the new key, so the restored scene compares equal to it:
+                # otherwise the next undo would record the restore as a new "Edit" step)
+                mesh._undo_geometry = s["geometry"] = _rekey(g, mesh)
             mesh.name = s["mesh_name"]
             mesh.smooth_angle = s["smooth_angle"]
+            if s.get("edit_selection") is not None:
+                mesh.selected_verts = set(s["edit_selection"][0])
+                mesh.selected_faces = set(s["edit_selection"][1])
         o.location, o.rotation, o.scale = Vec3(*s["location"]), Vec3(*s["rotation"]), Vec3(*s["scale"])
         o.visible = s["visible"]
         o.materials = list(s["materials"])

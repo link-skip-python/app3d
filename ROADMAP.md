@@ -223,8 +223,11 @@ F3 search, presets and agents all go through the same path.
 - [x] F12 renders on a worker thread (GPU calls release the GIL); the Rendered viewport pauses while a final render owns the accumulation
 
 ### Phase 5: Modeling
-Extrude/inset/bevel, subdivide/merge/fill, booleans (manifold) · modifier stack · geometry nodes
-engine · xatlas UVs · sculpting · texture painting.
+- [x] Edit Mode operations (`core/editmesh.py`, pure Python on the polygon mesh, UVs carried / interpolated, selection left on the result): extrude (region, individual, edges), inset (region / individual, depth), bevel (edges, segments + profile; three rounded edges meet in a sphere-projected triangle grid), subdivide (quad grids, triangle grids, n-gon fans; neighbours get the edge points), merge (centre / cursor / first / last / collapse / by distance), delete (vert / edge / face / only faces), fill (boundary loops or loose points), loop cut (quad rings, open or closed, n cuts / factor), bisect (clear a side, fill the cut), knife (polyline in a view, cut only between its ends), recalc / flip normals, separate. Explicit face selection (`Mesh.selected_faces`); undo keeps the Edit Mode selection
+- [x] Operators for agents: `mesh.select` / `select_all` / `select_by_normal` / `info` (watertight check, volume) and all of the above
+- [x] Edit Mode UI: G / R / S on vertices (axis constraints, view-axis rotation), E extrudes then slides along the normal (Esc takes it back), Ctrl R cuts the loop under the cursor, K knife (click points, Enter), vertex / edge / face select with face dots, box select per mode
+- [x] Fixed: consecutive undos of geometry edits could stick on an "Edit" step
+- [ ] Booleans (manifold) · modifier stack · geometry nodes engine · xatlas UVs · sculpting · texture / vertex / weight painting
 
 ### Phase 6: Simulation and VFX
 Jolt rigid bodies · pre-fracture + activation · ballistics with slow-motion time scale · impact

@@ -32,7 +32,8 @@ from .. import menus, theme
 from .camera import OrbitCamera
 from .glyphs import GLYPHS
 from .gpu import GpuRenderer
-from .modal import AXES, LABELS, ModalTransform
+from ...core import editmesh as em
+from .modal import AXES, LABELS, ModalTransform, VertexTransform
 
 LIGHT_DIR = Vec3(0.35, 0.55, 0.75).normalized()   # in view space
 AXIS_COLORS = {"X": theme.AXIS_X, "Y": theme.AXIS_Y, "Z": theme.AXIS_Z}
@@ -112,6 +113,9 @@ class Viewport(QWidget):
         self._pick_faces = []       # (depth, QPolygonF, obj)
         self._pick_segments = []    # (QPointF, QPointF, obj)
         self._pick_verts = []       # (QPointF, vert index)   Edit Mode
+        self._pick_edges = []       # (QPointF, QPointF, (a, b))   Edit Mode
+        self._pick_face_dots = []   # (QPointF, depth, face index)   Edit Mode
+        self.knife = None           # Edit Mode knife: screen points clicked so far
         self._gizmo_handles = []    # (axis, [(QPointF, QPointF)])
         self._nav_hits = []         # (QPointF, view name)
         self.gpu = GpuRenderer()
@@ -215,6 +219,7 @@ class Viewport(QWidget):
         ground = [o for o in objs if o.props.get("ground")]
         rest = [o for o in objs if not o.props.get("ground")]
         self._pick_faces, self._pick_segments, self._pick_verts = [], [], []
+        self._pick_edges, self._pick_face_dots = [], []
 
         frame = None
         if self.gpu.active:
@@ -349,19 +354,45 @@ class Viewport(QWidget):
         obj = self.ctx.scene.active
         if obj is None or not isinstance(obj.data, Mesh):
             return
+        mesh = obj.data
+        mode = self.ctx.edit_select_mode
         MV = self._V @ obj.matrix_world()
-        vs = [MV.transform(v)[:3] for v in obj.data.verts]
+        vs = [MV.transform(v)[:3] for v in mesh.verts]
+        sel_faces = set(em.selected_faces(mesh)) if mode == "FACE" else set()
+        # selected faces: a translucent fill
+        if sel_faces:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 160, 40, 55))
+            for fi in sel_faces:
+                pts = [self._view_to_screen(*vs[v]) if -vs[v][2] >= self._near() else None for v in mesh.faces[fi]]
+                if all(q is not None for q in pts):
+                    p.drawPolygon(QPolygonF(pts))
+        hot = {em.edge_key(a, b) for fi in sel_faces for a, b in em.face_edges(mesh.faces[fi])}
+        sv = mesh.selected_verts
         p.setPen(QPen(QColor("#0a0a0a"), 1.2))
-        for a, b in obj.data.edges():
+        for a, b in mesh.edges():
             seg = self._clip_segment(vs[a], vs[b])
-            if seg:
-                if a in obj.data.selected_verts and b in obj.data.selected_verts:
-                    p.setPen(QPen(QColor(theme.VERT_SELECTED), 1.6))
-                    p.drawLine(seg[0], seg[1])
-                    p.setPen(QPen(QColor("#0a0a0a"), 1.2))
-                else:
-                    p.drawLine(seg[0], seg[1])
+            if not seg:
+                continue
+            self._pick_edges.append((seg[0], seg[1], (a, b)))
+            if (a, b) in hot or (not sel_faces and a in sv and b in sv):
+                p.setPen(QPen(QColor(theme.VERT_SELECTED), 1.6))
+                p.drawLine(seg[0], seg[1])
+                p.setPen(QPen(QColor("#0a0a0a"), 1.2))
+            else:
+                p.drawLine(seg[0], seg[1])
         p.setPen(Qt.PenStyle.NoPen)
+        if mode == "FACE":
+            for fi, f in enumerate(mesh.faces):
+                c = [sum(vs[v][k] for v in f) / len(f) for k in range(3)]
+                if -c[2] < self._near():
+                    continue
+                s = self._view_to_screen(*c)
+                if s is None:
+                    continue
+                self._pick_face_dots.append((s, -c[2], fi))
+                p.setBrush(QColor(theme.VERT_SELECTED if fi in sel_faces else theme.VERT))
+                p.drawRect(QRectF(s.x() - 2.5, s.y() - 2.5, 5, 5))
         for i, v in enumerate(vs):
             if -v[2] < self._near():
                 continue
@@ -369,8 +400,15 @@ class Viewport(QWidget):
             if s is None:
                 continue
             self._pick_verts.append((s, i))
-            p.setBrush(QColor(theme.VERT_SELECTED if i in obj.data.selected_verts else theme.VERT))
+            if mode == "FACE":
+                continue
+            p.setBrush(QColor(theme.VERT_SELECTED if i in sv else theme.VERT))
             p.drawEllipse(s, 3.2, 3.2)
+        if self.knife:
+            p.setPen(QPen(QColor(120, 255, 120), 1.6, Qt.PenStyle.DashLine))
+            pts = list(self.knife) + [QPointF(self.mapFromGlobal(QCursor.pos()))]
+            for a, b in zip(pts, pts[1:]):
+                p.drawLine(a, b)
 
     def _draw_glyphs(self, p, objs):
         scene = self.ctx.scene
@@ -569,6 +607,14 @@ class Viewport(QWidget):
             elif btn == Qt.MouseButton.RightButton:
                 self._finish_modal(False)
             return
+        if self.knife is not None:
+            if btn == Qt.MouseButton.LeftButton:
+                self.knife.append(QPointF(pos))
+            elif btn == Qt.MouseButton.RightButton:
+                self.knife = None
+                events.emit("status", "")
+            self.update()
+            return
         self._press, self._last, self._button, self._moved = pos, pos, btn, False
         shift = bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         ctrl = bool(e.modifiers() & Qt.KeyboardModifier.ControlModifier)
@@ -595,6 +641,9 @@ class Viewport(QWidget):
 
     def mouseMoveEvent(self, e):
         pos = e.position()
+        if self.knife is not None:
+            self.update()
+            return
         if self.modal:
             self.modal.update(pos)
             events.emit("status", self.modal.status_text())
@@ -671,21 +720,10 @@ class Viewport(QWidget):
         scene = self.ctx.scene
         if self.ctx.mode == "EDIT":
             obj = scene.active
-            best, best_d = None, 12.0
-            for s, i in self._pick_verts:
-                d = math.hypot(s.x() - pos.x(), s.y() - pos.y())
-                if d < best_d:
-                    best, best_d = i, d
             if obj is not None and isinstance(obj.data, Mesh):
-                if self.ctx.edit_select_mode != "VERT":
-                    not_implemented(f"{self.ctx.edit_select_mode.title()} select (using vertices)")
-                if not extend:
-                    obj.data.selected_verts.clear()
-                if best is not None:
-                    obj.data.selected_verts ^= {best} if extend else set()
-                    if not extend:
-                        obj.data.selected_verts.add(best)
+                self._edit_click(obj.data, pos, extend)
                 events.emit("selection")
+                undo.stack.checkpoint("Select")
             return
         hit = self._pick_object(pos)
         if hit is None:
@@ -695,15 +733,122 @@ class Viewport(QWidget):
             scene.select(hit, extend=extend, toggle=extend)
         undo.stack.checkpoint("Select")
 
+    def _edit_click(self, m, pos, extend):
+        mode = self.ctx.edit_select_mode
+        if mode == "FACE":
+            hit = None
+            near = [(math.hypot(s.x() - pos.x(), s.y() - pos.y()), d, fi) for s, d, fi in self._pick_face_dots]
+            near = [n for n in near if n[0] < 14]
+            if near:   # the front-most dot under the cursor
+                hit = min(near, key=lambda n: (n[1], n[0]))[2]
+            else:   # inside a face's outline, the nearest such face
+                best = None
+                MV = self._V @ self.ctx.scene.active.matrix_world()
+                vs = [MV.transform(v)[:3] for v in m.verts]
+                for s, d, fi in self._pick_face_dots:
+                    pts = [self._view_to_screen(*vs[v]) for v in m.faces[fi]]
+                    if all(q is not None for q in pts) and QPolygonF(pts).containsPoint(pos, Qt.FillRule.OddEvenFill):
+                        if best is None or d < best[0]:
+                            best = (d, fi)
+                hit = best[1] if best else None
+            faces = set(em.selected_faces(m)) if extend else set()
+            if hit is not None:
+                faces ^= {hit} if extend else set()
+                if not extend:
+                    faces.add(hit)
+            em.select(m, (), faces)
+            return
+        if mode == "EDGE":
+            best, best_d = None, 10.0
+            for a, b, e in self._pick_edges:
+                d = _dist_to_segment(pos, a, b)
+                if d < best_d:
+                    best, best_d = e, d
+            picked = set(best) if best else set()
+        else:
+            best, best_d = None, 12.0
+            for s, i in self._pick_verts:
+                d = math.hypot(s.x() - pos.x(), s.y() - pos.y())
+                if d < best_d:
+                    best, best_d = i, d
+            picked = {best} if best is not None else set()
+        verts = set(m.selected_verts) if extend else set()
+        if extend and picked and picked <= verts:
+            verts -= picked
+        else:
+            verts |= picked
+        em.select(m, verts)
+
+    def _edge_under_cursor(self):
+        pos = QPointF(self.mapFromGlobal(QCursor.pos()))
+        best, best_d = None, 14.0
+        for a, b, e in self._pick_edges:
+            d = _dist_to_segment(pos, a, b)
+            if d < best_d:
+                best, best_d = e, d
+        return best
+
+    def _knife_cut(self):
+        """Cut the active mesh along the clicked screen points (planes through the eye)."""
+        obj = self.ctx.scene.active
+        pts, self.knife = self.knife, None
+        if obj is None or not isinstance(obj.data, Mesh) or not pts or len(pts) < 2:
+            return
+        from ...core.mesh_ops import _to_local
+        eye = self.cam.eye()
+        rays = [self._screen_ray(q) for q in pts]
+        mesh = obj.data
+        local_eye = Vec3(*_to_local(obj, eye))
+        before = len(mesh.faces)
+        for (o0, d0), (o1, d1) in zip(rays, rays[1:]):
+            a = Vec3(*_to_local(obj, o0 + d0)) - local_eye
+            b = Vec3(*_to_local(obj, o1 + d1)) - local_eye
+            n = a.cross(b)
+            if n.length() < 1e-12:
+                continue
+            na, nb = n.cross(a), b.cross(n)   # inside the wedge between the two rays
+
+            def within(x, na=na, nb=nb):
+                v = x - local_eye
+                return v.dot(na) >= -1e-9 and v.dot(nb) >= -1e-9
+
+            em.bisect(mesh, local_eye, n.normalized(), faces=range(len(mesh.faces)), limit=within)
+        undo.stack.checkpoint("Knife")
+        log.info(f"Knife: {len(mesh.faces) - before} new faces")
+        events.emit("redraw")
+
+    def _screen_ray(self, q):
+        """(origin, direction) of the view ray through screen point q (world space)."""
+        f, r, u = self.cam.basis()
+        w, h = max(1, self.width()), max(1, self.height())
+        if self.cam.ortho:
+            s = self.cam.world_per_pixel(self.cam.distance, h)
+            o = self.cam.eye() + r * ((q.x() - w / 2) * s) - u * ((q.y() - h / 2) * s)
+            return o, f
+        s = self.cam.world_per_pixel(1.0, h)
+        d = f + r * ((q.x() - w / 2) * s) - u * ((q.y() - h / 2) * s)
+        return self.cam.eye(), d.normalized()
+
     def _box_select(self, rect, extend):
         scene = self.ctx.scene
         if self.ctx.mode == "EDIT":
             obj = scene.active
             if obj is not None and isinstance(obj.data, Mesh):
-                if not extend:
-                    obj.data.selected_verts.clear()
-                obj.data.selected_verts |= {i for s, i in self._pick_verts if rect.contains(s)}
+                m = obj.data
+                mode = self.ctx.edit_select_mode
+                if mode == "FACE":
+                    faces = {fi for s, _, fi in self._pick_face_dots if rect.contains(s)}
+                    if extend:
+                        faces |= set(em.selected_faces(m))
+                    em.select(m, (), faces)
+                else:
+                    inside = {i for s, i in self._pick_verts if rect.contains(s)}
+                    if mode == "EDGE":   # whole edges only
+                        inside = {v for a, b, (i, j) in self._pick_edges
+                                  if rect.contains(a) and rect.contains(b) for v in (i, j)}
+                    em.select(m, (m.selected_verts if extend else set()) | inside)
                 events.emit("selection")
+                undo.stack.checkpoint("Box Select")
             return
         hits = []
         for o in scene.objects:
@@ -720,6 +865,15 @@ class Viewport(QWidget):
     # Keyboard
     # =====================================================================
     def keyPressEvent(self, e):
+        if self.knife is not None:
+            k = _key_value(e.key())
+            if k in (_key_value(Qt.Key.Key_Return), _key_value(Qt.Key.Key_Enter), _key_value(Qt.Key.Key_Space)):
+                self._knife_cut()
+            elif k == _key_value(Qt.Key.Key_Escape):
+                self.knife = None
+            events.emit("status", "")
+            self.update()
+            return
         if self.modal:
             k = _key_value(e.key())
             if k == _key_value(Qt.Key.Key_Escape):
@@ -745,9 +899,7 @@ class Viewport(QWidget):
         if kind == "op":
             operators.call(arg)
         elif kind == "modal":
-            if ctx.mode == "EDIT":
-                not_implemented(f"Edit Mode {arg.title()} (vertex transform)")   # TODO(impl)
-            elif ctx.mode in ("OBJECT", "POSE"):
+            if ctx.mode in ("OBJECT", "POSE", "EDIT"):
                 self._start_modal(arg, QPointF(self.mapFromGlobal(QCursor.pos())))
         elif kind == "menu" and arg == "add":
             if ctx.mode == "OBJECT":
@@ -786,20 +938,56 @@ class Viewport(QWidget):
         elif action == "duplicate_move":
             if operators.call("object.duplicate"):
                 self._start_modal("MOVE", QPointF(self.mapFromGlobal(QCursor.pos())))
+        elif action == "extrude_move":   # E: extrude, then slide along the normal
+            obj = scene.active
+            if obj is not None and isinstance(obj.data, Mesh):
+                m = obj.data
+                faces = em.selected_faces(m)
+                axis = None
+                if faces:
+                    n = em.region_normal(m, faces)
+                    M = obj.matrix_world()
+                    axis = Vec3(*M.transform_dir(n)).normalized()
+                before = (list(m.verts), list(m.faces), em._uvs(m), set(m.selected_verts),
+                          set(getattr(m, "selected_faces", ())))
+
+                def revert(m=m, b=before):
+                    em._set(m, b[0], b[1], b[2], sel_verts=b[3], sel_faces=b[4], compact=False)
+                    events.emit("redraw")
+
+                with undo.stack.paused():
+                    out = operators.call("mesh.extrude", distance=0.0, offset=None if faces else [0, 0, 0])
+                if out:
+                    self._start_modal("MOVE", QPointF(self.mapFromGlobal(QCursor.pos())), axis_vec=axis)
+                    if self.modal is not None:
+                        self.modal.label, self.modal.revert = "Extrude", revert
+                    else:
+                        revert()
+        elif action == "loopcut_hover":   # Ctrl R: a loop through the edge under the cursor
+            edge = self._edge_under_cursor()
+            if edge is None:
+                log.info("Loop Cut: hover an edge first")
+            else:
+                operators.call("mesh.loopcut", edge=list(edge))
+        elif action == "knife_start":
+            self.knife = []
+            events.emit("status", "Knife: click points • Enter cut • Esc cancel")
         elif action in ("edit_select_all", "edit_deselect_all"):
             obj = scene.active
             if obj is not None and isinstance(obj.data, Mesh):
-                obj.data.selected_verts = set(range(len(obj.data.verts))) if action == "edit_select_all" else set()
-                events.emit("selection")
+                operators.call("mesh.select_all", action="SELECT" if action == "edit_select_all" else "DESELECT")
         else:
             not_implemented(f"Action '{action}'")
         self.update()
 
     # -- modal helpers ---------------------------------------------------------
-    def _start_modal(self, kind, pos, axis=None, release_confirms=False):
-        modal = ModalTransform(self, kind, pos, axis, release_confirms)
+    def _start_modal(self, kind, pos, axis=None, release_confirms=False, axis_vec=None):
+        if self.ctx.mode == "EDIT":
+            modal = VertexTransform(self, kind, pos, axis, release_confirms, axis_vec)
+        else:
+            modal = ModalTransform(self, kind, pos, axis, release_confirms)
         if not modal.valid:
-            log.info("Select an object first")
+            log.info("Select vertices first" if self.ctx.mode == "EDIT" else "Select an object first")
             return
         self.modal = modal
         undo.stack.pause()      # the transform becomes one step when it is confirmed
@@ -809,14 +997,18 @@ class Viewport(QWidget):
 
     def _finish_modal(self, confirm):
         kind = self.modal.kind
+        label = getattr(self.modal, "label", None) or LABELS.get(kind, "Transform")
         if confirm:
             self.modal.confirm()
         else:
             self.modal.cancel()
+            revert = getattr(self.modal, "revert", None)
+            if revert is not None:   # a cancelled extrude takes its new geometry back too
+                revert()
         self.modal = None
         undo.stack.resume()
         if confirm:
-            undo.stack.checkpoint(LABELS.get(kind, "Transform"))
+            undo.stack.checkpoint(label)
         self.releaseMouse()
         events.emit("status", "")
         self.update()

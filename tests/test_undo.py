@@ -135,3 +135,14 @@ def test_history_jump(ctx):
     assert any("Add Object" in h for h in hist)
     call("ed.undo_history", step=0)
     assert names(ctx) == ["Baseplate"]
+
+
+def test_consecutive_geometry_undos(ctx):
+    """Restoring geometry must not count as a new edit (the next undo used to get stuck)."""
+    cube = call("object.add", kind="CUBE")
+    call("uv.project", mode="SPHERE")
+    call("uv.project", mode="BOX")
+    call("uv.clear")
+    for label in ("Clear UVs", "Project UVs", "Project UVs", "Add Object"):
+        assert call("ed.undo") == f"undid {label}"
+    assert cube not in ctx.scene.objects

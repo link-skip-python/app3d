@@ -124,3 +124,53 @@ def test_recovery_prompt(ctx, win, monkeypatch):
     monkeypatch.setattr(QMessageBox, "exec", lambda self: QMessageBox.StandardButton.Discard)
     win.close()
     assert not os.path.exists(autosave._paths()[1])
+
+
+def _edit_cube(ctx, win):
+    from easy3d.core import editmesh as em
+    cube = operators.call("object.add", kind="CUBE")
+    operators.call("object.mode_set", mode="EDIT")
+    vp = win.viewport
+    vp.cam.set_view("TOP")
+    vp.frame_objects([cube])
+    vp.grab()                                         # paints (collects pick data) even when not exposed
+    return cube, vp, em
+
+
+def test_edit_mode_extrude_and_cancel(ctx, win):
+    cube, vp, em = _edit_cube(ctx, win)
+    try:
+        operators.call("mesh.select_by_normal", direction=[0, 0, 1])
+        c = QPointF(vp.rect().center())
+        vp.run_action("extrude_move")
+        assert vp.modal is not None and vp.modal.axis_vec is not None
+        vp.modal.update(QPointF(c.x(), c.y() - 60))
+        vp._finish_modal(False)                      # cancel: the extrusion is taken back
+        assert len(cube.data.faces) == 6
+        vp.run_action("extrude_move")
+        vp.modal.update(QPointF(c.x() + 3, c.y() - 3))
+        vp._finish_modal(True)
+        assert len(cube.data.faces) == 10 and stack.steps[-1].label == "Extrude"
+        assert em.manifold_report(cube.data)["boundary"] == 0
+    finally:
+        operators.call("object.mode_set", mode="OBJECT")
+
+
+def test_edit_mode_face_click_and_knife(ctx, win):
+    cube, vp, em = _edit_cube(ctx, win)
+    try:
+        ctx.edit_select_mode = "FACE"
+        vp.grab()
+        c = QPointF(vp.rect().center())
+        vp._click_select(c, False)                   # top view: the top face's dot is in the middle
+        top = em.selected_faces(cube.data)
+        assert len(top) == 1 and em.face_normal(cube.data.verts, cube.data.faces[top[0]]).z > 0.9
+        ctx.edit_select_mode = "VERT"
+        before = len(cube.data.faces)
+        vp.knife = [QPointF(c.x() - 400, c.y() + 5), QPointF(c.x() + 400, c.y() + 5)]
+        vp._knife_cut()                              # straight across, through the top and the bottom
+        assert len(cube.data.faces) > before
+        assert em.manifold_report(cube.data)["boundary"] == 0
+    finally:
+        ctx.edit_select_mode = "VERT"
+        operators.call("object.mode_set", mode="OBJECT")

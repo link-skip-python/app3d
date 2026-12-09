@@ -61,6 +61,12 @@ class Vec3:
     def length(self):
         return math.sqrt(self.dot(self))
 
+    def length_squared(self):
+        return self.dot(self)
+
+    def lerp(self, o, t):
+        return Vec3(self.x + (o[0] - self.x) * t, self.y + (o[1] - self.y) * t, self.z + (o[2] - self.z) * t)
+
     def normalized(self):
         n = self.length()
         return self * (1.0 / n) if n > 1e-12 else Vec3()
