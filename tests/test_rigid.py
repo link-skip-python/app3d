@@ -90,3 +90,53 @@ def test_apply_and_remove(ctx):
     assert "rigid_body" not in cube.simulations
     with pytest.raises(ValueError):
         call("rigidbody.add", object="nope")
+
+
+# -- fracture ------------------------------------------------------------------------------------
+from easy3d.sim import fracture  # noqa: E402
+
+
+def _wall(ctx, pieces=24):
+    _clear(ctx)
+    ctx.scene.frame_start, ctx.scene.frame_end = 1, 60
+    call("scene.frame_set", frame=1)
+    call("object.add", kind="PLANE")
+    call("object.transform_set", scale=[10, 10, 1])
+    call("rigidbody.add", type="PASSIVE", shape="BOX")
+    call("object.add", kind="CUBE")
+    call("object.transform_set", location=[0, 0, 1])
+    wall = ctx.scene.active
+    res = call("rigidbody.fracture", pieces=pieces, seed=3, impact=[-1, 0, 1.2], spread=0.6)
+    return wall, [o for o in ctx.scene.objects if o.name in res["pieces"]]
+
+
+@pytest.mark.skipif(not fracture.available(), reason="no native fracture")
+def test_fracture_pieces_fill_the_object(ctx):
+    wall, pieces = _wall(ctx)
+    assert not wall.visible and "rigid_body" not in wall.simulations
+    assert 20 <= len(pieces) <= 24
+    mass = sum(p.simulations["rigid_body"].settings["mass"] for p in pieces)
+    assert mass == pytest.approx(8000.0, rel=1e-3)          # 2 m cube at 1000 kg/m^3, split by volume
+    for p in pieces:
+        assert p.props["fracture_interior_faces"]           # every piece has cut faces
+        assert all(len(f) >= 3 for f in p.data.faces)
+        assert p.simulations["rigid_body"].settings["start_deactivated"]
+    near = [p for p in pieces if p.location[0] < -0.4]
+    far = [p for p in pieces if p.location[0] > 0.4]
+    assert len(near) > len(far)                             # crowded around the impact side
+
+
+@pytest.mark.skipif(not fracture.available(), reason="no native fracture")
+def test_fractured_wall_stands_until_hit(ctx):
+    _, pieces = _wall(ctx)
+    start = {p.name: p.location.copy() for p in pieces}
+    call("scene.frame_set", frame=40)
+    moved = max((p.location - start[p.name]).length() for p in pieces)
+    assert moved < 0.01                                     # asleep: stands without a hit
+    call("scene.frame_set", frame=1)
+    call("object.add", kind="UV_SPHERE")
+    call("object.transform_set", location=[-4, 0, 1.2], scale=[0.3, 0.3, 0.3])
+    call("rigidbody.add", shape="SPHERE", mass=200, initial_velocity=[25, 0, 0])
+    call("scene.frame_set", frame=40)
+    moved = sorted((p.location - start[p.name]).length() for p in pieces)
+    assert moved[-1] > 0.5                                  # shattered

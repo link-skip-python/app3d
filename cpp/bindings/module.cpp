@@ -260,6 +260,36 @@ PYBIND11_MODULE(_core, m) {
         "a op b (0 union, 1 difference, 2 intersect) of closed meshes: {verts (flat xyz), tris (flat), "
         "tri_uvs (flat uv per triangle corner), face_ids (source face per triangle; b's after a's)}.");
     m.def(
+        "voronoi_fracture",
+        [to_poly](const std::vector<std::array<double, 3>>& verts, const std::vector<std::vector<int>>& faces,
+                  const py::object& uvs, const std::vector<std::array<double, 3>>& seeds, int threads) {
+            PolyMesh p = to_poly(verts, faces, uvs);
+            std::vector<double> flat;
+            for (const auto& q : seeds) flat.insert(flat.end(), q.begin(), q.end());
+            std::vector<BooleanResult> cells;
+            {
+                py::gil_scoped_release release;
+                cells = voronoi_fracture(p, flat, threads);
+            }
+            py::list out;
+            for (const BooleanResult& r : cells) {
+                if (r.tris.empty()) {
+                    out.append(py::none());
+                    continue;
+                }
+                py::dict d;
+                d["verts"] = r.verts;
+                d["tris"] = r.tris;
+                d["tri_uvs"] = r.tri_uvs;
+                d["face_ids"] = r.face_ids;
+                out.append(d);
+            }
+            return out;
+        },
+        py::arg("verts"), py::arg("faces"), py::arg("uvs"), py::arg("seeds"), py::arg("threads") = 0,
+        "Split a closed mesh into the Voronoi cells around seeds: one dict per seed like mesh_boolean's "
+        "(face_ids -1 on the new inside faces), or None where the cell misses the solid.");
+    m.def(
         "uv_unwrap",
         [to_poly](const std::vector<std::array<double, 3>>& verts, const std::vector<std::vector<int>>& faces,
                   int padding, int resolution) {

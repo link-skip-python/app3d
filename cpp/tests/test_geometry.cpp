@@ -112,3 +112,36 @@ TEST_CASE("voxel remesh keeps the volume of a closed box and refuses open meshes
     CHECK_THROWS(voxel_remesh(open, 0.1));
     CHECK_THROWS(voxel_remesh(b, 0.001));        // too many voxels
 }
+
+TEST_CASE("voronoi fracture splits a solid into cells that fill it", "[geometry][fracture]") {
+    const PolyMesh m = box(0, 0, 0, 2);
+    std::vector<double> seeds;
+    unsigned s = 12345;
+    auto rnd = [&] { return (s = s * 1664525u + 1013904223u) / 4294967296.0; };
+    for (int i = 0; i < 24; ++i) seeds.insert(seeds.end(), {2 * rnd(), 2 * rnd(), 2 * rnd()});
+    seeds.insert(seeds.end(), {9, 9, 9});   // outside: its cell misses the box
+    const std::vector<BooleanResult> cells = voronoi_fracture(m, seeds, 4);
+    REQUIRE(cells.size() == 25);
+    CHECK(cells[24].tris.empty());
+    double total = 0;
+    int inside = 0, outside = 0;
+    for (size_t i = 0; i < 24; ++i) {
+        const BooleanResult& c = cells[i];
+        REQUIRE(!c.tris.empty());
+        CHECK(volume(c) > 0);
+        total += volume(c);
+        // every vertex is nearer its own seed than any other (up to rounding)
+        for (size_t v = 0; v < c.verts.size(); v += 3) {
+            auto d2 = [&](size_t k) {
+                double d = 0;
+                for (int a = 0; a < 3; ++a) d += (c.verts[v + a] - seeds[3 * k + a]) * (c.verts[v + a] - seeds[3 * k + a]);
+                return d;
+            };
+            for (size_t k = 0; k < 24; ++k) REQUIRE(d2(i) <= d2(k) + 1e-4);
+        }
+        for (int f : c.face_ids) (f < 0 ? inside : outside)++;
+    }
+    CHECK(total == Approx(8.0).epsilon(1e-4));
+    CHECK(inside > 0);
+    CHECK(outside > 0);
+}

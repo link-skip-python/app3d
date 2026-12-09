@@ -31,6 +31,11 @@ std::vector<int> triangulate_faces(const PolyMesh& m, std::vector<int>& tri_face
 // a op b. Throws std::runtime_error if an input is not a closed manifold solid.
 BooleanResult mesh_boolean(const PolyMesh& a, const PolyMesh& b, BooleanOp op);
 
+// Voronoi pre-fracture: the solid split into the cells around `seeds` (x, y, z each). One result per
+// seed, in seed order (empty where the cell misses the solid); face_ids is -1 on the new inside faces and the source
+// face (or 0 when unknown) elsewhere. `threads` 0 = one per core. Throws if the mesh is not a closed solid.
+std::vector<BooleanResult> voronoi_fracture(const PolyMesh& m, const std::vector<double>& seeds, int threads = 0);
+
 struct UnwrapResult {
     std::vector<double> corner_uvs;   // u, v per corner of the input, in [0, 1]
     int charts = 0;

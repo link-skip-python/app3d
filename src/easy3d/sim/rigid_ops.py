@@ -1,7 +1,7 @@
 """Rigid body operators for agents and the UI (the simulation itself is sim/rigid.py)."""
 
 from ..core import events
-from ..core.operators import BOOL, NUMBER, STRING, enum, described, operator, schema
+from ..core.operators import BOOL, INTEGER, NUMBER, STRING, VEC3, enum, described, operator, schema
 from ..core.scene import Mesh
 from . import base, rigid
 
@@ -89,3 +89,28 @@ def op_apply(ctx, objects=None):
     w.invalidate()
     events.emit("transform")
     return [o.name for o in objs]
+
+
+@operator("rigidbody.fracture", "Fracture",
+          "Pre-fracture a closed mesh into Voronoi pieces (new objects '<name>_cell_###'; the original is hidden). "
+          "With rigid=true (default) the pieces become sleeping Active rigid bodies that shatter when hit: pair with "
+          "a thrown or animated object, or ballistics. impact=[x,y,z] crowds small pieces around that point "
+          "(spread = how far, metres); otherwise pieces are even. Returns the piece names.",
+          params=schema(object=OBJ, pieces=described(INTEGER, "about how many (2..500, default 20)"),
+                        seed=INTEGER, impact=VEC3, spread=NUMBER, rigid=BOOL,
+                        hide_original=BOOL))
+def op_fracture(ctx, object=None, pieces=20, seed=0, impact=None, spread=None, rigid=True, hide_original=True):
+    from . import fracture
+    obj = _object(ctx, object)
+    made = fracture.fracture(ctx.scene, obj, count=pieces, seed=seed, impact=impact, spread=spread,
+                             rigid=rigid, hide_original=hide_original)
+    if rigid:
+        _rigid_world_reset(ctx)
+    events.emit("scene")
+    return {"pieces": [o.name for o in made], "original": obj.name}
+
+
+def _rigid_world_reset(ctx):
+    w = rigid.world(ctx.scene)
+    w.sig = None
+    w.invalidate()

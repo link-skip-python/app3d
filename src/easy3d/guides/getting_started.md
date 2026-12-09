@@ -75,6 +75,10 @@ frame, or `rigidbody.bake`, then `screenshot` to see where things landed. Change
 first frame and the simulation starts again. `rigidbody.apply` keeps the current pose as the new
 start (let a pile settle, then apply). `initial_velocity` throws an object.
 
+To make something shatter, `rigidbody.fracture` it (`pieces`, and `impact=[x, y, z]` with `spread`
+for small shards where it is hit): the pieces sleep until something hits them, e.g. a sphere added
+with `rigidbody.add` and `initial_velocity` aimed at the wall.
+
 ## Things to know
 - Tools whose description says **NOT IMPLEMENTED YET** are placeholders. They only log a message.
 - Destructive tools (delete, bake all, open file) **ask the user** in the app first and may be

@@ -1,10 +1,12 @@
 #include "easy3d/geometry.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <map>
 #include <memory>
 #include <stdexcept>
+#include <thread>
 
 #include "manifold/manifold.h"
 #include "manifold/polygon.h"
@@ -71,6 +73,8 @@ manifold::MeshGL to_meshgl(const PolyMesh& m, int num_prop, int face_offset) {
     for (size_t t = 0; t < tri_face.size(); ++t) g.faceID[t] = static_cast<uint32_t>(tri_face[t] + face_offset);
     return g;
 }
+
+BooleanResult to_result(const manifold::MeshGL& g, bool uvs);
 
 }  // namespace
 
@@ -143,7 +147,12 @@ BooleanResult mesh_boolean(const PolyMesh& a, const PolyMesh& b, BooleanOp op) {
     manifold::Manifold r = ma.Boolean(mb, kind);
     if (r.Status() != manifold::Manifold::Error::NoError)
         throw std::runtime_error(std::string("the boolean failed: ") + status_text(r.Status()));
-    const manifold::MeshGL g = r.GetMeshGL();
+    return to_result(r.GetMeshGL(), uvs);
+}
+
+namespace {
+
+BooleanResult to_result(const manifold::MeshGL& g, bool uvs) {
     const size_t nv = g.NumVert();
     // vertices split for UV seams share a position: map them to one
     std::vector<uint32_t> canon(nv);
@@ -173,6 +182,72 @@ BooleanResult mesh_boolean(const PolyMesh& a, const PolyMesh& b, BooleanOp op) {
         out.face_ids.push_back(t < g.faceID.size() ? static_cast<int>(g.faceID[t]) : -1);
     }
     return out;
+}
+
+}  // namespace
+
+std::vector<BooleanResult> voronoi_fracture(const PolyMesh& m, const std::vector<double>& seeds, int threads) {
+    const bool uvs = !m.corner_uvs.empty();
+    const int num_prop = uvs ? 5 : 3;
+    const manifold::MeshGL source = to_meshgl(m, num_prop, 0);
+    const uint32_t surface_id = manifold::Manifold::ReserveIDs(1);
+    manifold::Manifold probe = manifold::Manifold(source);
+    if (probe.Status() != manifold::Manifold::Error::NoError)
+        throw std::runtime_error(std::string("the object cannot be fractured: ") + status_text(probe.Status()));
+    const manifold::Box box = probe.BoundingBox();
+    const manifold::vec3 pad = (box.max - box.min) * 0.05 + manifold::vec3(1e-3);
+    const manifold::vec3 lo = box.min - pad, hi = box.max + pad;
+    const size_t n = seeds.size() / 3;
+    auto seed = [&](size_t i) { return manifold::vec3(seeds[3 * i], seeds[3 * i + 1], seeds[3 * i + 2]); };
+
+    std::vector<BooleanResult> cells(n);
+    std::atomic<size_t> next{0};
+    auto work = [&] {
+        // each thread its own copy: Manifold's lazy CSG nodes are not shared across threads
+        const manifold::Manifold solid = manifold::Manifold(source).AsOriginal(static_cast<int>(surface_id));
+        std::vector<std::pair<double, size_t>> order;
+        for (size_t i; (i = next.fetch_add(1)) < n;) {
+            const manifold::vec3 si = seed(i);
+            order.clear();
+            for (size_t j = 0; j < n; ++j)
+                if (j != i) order.push_back({manifold::la::length2(seed(j) - si), j});
+            std::sort(order.begin(), order.end());
+            manifold::Manifold cell = manifold::Manifold::Cube(hi - lo).Translate(lo);
+            for (const auto& [d2, j] : order) {
+                // a bisector farther than the cell's farthest corner cannot cut it
+                const manifold::Box b = cell.BoundingBox();
+                double reach = 0;
+                for (int c = 0; c < 8; ++c) {
+                    const manifold::vec3 corner((c & 1) ? b.max.x : b.min.x, (c & 2) ? b.max.y : b.min.y,
+                                                (c & 4) ? b.max.z : b.min.z);
+                    reach = std::max(reach, manifold::la::length2(corner - si));
+                }
+                if (d2 > 4.0 * reach) break;
+                const manifold::vec3 sj = seed(j), nrm = si - sj;
+                if (manifold::la::length2(nrm) < 1e-20) continue;   // duplicate seed: first one wins
+                cell = cell.TrimByPlane(nrm, manifold::la::dot(manifold::la::normalize(nrm), (si + sj) * 0.5));
+                if (cell.IsEmpty()) break;
+            }
+            if (cell.IsEmpty()) continue;
+            const manifold::Manifold piece = solid ^ cell;
+            if (piece.Status() != manifold::Manifold::Error::NoError || piece.IsEmpty()) continue;
+            const manifold::MeshGL g = piece.GetMeshGL();
+            BooleanResult r = to_result(g, uvs);
+            for (size_t run = 0; run < g.runOriginalID.size(); ++run) {
+                const bool surface = g.runOriginalID[run] == surface_id;
+                for (uint32_t t = g.runIndex[run] / 3; t < g.runIndex[run + 1] / 3; ++t)
+                    r.face_ids[t] = surface ? std::max(r.face_ids[t], 0) : -1;
+            }
+            cells[i] = std::move(r);
+        }
+    };
+    const int count = std::max(1, std::min<int>(threads > 0 ? threads : static_cast<int>(std::thread::hardware_concurrency()),
+                                                static_cast<int>(n)));
+    std::vector<std::thread> pool;
+    for (int t = 1; t < count; ++t) pool.emplace_back(work);
+    work();
+    for (auto& t : pool) t.join();
+    return cells;
 }
 
 UnwrapResult uv_unwrap(const PolyMesh& m, int padding, int resolution) {
