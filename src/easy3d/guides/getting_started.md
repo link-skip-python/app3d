@@ -100,7 +100,8 @@ on meshes inside it (`behavior` INFLOW, OUTFLOW or GEOMETRY, `velocity` to blow)
 `smoke.obstacle_add` on things the gas flows around. Emitters and obstacles follow their keyframes.
 `scene.frame_set` to a later frame simulates up to it (`smoke.stats` tells how much smoke and flame
 there is and how high); the smoke and flames render in the path tracer (`render.write`, or the
-viewport's Rendered shading); the viewport draws the domain as a dashed box.
+viewport's Rendered shading); the viewport draws the domain as a dashed box. `smoke.export_vdb filepath=folder`
+writes the frames as OpenVDB files (density and flame) for Blender, Houdini and others.
 
 ## Liquids
 `liquid.domain_add` on a box makes it a tank (`resolution`, default 64; `mesh_subdivide=2` for a finer

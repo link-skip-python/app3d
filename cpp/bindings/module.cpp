@@ -675,6 +675,38 @@ PYBIND11_MODULE(_core, m) {
         "Soft puffs (flat x, y, z, radius, density per puff) splatted into a dense block with fractal noise, in "
         "read_vdb's form: {name, nx, ny, nz, index_min, index_max, step, index_to_world, max_value, values}.");
     m.def(
+        "write_vdb",
+        [](const std::string& path, const py::list& grids, float threshold) {
+            std::vector<VdbVolume> vols;
+            for (const auto& item : grids) {
+                const auto d = item.cast<py::dict>();
+                VdbVolume v;
+                v.name = d.contains("name") ? d["name"].cast<std::string>() : std::string("density");
+                v.nx = d["nx"].cast<int>();
+                v.ny = d["ny"].cast<int>();
+                v.nz = d["nz"].cast<int>();
+                if (d.contains("index_min")) {
+                    const auto mn = d["index_min"].cast<std::vector<int>>();
+                    if (mn.size() == 3) std::copy(mn.begin(), mn.end(), v.index_min.begin());
+                }
+                v.step = d.contains("step") ? d["step"].cast<int>() : 1;
+                const auto t = d["index_to_world"].cast<std::vector<double>>();
+                if (t.size() != 16) throw py::value_error("index_to_world needs 16 values");
+                std::copy(t.begin(), t.end(), v.index_to_world.begin());
+                const std::string bytes = d["values"].cast<std::string>();
+                if (bytes.size() != size_t(v.nx) * v.ny * v.nz * sizeof(float))
+                    throw py::value_error("values: nx * ny * nz float32 expected");
+                v.values.resize(size_t(v.nx) * v.ny * v.nz);
+                std::memcpy(v.values.data(), bytes.data(), bytes.size());
+                vols.push_back(std::move(v));
+            }
+            py::gil_scoped_release release;
+            write_vdb(path, vols, threshold);
+        },
+        py::arg("path"), py::arg("grids"), py::arg("threshold") = 1e-4f,
+        "Write grids in read_vdb's form (a list of dicts: name, nx, ny, nz, index_to_world, values; index_min, "
+        "step optional) as sparse float grids in one OpenVDB file.");
+    m.def(
         "read_vdb",
         [](const std::string& path, const std::string& grid, int max_resolution, const py::object& like) {
             VdbVolume v, box;

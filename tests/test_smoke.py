@@ -111,3 +111,19 @@ def test_switching_off_hides_the_gas(ctx):
     assert not gas.visible
     with pytest.raises(Exception):
         call("smoke.emitter_add", kind="PLASMA")
+
+
+def test_export_vdb_reads_back(ctx, tmp_path):
+    from easy3d.render import volumes
+    _scene(ctx, frames=6)
+    _, dom, _ = _emitter(ctx, kind="FIRE")
+    out = call("smoke.export_vdb", filepath=str(tmp_path / "fire_####"), frame_start=3, frame_end=6)
+    assert out["files"] == 4 and out["last"].endswith("fire_0006.vdb")
+    names = [g["name"] for g in volumes.grids(out["last"])]
+    assert names == ["density", "flame"]
+    back = volumes.read(out["last"] + "#density")
+    c = smoke.cache_of(dom)
+    assert sum(_values(back)) == pytest.approx(sum(v for v in _values(c.grid(6)) if v > 1e-4), rel=1e-4)
+    with pytest.raises(Exception):
+        call("smoke.export_vdb", filepath=str(tmp_path / "fire_####"), frame_start=3, frame_end=6)
+    call("smoke.export_vdb", filepath=str(tmp_path / "fire_####"), frame_start=3, frame_end=6, overwrite=True)

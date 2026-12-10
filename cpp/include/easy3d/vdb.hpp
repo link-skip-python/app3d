@@ -47,6 +47,11 @@ VdbVolume read_vdb_like(const std::string& path, const std::string& grid, const 
 VdbVolume splat_puffs(const std::vector<double>& puffs, double voxel, double noise = 0.5, uint32_t seed = 0,
                       int max_resolution = 96, double noise_scale = 0.05);
 
+// Writes dense blocks (read_vdb's form: index_min, step, an axis-aligned index_to_world) as sparse
+// float grids in one .vdb file (OpenVDB format 224, active values only, uncompressed) that OpenVDB,
+// Blender and Houdini read. Voxels at or below `threshold` are left out.
+void write_vdb(const std::string& path, const std::vector<VdbVolume>& grids, float threshold = 1e-4f);
+
 // Exposed for tests.
 std::vector<uint8_t> blosc_decompress(const uint8_t* src, size_t size);
 size_t lz4_decompress_block(const uint8_t* src, size_t src_size, uint8_t* dst, size_t dst_size);

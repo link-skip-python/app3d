@@ -224,3 +224,55 @@ def op_liquid_stats(ctx, object=None):
     if verts:
         out["bounds"] = [[min(v[a] for v in verts) for a in range(3)], [max(v[a] for v in verts) for a in range(3)]]
     return out
+
+
+@operator("smoke.export_vdb", "Export Smoke as OpenVDB",
+          "Write a smoke domain's frames as OpenVDB files (density, plus flame where something burns) that "
+          "Blender, Houdini and other tools read. filepath: a folder (files <domain>_0001.vdb ...) or a name "
+          "with #### for the frame number. Simulates the frames first if needed. Will not replace existing files "
+          "unless overwrite is true.",
+          params=schema(["filepath"], filepath=STRING, object=described(STRING, "Domain; default: the first"),
+                        frame_start=INTEGER, frame_end=INTEGER, overwrite={"type": "boolean"}))
+def op_export_vdb(ctx, filepath, object=None, frame_start=None, frame_end=None, overwrite=False):
+    import os
+    from ..core.native import core
+    if core is None or not hasattr(core, "write_vdb"):
+        raise RuntimeError("Writing OpenVDB files needs the native core (easy3d._core)")
+    doms = smoke.domains(ctx.scene)
+    dom = next((d for d in doms if d.name == object), None) if object else (doms[0] if doms else None)
+    if dom is None:
+        raise ValueError("No such smoke domain (smoke.domain_add or smoke.quick)")
+    scene = ctx.scene
+    first = scene.frame_start if frame_start is None else max(scene.frame_start, int(frame_start))
+    last = scene.frame_end if frame_end is None else min(scene.frame_end, int(frame_end))
+    if last < first:
+        raise ValueError(f"No frames between {first} and {last}")
+    path = os.path.abspath(os.path.expanduser(str(filepath)))
+    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in dom.name)
+
+    def target(f):
+        if "#" in os.path.basename(path):
+            n = os.path.basename(path).count("#")
+            name = os.path.basename(path).replace("#" * n, f"{f:0{n}d}", 1)
+            if not name.lower().endswith(".vdb"):
+                name += ".vdb"
+            return os.path.join(os.path.dirname(path), name)
+        return os.path.join(path, f"{safe}_{f:04d}.vdb")
+
+    paths = [target(f) for f in range(first, last + 1)]
+    existing = [p for p in paths if os.path.exists(p)]
+    if existing and not overwrite:
+        raise ValueError(f"{existing[0]} exists ({len(existing)} of the files); pass overwrite=true to replace them")
+    os.makedirs(os.path.dirname(paths[0]), exist_ok=True)
+    c = smoke.cache_of(dom)
+    c.ensure(scene, last)
+    written = 0
+    for f, p in zip(range(first, last + 1), paths):
+        c.ensure(scene, f)
+        grids = [c.grid(f, "density")]
+        flame = c.grid(f, "flame")
+        if flame["max_value"] > 1e-4:
+            grids.append(flame)
+        core.write_vdb(p, grids)
+        written += 1
+    return {"domain": dom.name, "files": written, "first": paths[0], "last": paths[-1]}

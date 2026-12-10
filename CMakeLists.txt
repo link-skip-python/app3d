@@ -102,6 +102,7 @@ add_library(easy3d_engine STATIC
     cpp/src/physics.cpp
     cpp/src/ktx2.cpp
     cpp/src/vdb.cpp
+    cpp/src/vdb_write.cpp
     cpp/src/volume_splat.cpp
     cpp/src/math.cpp
     cpp/src/mesh.cpp

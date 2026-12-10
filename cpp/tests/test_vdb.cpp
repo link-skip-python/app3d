@@ -3,6 +3,7 @@
 #include <catch_amalgamated.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -302,4 +303,56 @@ TEST_CASE("Splatted puffs: soft balls in world space, noise, the resolution cap"
     for (float x : s.values) mass += x;
     const double big = 0.1 * 0.1 * 0.1 * 4.0 / 3.0 * 3.14159265 * 1.0 * 8.0 / 35.0;   // the large one's
     CHECK(mass * 0.05 * 0.05 * 0.05 > big);
+}
+
+TEST_CASE("VDB: written grids read back (sparse leaves, several grids, the transform)", "[vdb]") {
+    VdbVolume a;
+    a.name = "density";
+    a.nx = 40;
+    a.ny = 30;
+    a.nz = 20;
+    a.index_to_world = {0.05, 0, 0, 1.0, 0, 0.05, 0, -2.0, 0, 0, 0.05, 0.5, 0, 0, 0, 1};
+    a.values.assign(size_t(a.nx) * a.ny * a.nz, 0.f);
+    for (int k = 0; k < a.nz; ++k)
+        for (int j = 0; j < a.ny; ++j)
+            for (int i = 0; i < a.nx; ++i) {
+                const double d = std::sqrt((i - 20.0) * (i - 20.0) + (j - 15.0) * (j - 15.0) + (k - 10.0) * (k - 10.0));
+                a.values[(size_t(k) * a.ny + j) * a.nx + i] = d < 9 ? static_cast<float>(1.0 - d / 9) : 0.f;
+            }
+    VdbVolume b = a;
+    b.name = "flame";
+    for (float& x : b.values) x *= 2.f;
+    const std::string path = (std::filesystem::temp_directory_path() / "easy3d_write_test.vdb").string();
+    write_vdb(path, {a, b}, 1e-6f);
+    const auto grids = vdb_grids(path);
+    REQUIRE(grids.size() == 2);
+    CHECK(grids[0].name == "density");
+    CHECK(grids[1].name == "flame");
+    CHECK(grids[1].readable);
+    const VdbVolume r = read_vdb(path, "density", 256);
+    // the box is the active voxels' leaves (8-aligned), the transform comes back
+    CHECK(r.index_to_world[0] == Approx(0.05));
+    CHECK(r.index_to_world[3] == Approx(1.0));
+    CHECK(r.index_to_world[7] == Approx(-2.0));
+    CHECK(r.index_to_world[11] == Approx(0.5));
+    CHECK(r.max_value == Approx(1.0f).margin(0.02));
+    double sa = 0, sr = 0;
+    for (float x : a.values) sa += x;
+    for (float x : r.values) sr += x;
+    CHECK(sr == Approx(sa).epsilon(1e-5));
+    // voxel by voxel, where both cover it
+    int checked = 0;
+    for (int k = r.index_min[2]; k < r.index_max[2]; ++k)
+        for (int j = r.index_min[1]; j < r.index_max[1]; ++j)
+            for (int i = r.index_min[0]; i < r.index_max[0]; ++i) {
+                if (i < 0 || j < 0 || k < 0 || i >= a.nx || j >= a.ny || k >= a.nz) continue;
+                const float want = a.values[(size_t(k) * a.ny + j) * a.nx + i];
+                const float got = r.values[(size_t(k - r.index_min[2]) * r.ny + (j - r.index_min[1])) * r.nx + (i - r.index_min[0])];
+                if (std::abs(want - got) > 1e-6f) FAIL("voxel " << i << "," << j << "," << k << ": " << got << " != " << want);
+                ++checked;
+            }
+    CHECK(checked > 1000);
+    const VdbVolume f = read_vdb_like(path, "flame", r);
+    CHECK(f.max_value == Approx(2.0f).margin(0.04));
+    std::filesystem::remove(path);
 }
