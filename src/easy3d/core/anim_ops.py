@@ -116,7 +116,76 @@ def keyframes_get(ctx, name=None):
     obj = ctx.scene.active if name is None else next((o for o in ctx.scene.objects if o.name == name), None)
     if obj is None:
         raise ValueError(f"No object named {name}" if name else "No active object")
-    return {"object": obj.name, "channels": anim.curves(obj), "frames": anim.frames(obj)}
+    return {"object": obj.name, "channels": anim.curves(obj), "frames": anim.frames(obj),
+            "modifiers": anim.modifiers(obj)}
+
+
+def _one(ctx, name):
+    obj = ctx.scene.active if name is None else next((o for o in ctx.scene.objects if o.name == name), None)
+    if obj is None:
+        raise ValueError(f"No object named {name}" if name else "No active object")
+    return obj
+
+
+@operator("anim.key_set", "Edit Keyframe",
+          "Change one key of one component of a channel (component 0 = x / red ...): move it to new_frame, "
+          "give it a value, and / or an interpolation for the segment after it.",
+          params=schema(["channel", "frame"], name=described(STRING, "Object; default: the active object"),
+                        channel=STRING, component=INTEGER, frame=NUMBER, new_frame=NUMBER, value=NUMBER,
+                        interpolation=enum(*anim.INTERPOLATIONS)))
+def key_set(ctx, channel, frame, name=None, component=0, new_frame=None, value=None, interpolation=None):
+    obj = _one(ctx, name)
+    key = anim.set_key(obj, channel, int(component), frame, new_frame, value, interpolation)
+    _refresh(ctx, [obj])
+    return {"object": obj.name, "channel": channel, "component": int(component), "key": key}
+
+
+@operator("anim.keys_move", "Move Keyframes",
+          "Move every key of the objects (or of the given channels) on the given frames by `offset` frames "
+          "(and channel values by `value_offset`): retime a section of the animation.",
+          params=schema(["frames"], names=NAMES, channels=CHANNELS,
+                        frames=described({"type": "array", "items": NUMBER}, "Keys on these frames"),
+                        offset=NUMBER, value_offset=NUMBER))
+def keys_move(ctx, frames, names=None, channels=None, offset=0.0, value_offset=0.0):
+    objs = _objects(ctx, names)
+    moved = 0
+    paths = _paths(channels) if channels else None
+    for o in objs:
+        sel = [(p, i, k[0]) for p, comps in anim.curves(o).items() if paths is None or p in paths
+               for i, keys in enumerate(comps) for k in keys if any(abs(k[0] - f) < 1e-6 for f in frames)]
+        moved += len(anim.move_keys(o, sel, offset, value_offset))
+    _refresh(ctx, objs)
+    return {"moved": moved}
+
+
+@operator("anim.modifier_add", "Add F-Curve Modifier",
+          "Add a modifier to an animated channel (keys it at its current value first if it has none). NOISE: "
+          "smooth random wobble added on top (strength in the channel's units, scale = frames per wobble, "
+          "seed, frame_start / frame_end limit it with a fade): handheld cameras, shakes, flicker. CYCLES: the "
+          "keys repeat forever before and after their range. component: one component only (default all).",
+          params=schema(["channel", "type"], name=described(STRING, "Object; default: the active object"),
+                        channel=STRING, type=enum(*anim.MODIFIER_TYPES), component=INTEGER, strength=NUMBER,
+                        scale=NUMBER, seed=INTEGER, frame_start=NUMBER, frame_end=NUMBER))
+def modifier_add(ctx, channel, type, name=None, component=-1, strength=None, scale=None, seed=None,
+                 frame_start=None, frame_end=None):
+    obj = _one(ctx, name)
+    if not anim.curves(obj).get(channel):
+        anim.insert(obj, channel, ctx.scene.frame_current)
+    i = anim.add_modifier(obj, channel, type, index=component, strength=strength, scale=scale, seed=seed,
+                          frame_start=frame_start, frame_end=frame_end)
+    _refresh(ctx, [obj])
+    return {"object": obj.name, "channel": channel, "modifiers": anim.modifiers(obj, channel), "added": i}
+
+
+@operator("anim.modifier_remove", "Remove F-Curve Modifiers",
+          "Remove F-curve modifiers: of one channel (all channels without it), only of one type when given.",
+          params=schema(name=described(STRING, "Object; default: the active object"), channel=STRING,
+                        type=enum(*anim.MODIFIER_TYPES)))
+def modifier_remove(ctx, name=None, channel=None, type=None):
+    obj = _one(ctx, name)
+    n = anim.remove_modifiers(obj, channel, type)
+    _refresh(ctx, [obj])
+    return {"object": obj.name, "removed": n}
 
 
 @operator("screen.keyframe_jump", "Jump to Keyframe",

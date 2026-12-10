@@ -204,3 +204,62 @@ def test_render_animation_writes_numbered_frames(ctx, tmp_path):
     assert ctx.scene.frame_current == 1
     with pytest.raises(ValueError):
         call("render.render_animation", filepath=str(tmp_path) + os.sep, frame_start=1, frame_end=1)
+
+
+def test_easings_start_and_land_on_their_keys(ctx):
+    for interp in ("EASE_IN", "EASE_OUT", "EASE_IN_OUT", "BACK", "BOUNCE", "ELASTIC"):
+        keys = [[1.0, 0.0, interp], [11.0, 10.0, "LINEAR"]]
+        assert anim.evaluate_keys(keys, 1.0) == pytest.approx(0.0)
+        assert anim.evaluate_keys(keys, 11.0) == pytest.approx(10.0)
+        assert anim.evaluate_keys(keys, 10.999) == pytest.approx(10.0, abs=0.05), interp
+    ease_in = [[1.0, 0.0, "EASE_IN"], [11.0, 10.0, "LINEAR"]]
+    ease_out = [[1.0, 0.0, "EASE_OUT"], [11.0, 10.0, "LINEAR"]]
+    assert anim.evaluate_keys(ease_in, 4.0) < 3.0 < anim.evaluate_keys(ease_out, 4.0)
+    back = [[1.0, 0.0, "BACK"], [11.0, 10.0, "LINEAR"]]
+    assert max(anim.evaluate_keys(back, 1 + f / 10) for f in range(100)) > 10.0     # overshoots
+    bounce = [[1.0, 0.0, "BOUNCE"], [11.0, 10.0, "LINEAR"]]
+    vals = [anim.evaluate_keys(bounce, 1 + f / 10) for f in range(101)]
+    assert max(vals) <= 10.0 + 1e-9 and sum(1 for a, b in zip(vals, vals[1:]) if b < a) > 3   # it falls back
+
+
+def test_noise_and_cycles_modifiers(ctx):
+    cube = call("object.add", kind="CUBE")
+    call("anim.keyframe_insert", names=[cube.name], channels=["rotation"], frame=1, value=[0, 0, 0])
+    out = call("anim.modifier_add", name=cube.name, channel="rotation", type="NOISE", strength=2.0, scale=6,
+               frame_start=10, frame_end=50)
+    assert out["modifiers"][0]["type"] == "NOISE"
+    vals = [anim.evaluate_path(cube, "rotation", f)[0] for f in range(1, 61)]
+    assert all(v == 0.0 for v in vals[:9]) and all(v == 0.0 for v in vals[50:])     # only inside its range
+    inside = vals[15:45]
+    assert max(abs(v) for v in inside) <= 2.0 + 1e-9 and max(inside) - min(inside) > 0.5
+    assert vals == [anim.evaluate_path(cube, "rotation", f)[0] for f in range(1, 61)]   # deterministic
+    xs = [anim.evaluate_path(cube, "rotation", f) for f in (20, 30)]
+    assert xs[0][0] != xs[0][1]                                    # each component its own wobble
+    m = anim.matrix_at(cube, 30)                                    # motion blur / sound see it too
+    assert m.m != anim.matrix_at(cube, 1).m
+    call("anim.modifier_remove", name=cube.name)
+    assert anim.evaluate_path(cube, "rotation", 30) == [0.0, 0.0, 0.0]
+    # cycles: a 1..11 ramp repeats
+    call("anim.keyframe_insert", names=[cube.name], channels=["location"], frame=1, value=[0, 0, 0],
+         interpolation="LINEAR")
+    call("anim.keyframe_insert", names=[cube.name], channels=["location"], frame=11, value=[5, 0, 0],
+         interpolation="LINEAR")
+    call("anim.modifier_add", name=cube.name, channel="location", type="CYCLES")
+    assert anim.evaluate_path(cube, "location", 16)[0] == pytest.approx(2.5)
+    assert anim.evaluate_path(cube, "location", 26)[0] == pytest.approx(2.5)
+
+
+def test_moving_and_editing_keys(ctx):
+    cube = call("object.add", kind="CUBE")
+    for f, x in ((1, 0), (10, 2), (20, 4)):
+        call("anim.keyframe_insert", names=[cube.name], channels=["location"], frame=f, value=[x, 0, 0])
+    moved = anim.move_keys(cube, [("location", 0, 10.0)], dframe=4.6, dvalue=1.0)
+    assert moved == [("location", 0, 15.0)]
+    assert [k[:2] for k in anim.curves(cube)["location"][0]] == [[1.0, 0.0], [15.0, 3.0], [20.0, 4.0]]
+    anim.move_keys(cube, [("location", 0, 15.0)], dframe=5)       # onto frame 20: replaces that key
+    assert [k[:2] for k in anim.curves(cube)["location"][0]] == [[1.0, 0.0], [20.0, 3.0]]
+    out = call("anim.key_set", name=cube.name, channel="location", component=0, frame=20, new_frame=30,
+               value=7, interpolation="EASE_OUT")
+    assert out["key"] == [30.0, 7.0, "EASE_OUT"]
+    call("anim.keys_move", names=[cube.name], frames=[1, 30], offset=10)
+    assert anim.frames(cube) == [10.0, 11.0, 20.0, 40.0]           # y and z keys at 10 / 20 stay

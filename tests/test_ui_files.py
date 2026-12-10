@@ -311,3 +311,39 @@ def test_render_video_window_writes_a_video_with_sound(ctx, win, tmp_path):
     info = video.read_avi(path)
     assert info["frames"] == 6 and info["width"] == 64 and info["audio_bytes"] == int(6 / 24 * 48000) * 4
     w.close()
+
+
+def test_graph_editor_drags_keys_and_undoes(ctx, win):
+    """The Graph Editor shows the active object's curves; dragging a key retimes it (whole frames)
+    and changes its value, and Ctrl Z puts it back."""
+    from PySide6.QtCore import QPoint
+    from PySide6.QtTest import QTest
+    from easy3d.core import anim
+    from easy3d.ui.editors.graph_editor import GraphEditor
+    operators.call("object.add", kind="CUBE", name="Animated", raise_errors=True)
+    cube = ctx.scene.active
+    for f, z in ((1, 0.0), (20, 2.0), (40, 0.0)):
+        operators.call("anim.keyframe_insert", names=["Animated"], channels=["location"], frame=f,
+                       value=[0, 0, z], raise_errors=True)
+    stack.checkpoint("keys")
+    win.bottom.setCurrentIndex(win.editor_tabs["GRAPH"])
+    ed = win.bottom.currentWidget()
+    assert isinstance(ed, GraphEditor)
+    pump()
+    view = ed.view
+    view.frame_all()
+    assert ed.list.count() == 3
+    start = QPoint(int(view.x(20)), int(view.y(2.0)))
+    assert view.key_at(start.toPointF()) is not None
+    end = QPoint(int(view.x(25.2)), int(view.y(3.0)))
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, start)
+    for k in range(1, 6):
+        QTest.mouseMove(view, start + (end - start) * k / 5)
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, end)
+    pump()
+    zkeys = anim.curves(cube)["location"][2]
+    assert [k[0] for k in zkeys] == [1.0, 25.0, 40.0]
+    assert zkeys[1][1] == pytest.approx(3.0, abs=0.15)
+    operators.call("ed.undo")
+    pump()
+    assert [k[0] for k in anim.curves(ctx.scene.objects[-1])["location"][2]] == [1.0, 20.0, 40.0]

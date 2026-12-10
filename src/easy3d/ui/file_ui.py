@@ -52,7 +52,7 @@ class UndoCheckpoints(QObject):
     added if the scene changed, and keeps merging while the same field is being edited."""
 
     LABELS = (("PropertiesEditor", "Properties"), ("Outliner", "Outliner"), ("NodeEditor", "Node Editor"),
-              ("TimelineEditor", "Timeline"), ("SoundEditor", "Sound"), ("SimulationEditor", "Simulations"),
+              ("TimelineEditor", "Timeline"), ("GraphEditor", "Graph Editor"), ("CurveView", "Graph Editor"), ("SoundEditor", "Sound"), ("SimulationEditor", "Simulations"),
               ("Viewport", "Viewport"))
 
     def __init__(self, parent=None):

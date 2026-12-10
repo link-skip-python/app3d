@@ -35,6 +35,7 @@ from .editors.outliner import Outliner
 from .editors.properties import PropertiesEditor
 from .editors.sim_editor import SimulationEditor
 from .editors.sound_editor import SoundEditor
+from .editors.graph_editor import GraphEditor
 from .editors.timeline import TimelineEditor
 from .editors.uv_editor import UVImageEditor
 from .status_bar import AppStatusBar
@@ -76,6 +77,7 @@ class MainWindow(QMainWindow):
         self.node_editor = NodeEditor(ctx)
         self.editor_tabs = {
             "TIMELINE": self.bottom.addTab(self.timeline, "⏱  Timeline"),
+            "GRAPH": self.bottom.addTab(GraphEditor(ctx), "∿  Graph Editor"),
             "NODES": self.bottom.addTab(self.node_editor, "⬡  Node Editor"),
             "UV": self.bottom.addTab(UVImageEditor(ctx), "▦  UV / Image"),
             "SOUND": self.bottom.addTab(SoundEditor(ctx), "♪  Sound Maker"),

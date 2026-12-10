@@ -34,6 +34,10 @@ Key a value directly, without moving the object first:
 `frame=48, value=[4, 0, 0]`. Channels: `location`, `rotation` (degrees), `scale`, `visible`,
 `props.<name>` (e.g. `props.power` on lights, `props.lens` on cameras). Keys ease in and out (BEZIER)
 unless you pass `interpolation="LINEAR"` or `"CONSTANT"`. `scene_frame_set` shows any frame.
+Interpolations also include EASE_IN, EASE_OUT, EASE_IN_OUT, BACK, BOUNCE and ELASTIC
+(`anim.key_set channel=location component=2 frame=1 interpolation=BOUNCE` for one key).
+`anim.modifier_add channel=rotation type=NOISE strength=0.5 scale=12` adds a handheld wobble (camera
+shake); `type=CYCLES` loops the keys. `anim.keys_move frames=[...] offset=10` retimes keys.
 
 ## Modifiers and Geometry Nodes
 Modifiers change what is rendered without touching the mesh:
