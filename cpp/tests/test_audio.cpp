@@ -128,3 +128,67 @@ TEST_CASE("audio: PCM decoding, resampling and buses", "[audio]") {
     CHECK(bytes.size() == 48000 * 4);
     CHECK(peak > 0.2);
 }
+
+TEST_CASE("audio: sound node graph oscillates, filters, shapes and rings", "[audio]") {
+    const int rate = 48000;
+    auto c = [](double v) { GraphInput g; g.value = v; return g; };
+    auto l = [](int node, int socket = 0) { GraphInput g; g.node = node; g.socket = socket; return g; };
+
+    // 440 Hz saw through a 1 kHz low-pass: the pitch survives, the top end is gone
+    GraphNode osc{"oscillator", {c(440), c(0.5)}, "SAW"};
+    GraphNode lp{"filter", {l(0), c(1000), c(0.1)}, "LOWPASS"};
+    GraphNode out{"output", {l(1)}, ""};
+    auto s = render_graph({osc, lp, out}, 0.5, rate, 1.0);
+    REQUIRE(s.size() == std::size_t(rate / 2));
+    CHECK(peak_freq(s, rate, 300, 600) == Approx(440).margin(5));
+    auto raw = render_graph({osc, GraphNode{"output", {l(0)}, ""}}, 0.5, rate, 1.0);
+    auto hp_raw = render_graph({osc, GraphNode{"filter", {l(0), c(6000), c(0.1)}, "HIGHPASS"}, out}, 0.5, rate, 1.0);
+    auto hp_lp = render_graph({osc, lp, GraphNode{"filter", {l(1), c(6000), c(0.1)}, "HIGHPASS"},
+                               GraphNode{"output", {l(2)}, ""}}, 0.5, rate, 1.0);
+    CHECK(rms(hp_lp, 0, hp_lp.size()) < 0.2 * rms(hp_raw, 0, hp_raw.size()));
+    CHECK(rms(raw, 0, raw.size()) == Approx(0.5 / std::sqrt(3.0)).epsilon(0.05));   // a saw's RMS
+
+    // ADSR: silent before the attack ends, decays to the sustain, released after `hold`
+    GraphNode env{"envelope", {c(1.0), c(0.05), c(0.1), c(0.5), c(0.1)}, ""};
+    env.hold = 0.4;
+    auto e = render_graph({env, GraphNode{"output", {l(0)}, ""}}, 1.0, rate, 1.0);
+    CHECK(e[std::size_t(0.025 * rate)] == Approx(0.5).margin(0.01));
+    CHECK(e[std::size_t(0.05 * rate) + 1] == Approx(1.0).margin(0.01));
+    CHECK(e[std::size_t(0.35 * rate)] == Approx(0.5).margin(0.01));
+    CHECK(e[std::size_t(0.9 * rate)] < 0.001f);
+
+    // a Simulation Event's trigger through a resonant band-pass rings at the cutoff (a struck tone)
+    GraphNode ev{"event", {}, ""};
+    GraphNode bp{"filter", {l(0), c(880), c(0.995)}, "BANDPASS"};
+    GraphNode norm{"output", {l(1)}, "NORMALIZE"};
+    auto ping = render_graph({ev, bp, norm}, 0.5, rate, 0.7);
+    float peak = 0;
+    for (float v : ping) peak = std::max(peak, std::abs(v));
+    CHECK(peak == Approx(0.9).margin(0.01));
+    CHECK(peak_freq(ping, rate, 600, 1200) == Approx(880).margin(5));
+    CHECK(rms(ping, rate / 4, rate / 2) < rms(ping, 0, rate / 8));   // it dies away
+    // its Impulse output is the event's strength, constant
+    auto imp = render_graph({ev, GraphNode{"output", {l(0, 1)}, ""}}, 0.1, rate, 0.7);
+    CHECK(imp[100] == Approx(0.7));
+
+    // FM: an oscillator modulating another's frequency; deterministic noise; echoes
+    GraphNode lfo{"oscillator", {c(5), c(100)}, "SINE"};
+    GraphNode sum{"math", {l(0), c(500)}, "ADD"};
+    GraphNode car{"oscillator", {l(1), c(0.8)}, "SINE"};
+    auto fm = render_graph({lfo, sum, car, GraphNode{"output", {l(2)}, ""}}, 0.3, rate, 1.0);
+    CHECK(rms(fm, 0, fm.size()) == Approx(0.8 / std::sqrt(2.0)).epsilon(0.05));
+    GraphNode nz{"noise", {c(1.0)}, "PINK"};
+    nz.seed = 7;
+    auto n1 = render_graph({nz, GraphNode{"output", {l(0)}, ""}}, 0.1, rate, 1.0);
+    auto n2 = render_graph({nz, GraphNode{"output", {l(0)}, ""}}, 0.1, rate, 1.0);
+    CHECK(n1 == n2);
+    CHECK(rms(n1, 0, n1.size()) > 0.05);
+    GraphNode dl{"delay", {l(0), c(0.1), c(0.0), c(1.0)}, ""};
+    auto echo = render_graph({ev, dl, GraphNode{"output", {l(1)}, ""}}, 0.2, rate, 1.0);
+    CHECK(echo[0] == Approx(1.0));
+    CHECK(echo[std::size_t(0.1 * rate)] == Approx(1.0).margin(0.01));
+
+    // links must point back: a forward link is an error, not a crash
+    CHECK_THROWS(render_graph({GraphNode{"output", {l(1)}, ""}, osc}, 0.1, rate, 1.0));
+    CHECK_THROWS(render_graph({GraphNode{"wobble", {}, ""}}, 0.1, rate, 1.0));
+}

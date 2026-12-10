@@ -1,7 +1,7 @@
 """A scene's soundtrack: every sound placed in time and space, mixed as the camera hears it.
 
 Sounds come from
-* Speakers (object.add kind=SPEAKER): props ``sound`` ("synth:<preset>" or a WAV file),
+* Speakers (object.add kind=SPEAKER): props ``sound`` ("synth:<preset>", "graph:<sound node tree>" or a WAV file),
   ``volume``, ``pitch``, ``frame`` (when it starts; default the first frame).
 * The Sound Maker's sequencer tracks: clips at their frames, not placed in space.
 * The simulations, automatically (``scene.sound["auto"]``): every shot, bullet impact (by the
@@ -40,6 +40,7 @@ SETTINGS = {
     "ref_distance": 2.0,
     "rate": 48000,
     "normalize": True,         # turn a mix louder than full scale down instead of limiting it hard
+    "collision_sound": "",     # "graph:<sound tree>" for every collision (else by material; per object: props)
 }
 
 
@@ -111,10 +112,14 @@ def events(scene, upto=None):
     end = int(scene.frame_end if upto is None else min(int(upto), scene.frame_end))
     out = []
 
-    def add(kind, frame, gain, position=None, preset=None, file=None, pitch=1.0, seed=1, knobs=None, obj=None):
+    def add(kind, frame, gain, position=None, preset=None, file=None, pitch=1.0, seed=1, knobs=None, obj=None,
+            graph=None, impulse=1.0):
         if frame > end + 1e-6 or gain <= 0:
             return
+        if file and str(file).startswith("graph:"):
+            graph, file = str(file), None
         out.append({"frame": float(frame), "time": _t(scene, frame), "kind": kind, "preset": preset, "file": file,
+                    "graph": graph, "impulse": float(impulse),
                     "knobs": dict(knobs or {}), "seed": int(seed), "position": tuple(position) if position else None,
                     "gain": float(gain), "pitch": float(pitch), "object": getattr(obj, "name", obj)})
 
@@ -175,8 +180,10 @@ def events(scene, upto=None):
                 else:
                     preset = synth.impact_preset(ballistics.ballistic_material(o))
                     pitch = max(0.45, min(2.0, (0.5 / _size(o)) ** 0.35))
+                graph = str(o.props.get("collision_sound") or st["collision_sound"] or "")
                 add("collision", c["frame"], max(0.05, min(1.2, speed / 6.0)), c["position"], preset, pitch=pitch,
-                    seed=k % 8 + 1, obj=o)
+                    seed=k % 8 + 1, obj=o, graph=graph if graph.startswith("graph:") else None,
+                    impulse=max(0.0, min(1.0, speed / 6.0)))
         if st["footsteps"]:
             from ..sim import crowd
             for k, f in enumerate(crowd.footsteps(scene, end)):
@@ -219,7 +226,11 @@ def build_mixer(scene, upto=None):
     sounds = {}
     evs = events(scene, upto)
     for e in evs:
-        if e["file"]:
+        if e.get("graph"):
+            key = ("graph", e["graph"], round(e["impulse"], 2))
+            if key not in sounds:
+                sounds[key] = _render_graph(mx, scene, e["graph"], e["impulse"], int(st["rate"]))
+        elif e["file"]:
             key = ("file", e["file"])
             if key not in sounds:
                 sounds[key] = _load_file(mx, e["file"])
@@ -239,6 +250,16 @@ def build_mixer(scene, upto=None):
         x, y, zc = e["position"] if spatial else (0.0, 0.0, 0.0)
         mx.add_event(sid, e["time"], x, y, zc, e["gain"], e["pitch"], bus, send, spatial)
     return mx, evs
+
+
+def _render_graph(mx, scene, source, impulse, rate):
+    from . import sound_graph
+    try:
+        _, tree = sound_graph.tree_for(scene, source)
+        samples = sound_graph.render(tree, impulse=impulse, rate=rate)
+    except ValueError:
+        return None
+    return None if samples is None else mx.add_sound(samples.tobytes())
 
 
 def _load_file(mx, path):

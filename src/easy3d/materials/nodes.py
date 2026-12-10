@@ -205,6 +205,9 @@ _nt("SOUND", "filter", "Filter", "Audio", [("Audio", "audio"), ("Cutoff", "float
 _nt("SOUND", "mix_audio", "Mix", "Audio", [("A", "audio"), ("B", "audio"), ("Fac", "float")], [("Audio", "audio")])
 _nt("SOUND", "sim_event", "Simulation Event", "Input", [], [("Trigger", "float"), ("Impulse", "float")])
 _nt("SOUND", "sound_output", "Sound Output", "Output", [("Audio", "audio")], [])
+_nt("SOUND", "sound_math", "Math", "Audio", [("A", "float"), ("B", "float"), ("C", "float")], [("Value", "float")])
+_nt("SOUND", "delay", "Delay (Echo)", "Audio", [("Audio", "audio"), ("Time", "float"), ("Feedback", "float"), ("Mix", "float")], [("Audio", "audio")])
+_nt("SOUND", "distortion", "Distortion", "Audio", [("Audio", "audio"), ("Drive", "float")], [("Audio", "audio")])
 
 # -- Compositor -----------------------------------------------------------
 _nt("COMPOSITOR", "render_layers", "Render Layers", "Input", [], [("Image", "image"), ("Depth", "float")])

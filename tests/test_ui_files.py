@@ -216,6 +216,28 @@ def test_node_editor_edits_geometry_nodes(ctx, win):
     assert ed.tree.name.startswith("Geometry Nodes.") and ed.group_combo.isVisibleTo(ed)
 
 
+def test_node_editor_sound_graphs(ctx, win):
+    from easy3d.audio import playback, sound_graph
+    from easy3d.ui.editors.node_editor import NodeEditor
+    if not sound_graph.available():
+        pytest.skip("native core missing")
+    assert not playback.enabled()      # tests never reach the speakers
+    ed = NodeEditor(ctx)
+    ed.type_combo.setCurrentIndex(ed.type_combo.findData("SOUND"))
+    ed.load()
+    assert ed.tree is ctx.scene.node_trees["SOUND"] and ed.play_btn.isVisibleTo(ed)
+    ed._new_sound("Bell")
+    assert ed.tree.name == "Bell" and ed.group_combo.currentData() == "Bell"
+    flt = next(i for i in ed.items.values() if i.node.type.idname == "filter")
+    flt.setSelected(True)
+    assert "Cutoff" in ed.side_fields and "type" in ed.side_fields
+    ed.side_fields["type"].setCurrentText("LOWPASS")
+    assert flt.node.values["type"] == "LOWPASS"
+    ed._play_sound()     # renders; playback is off under pytest
+    ed.type_combo.setCurrentIndex(ed.type_combo.findData("COMPOSITOR"))
+    assert not ed.play_btn.isVisibleTo(ed)
+
+
 def test_sculpt_and_paint_strokes_in_the_viewport(ctx, win):
     from easy3d.core import sculpt
     if not sculpt.available():

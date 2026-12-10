@@ -238,6 +238,11 @@ class NodeEditor(QWidget):
         newg.clicked.connect(self._new_group)
         self.new_group_btn = newg
         h.add(newg)
+        play = QPushButton("▶  Play")
+        play.setToolTip("Hear this sound graph (its Simulation Event at full strength)")
+        play.clicked.connect(self._play_sound)
+        self.play_btn = play
+        h.add(play)
         self.info = QLabel()
         h.add(self.info)
         h.add_stretch()
@@ -278,22 +283,28 @@ class NodeEditor(QWidget):
                 return None, "No active material - add one in Properties ▸ Material"
             return mat.node_tree, f"Material: {mat.name}"
         key = self.tree_type
-        if key == "GEOMETRY":
-            key = self.group_combo.currentData() or "GEOMETRY"
+        if key in ("GEOMETRY", "SOUND"):
+            key = self.group_combo.currentData() or key
         tree = self.ctx.scene.node_trees.get(key)
         return tree, (tree.name if tree else "")
 
     def _fill_groups(self):
-        geo = self.tree_type == "GEOMETRY"
-        self.group_combo.setVisible(geo)
-        self.new_group_btn.setVisible(geo)
-        if not geo:
+        kind = self.tree_type
+        grouped = kind in ("GEOMETRY", "SOUND")
+        self.group_combo.setVisible(grouped)
+        self.new_group_btn.setVisible(grouped)
+        self.play_btn.setVisible(kind == "SOUND")
+        if not grouped:
             return
-        current = self.group_combo.currentData() or "GEOMETRY"
+        self.group_combo.setToolTip("Geometry Nodes group" if kind == "GEOMETRY" else "Sound graph")
+        self.new_group_btn.setText("New Group" if kind == "GEOMETRY" else "New Sound ▾")
+        current = self.group_combo.currentData()
+        if current not in self.ctx.scene.node_trees or self.ctx.scene.node_trees[current].tree_type != kind:
+            current = kind
         self.group_combo.blockSignals(True)
         self.group_combo.clear()
         for key, t in self.ctx.scene.node_trees.items():
-            if t.tree_type == "GEOMETRY":
+            if t.tree_type == kind:
                 self.group_combo.addItem(t.name if key == t.name else f"{t.name} ({key})", key)
         i = self.group_combo.findData(current)
         self.group_combo.setCurrentIndex(max(0, i))
@@ -301,6 +312,13 @@ class NodeEditor(QWidget):
 
     def _new_group(self):
         from ...core import operators
+        if self.tree_type == "SOUND":
+            from ...audio import sound_graph
+            menu = QMenu(self)
+            for label in ["Empty (Noise Hit)"] + sorted(sound_graph.STARTERS):
+                menu.addAction(label, lambda s=label: self._new_sound(None if s.startswith("Empty") else s))
+            menu.exec(QCursor.pos())
+            return
         n = 1
         while f"Geometry Nodes.{n:03d}" in self.ctx.scene.node_trees:
             n += 1
@@ -309,6 +327,29 @@ class NodeEditor(QWidget):
         self._fill_groups()
         self.group_combo.setCurrentIndex(self.group_combo.findData(name))
         self.load()
+
+    def _new_sound(self, starter):
+        from ...core import operators
+        base = starter or "Sound"
+        name, n = base, 1
+        while name in self.ctx.scene.node_trees:
+            name, n = f"{base}.{n:03d}", n + 1
+        operators.call("sound.graph_new", name=name, starter=starter)
+        self._fill_groups()
+        self.group_combo.setCurrentIndex(self.group_combo.findData(name))
+        self.load()
+
+    def _play_sound(self):
+        from ...audio import playback, sound_graph
+        if self.tree is None or self.tree.tree_type != "SOUND":
+            return
+        try:
+            samples = sound_graph.render(self.tree)
+        except ValueError as e:
+            self.info.setText(str(e))
+            return
+        if samples is not None:
+            playback.play_mono(samples, sound_graph.SAMPLE_RATE)
 
     def _external_change(self):
         if not self._own_edit:
@@ -448,6 +489,9 @@ class NodeEditor(QWidget):
         if self.tree_type == "SHADER":
             from ...materials.compiler import DEFAULTS
             return DEFAULTS.get(node.type.idname, {}).get(name)
+        if self.tree_type == "SOUND":
+            from ...audio import sound_graph
+            return sound_graph.DEFAULTS.get(node.type.idname, {}).get(name)
         return None
 
     def _value_widget(self, node, key, name, kind):
@@ -471,6 +515,9 @@ class NodeEditor(QWidget):
         if self.tree_type == "GEOMETRY":
             from ...core import geonodes
             return geonodes.SETTINGS.get(node.type.idname, {})
+        if self.tree_type == "SOUND":
+            from ...audio import sound_graph
+            return sound_graph.SETTINGS.get(node.type.idname, {})
         if self.tree_type == "SHADER" and node.type.idname in ("math", "vector_math"):
             from ...materials import compiler
             ops = compiler.MATH_OPS if node.type.idname == "math" else compiler.VECTOR_OPS

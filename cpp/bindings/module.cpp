@@ -744,6 +744,37 @@ PYBIND11_MODULE(_core, m) {
               }
               return py::bytes(reinterpret_cast<const char*>(f.data()), f.size() * 4);
           }, py::arg("params"), py::arg("rate") = 48000, "Mono float32 samples (bytes) of a sound effect.");
+    m.def("render_sound_graph", [](const py::list& nodes, double duration, int rate, double impulse) {
+              // nodes: [(kind, mode, hold, seed, [value | (node, socket), ...]), ...] in dependency order
+              std::vector<audio::GraphNode> g;
+              for (const auto& item : nodes) {
+                  const auto t = item.cast<py::tuple>();
+                  audio::GraphNode node;
+                  node.kind = t[0].cast<std::string>();
+                  node.mode = t[1].cast<std::string>();
+                  node.hold = t[2].cast<double>();
+                  node.seed = t[3].cast<std::uint32_t>();
+                  for (const auto& in : t[4].cast<py::list>()) {
+                      audio::GraphInput gi;
+                      if (py::isinstance<py::tuple>(in)) {
+                          const auto link = in.cast<py::tuple>();
+                          gi.node = link[0].cast<int>();
+                          gi.socket = link[1].cast<int>();
+                      } else {
+                          gi.value = in.cast<double>();
+                      }
+                      node.inputs.push_back(gi);
+                  }
+                  g.push_back(std::move(node));
+              }
+              std::vector<float> f;
+              {
+                  py::gil_scoped_release release;
+                  f = audio::render_graph(g, duration, rate, impulse);
+              }
+              return py::bytes(reinterpret_cast<const char*>(f.data()), f.size() * 4);
+          }, py::arg("nodes"), py::arg("duration"), py::arg("rate") = 48000, py::arg("impulse") = 1.0,
+          "Mono float32 samples (bytes) of a sound node graph (see audio.hpp render_graph).");
     py::class_<LiquidSettings>(m, "LiquidSettings", "Liquid (FLIP) solver settings (see flip.hpp).")
         .def_readwrite("gravity", &LiquidSettings::gravity)
         .def_readwrite("flip_ratio", &LiquidSettings::flip_ratio)

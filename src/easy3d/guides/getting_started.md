@@ -162,6 +162,11 @@ sound, heard from the camera: late and quiet when far (343 m/s), panned, with re
 `sound.presets`, or a WAV file); `sound.reverb_zone size=[10, 10, 4] room=0.9 wet=0.6` makes a
 hall whose sounds ring; `sound.set` changes the scene's reverb, volume, listener or switches the
 automatic sounds off. `sound.synth_export preset=Gunshot filepath=shot.wav` saves one effect.
+Design your own sounds as node graphs: `sound.graph_new name=Zap starter=Laser` (or Bell, Kick
+Drum, Wind, Engine Hum, Noise Hit), edit it with `node.add / node.link / node.set tree=Zap`
+(`sound.graph_starters` lists every node's defaults and settings), hear its numbers with
+`sound.graph_render tree=Zap` (and a WAV with filepath), then play it from a speaker
+(`sound=graph:Zap`) or for every collision (`sound.set collision_sound=graph:Zap`).
 `render.video filepath=shot.mp4` renders the frame range into one video with the soundtrack
 (.avi always works; .mp4 / .webm need FFmpeg).
 

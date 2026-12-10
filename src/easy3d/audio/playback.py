@@ -3,6 +3,7 @@ agents running headless). ``play_mono`` previews a Sound Maker effect; ``ScenePl
 scene's soundtrack in step with the timeline."""
 
 import array
+import os
 
 _sink = None      # keep the sink and its buffer alive while they play
 _buffer = None
@@ -15,7 +16,9 @@ def _qt():
 
 
 def enabled():
-    """Only inside the running app (a QApplication exists)."""
+    """Only inside the running app (a QApplication exists), never under pytest."""
+    if "PYTEST_CURRENT_TEST" in os.environ or os.environ.get("EASY3D_NO_AUDIO"):
+        return False
     try:
         from PySide6.QtWidgets import QApplication
     except ImportError:

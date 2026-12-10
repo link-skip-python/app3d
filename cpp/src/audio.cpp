@@ -1,9 +1,11 @@
 #include "easy3d/audio.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 
 namespace easy3d::audio {
 namespace {
@@ -424,6 +426,209 @@ std::string Mixer::render_pcm16(double duration, double* peak, bool normalize) c
     }
     if (peak) *peak = pk;
     return pcm;
+}
+
+// -- Sound node graph ------------------------------------------------------------------------
+namespace {
+
+// PolyBLEP: subtracts the step a naive saw / square makes at a wrap, so they do not alias
+double poly_blep(double t, double dt) {
+    if (t < dt) {
+        t /= dt;
+        return t + t - t * t - 1.0;
+    }
+    if (t > 1.0 - dt) {
+        t = (t - 1.0) / dt;
+        return t * t + t + t + 1.0;
+    }
+    return 0.0;
+}
+
+struct GraphRng {
+    std::uint32_t s;
+    explicit GraphRng(std::uint32_t seed) : s(seed * 2654435761u + 0x9E3779B9u) { if (!s) s = 1; }
+    double next() {   // -1 .. 1
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        return s * (2.0 / 4294967295.0) - 1.0;
+    }
+};
+
+}  // namespace
+
+std::vector<float> render_graph(const std::vector<GraphNode>& nodes, double duration, int rate, double impulse) {
+    if (rate <= 0) throw std::invalid_argument("rate must be positive");
+    const std::size_t n = static_cast<std::size_t>(std::clamp(duration, 0.0, 600.0) * rate);
+    std::vector<std::array<std::vector<float>, 2>> outs(nodes.size());
+    std::vector<float> result;
+    const double inv_rate = 1.0 / rate;
+
+    for (std::size_t ni = 0; ni < nodes.size(); ++ni) {
+        const GraphNode& node = nodes[ni];
+        // every input as a full signal (constants filled in)
+        std::vector<std::vector<float>> in(node.inputs.size());
+        for (std::size_t k = 0; k < node.inputs.size(); ++k) {
+            const GraphInput& gi = node.inputs[k];
+            if (gi.node >= 0) {
+                if (static_cast<std::size_t>(gi.node) >= ni)
+                    throw std::invalid_argument("sound graph nodes must come after the nodes they read");
+                const auto& src = outs[static_cast<std::size_t>(gi.node)][gi.socket == 1 ? 1 : 0];
+                in[k] = src.empty() ? std::vector<float>(n, 0.0f) : src;
+            } else {
+                in[k].assign(n, static_cast<float>(gi.value));
+            }
+        }
+        auto inp = [&](std::size_t k, std::size_t i, double fallback) -> double {
+            return k < in.size() ? in[k][i] : fallback;
+        };
+        std::vector<float>& out = outs[ni][0];
+        out.assign(n, 0.0f);
+        const std::string& kind = node.kind;
+
+        if (kind == "oscillator") {           // Frequency, Amplitude
+            double phase = 0.0;
+            for (std::size_t i = 0; i < n; ++i) {
+                const double f = std::clamp(inp(0, i, 440.0), 0.0, rate * 0.49);
+                const double dt = f * inv_rate;
+                double v;
+                if (node.mode == "SQUARE") {
+                    v = (phase < 0.5 ? 1.0 : -1.0) + poly_blep(phase, dt) - poly_blep(std::fmod(phase + 0.5, 1.0), dt);
+                } else if (node.mode == "SAW") {
+                    v = 2.0 * phase - 1.0 - poly_blep(phase, dt);
+                } else if (node.mode == "TRIANGLE") {
+                    v = 1.0 - 4.0 * std::abs(phase - 0.5);
+                } else {
+                    v = std::sin(2.0 * kPi * phase);
+                }
+                out[i] = static_cast<float>(v * inp(1, i, 1.0));
+                phase += dt;
+                phase -= std::floor(phase);
+            }
+        } else if (kind == "noise") {         // Amplitude
+            GraphRng rng(node.seed);
+            double b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0, brown = 0;
+            for (std::size_t i = 0; i < n; ++i) {
+                const double w = rng.next();
+                double v = w;
+                if (node.mode == "PINK") {     // Paul Kellet's refined filter
+                    b0 = 0.99886 * b0 + w * 0.0555179;
+                    b1 = 0.99332 * b1 + w * 0.0750759;
+                    b2 = 0.96900 * b2 + w * 0.1538520;
+                    b3 = 0.86650 * b3 + w * 0.3104856;
+                    b4 = 0.55000 * b4 + w * 0.5329522;
+                    b5 = -0.7616 * b5 - w * 0.0168980;
+                    v = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362) * 0.11;
+                    b6 = w * 0.115926;
+                } else if (node.mode == "BROWN") {
+                    brown = (brown + 0.02 * w) * 0.998;
+                    v = brown * 3.5;
+                }
+                out[i] = static_cast<float>(v * inp(0, i, 1.0));
+            }
+        } else if (kind == "envelope") {      // Audio, Attack, Decay, Sustain, Release
+            const double hold = std::max(0.0, node.hold);
+            double level = 0.0, at_release = -1.0;
+            for (std::size_t i = 0; i < n; ++i) {
+                const double t = i * inv_rate;
+                const double a = std::max(1e-4, inp(1, i, 0.01));
+                const double d = std::max(1e-4, inp(2, i, 0.2));
+                const double s = std::clamp(inp(3, i, 0.5), 0.0, 1.0);
+                const double r = std::max(1e-4, inp(4, i, 0.3));
+                if (t < hold) {
+                    // attack ramps up; decay falls exponentially (60 dB over `d`) to the sustain
+                    level = t < a ? t / a : s + (1.0 - s) * std::exp(-6.9 * (t - a) / d);
+                } else {
+                    if (at_release < 0.0) at_release = level;
+                    level = at_release * std::exp(-6.9 * (t - hold) / r);
+                }
+                out[i] = static_cast<float>(inp(0, i, 1.0) * level);
+            }
+        } else if (kind == "filter") {        // Audio, Cutoff, Resonance (Simper's TPT state variable filter)
+            double ic1 = 0.0, ic2 = 0.0;
+            for (std::size_t i = 0; i < n; ++i) {
+                const double fc = std::clamp(inp(1, i, 1000.0), 10.0, rate * 0.45);
+                const double k = 2.0 - 1.96 * std::clamp(inp(2, i, 0.2), 0.0, 1.0);
+                const double g = std::tan(kPi * fc * inv_rate);
+                const double a1 = 1.0 / (1.0 + g * (g + k)), a2 = g * a1, a3 = g * a2;
+                const double v0 = inp(0, i, 0.0);
+                const double v3 = v0 - ic2;
+                const double v1 = a1 * ic1 + a2 * v3;
+                const double v2 = ic2 + a2 * ic1 + a3 * v3;
+                ic1 = 2.0 * v1 - ic1;
+                ic2 = 2.0 * v2 - ic2;
+                double v = v2;
+                if (node.mode == "HIGHPASS") v = v0 - k * v1 - v2;
+                else if (node.mode == "BANDPASS") v = v1;
+                out[i] = static_cast<float>(v);
+            }
+        } else if (kind == "mix") {           // A, B, Fac
+            for (std::size_t i = 0; i < n; ++i) {
+                const double f = std::clamp(inp(2, i, 0.5), 0.0, 1.0);
+                out[i] = static_cast<float>(inp(0, i, 0.0) * (1.0 - f) + inp(1, i, 0.0) * f);
+            }
+        } else if (kind == "math") {          // A, B
+            for (std::size_t i = 0; i < n; ++i) {
+                const double a = inp(0, i, 0.0), b = inp(1, i, 0.0);
+                double v;
+                if (node.mode == "ADD") v = a + b;
+                else if (node.mode == "SUBTRACT") v = a - b;
+                else if (node.mode == "DIVIDE") v = std::abs(b) > 1e-9 ? a / b : 0.0;
+                else if (node.mode == "MINIMUM") v = std::min(a, b);
+                else if (node.mode == "MAXIMUM") v = std::max(a, b);
+                else if (node.mode == "ABSOLUTE") v = std::abs(a);
+                else if (node.mode == "MULTIPLY_ADD") v = a * b + inp(2, i, 0.0);
+                else v = a * b;
+                out[i] = static_cast<float>(v);
+            }
+        } else if (kind == "delay") {         // Audio, Time, Feedback, Mix: an echo
+            const std::size_t cap = static_cast<std::size_t>(4.0 * rate) + 2;
+            std::vector<float> buf(cap, 0.0f);
+            std::size_t w = 0;
+            for (std::size_t i = 0; i < n; ++i) {
+                const double d = std::clamp(inp(1, i, 0.25), inv_rate, 4.0) * rate;
+                const double fb = std::clamp(inp(2, i, 0.4), 0.0, 0.95);
+                const double wet = std::clamp(inp(3, i, 0.5), 0.0, 1.0);
+                double rp = static_cast<double>(w) - d;
+                while (rp < 0) rp += static_cast<double>(cap);
+                const std::size_t r0 = static_cast<std::size_t>(rp) % cap, r1 = (r0 + 1) % cap;
+                const double fr = rp - std::floor(rp);
+                const double echo = buf[r0] * (1.0 - fr) + buf[r1] * fr;
+                const double x = inp(0, i, 0.0);
+                buf[w] = static_cast<float>(x + echo * fb);
+                w = (w + 1) % cap;
+                out[i] = static_cast<float>(x + echo * wet);
+            }
+        } else if (kind == "distortion") {    // Audio, Drive
+            for (std::size_t i = 0; i < n; ++i) {
+                const double drive = 1.0 + 24.0 * std::clamp(inp(1, i, 0.3), 0.0, 1.0);
+                const double x = inp(0, i, 0.0) * drive;
+                double v;
+                if (node.mode == "HARD") v = std::clamp(x, -1.0, 1.0);
+                else if (node.mode == "FOLD") v = std::sin(x * kPi * 0.5);
+                else v = std::tanh(x) / std::tanh(drive);
+                out[i] = static_cast<float>(v);
+            }
+        } else if (kind == "event") {         // -> Trigger (a one-sample click at the start), Impulse
+            if (n) out[0] = 1.0f;
+            outs[ni][1].assign(n, static_cast<float>(impulse));
+        } else if (kind == "output") {        // Audio
+            result = in.empty() ? std::vector<float>(n, 0.0f) : in[0];
+            if (node.mode == "NORMALIZE") {
+                float peak = 0.0f;
+                for (float v : result) peak = std::max(peak, std::abs(v));
+                if (peak > 1e-9f)
+                    for (float& v : result) v *= 0.9f / peak;
+            }
+            for (float& v : result) v = std::isfinite(v) ? std::clamp(v, -1.0f, 1.0f) : 0.0f;
+            return result;
+        } else {
+            throw std::invalid_argument("unknown sound node " + kind);
+        }
+    }
+    result = nodes.empty() ? std::vector<float>(n, 0.0f) : outs.back()[0];
+    for (float& v : result) v = std::isfinite(v) ? std::clamp(v, -1.0f, 1.0f) : 0.0f;
+    return result;
 }
 
 }  // namespace easy3d::audio

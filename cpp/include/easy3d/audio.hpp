@@ -132,4 +132,25 @@ private:
     std::vector<double> lt_, lp_, lr_;
 };
 
+// -- Sound node graph (the SOUND node tree, audio/sound_graph.py) ---------------------------
+// Nodes come in dependency order; an input is a constant or the output `socket` of an earlier
+// node, sampled per sample (so any signal can modulate any parameter: FM, filter sweeps...).
+struct GraphInput {
+    int node = -1;      // < 0: constant `value`
+    int socket = 0;
+    double value = 0.0;
+};
+
+struct GraphNode {
+    std::string kind;   // oscillator noise envelope filter mix math delay distortion event output
+    std::vector<GraphInput> inputs;
+    std::string mode;   // waveform / noise colour / filter type / math operation
+    double hold = 0.25; // envelope: s the gate stays open before the release
+    std::uint32_t seed = 1;
+};
+
+// Mono samples of node `output`'s first input (or of the last node) for `duration` s.
+// impulse: the strength the Simulation Event node reports (a hit's speed, 0..1).
+std::vector<float> render_graph(const std::vector<GraphNode>& nodes, double duration, int rate, double impulse);
+
 }  // namespace easy3d::audio
