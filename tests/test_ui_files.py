@@ -371,3 +371,28 @@ def test_graph_editor_drags_keys_and_undoes(ctx, win):
     operators.call("ed.undo")
     pump()
     assert [k[0] for k in anim.curves(ctx.scene.objects[-1])["location"][2]] == [1.0, 20.0, 40.0]
+
+
+def test_asset_browser(ctx, win):
+    from easy3d.ui.editors.asset_browser import AssetBrowser
+    ab = AssetBrowser(ctx)
+    assert ab.model.rowCount() >= 300                      # all presets
+    ab.sections.setCurrentRow([ab.sections.item(i).text() for i in range(ab.sections.count())].index("Lighting"))
+    assert {a.category for a in ab.model.items} == {"Lighting"}
+    ab.sections.setCurrentRow(0)
+    ab.search.setText("polished gold")
+    assert [a.id for a in ab.model.items][:1] == ["mat_polished_gold"]
+    cube = operators.call("object.add", kind="CUBE")
+    ab.view.setCurrentIndex(ab.model.index(0))
+    ab.apply_selected()
+    assert cube.material().name == "Polished Gold"
+    from easy3d.core.undo import stack
+    stack.undo()
+    assert cube.material() is None or cube.material().name != "Polished Gold"
+    # cards without a picture paint as category cards; every card paints
+    ab.resize(900, 400)
+    ab.show()
+    QApplication.processEvents()
+    ab.view.grab()
+    assert ab._proc is None                                # no preview rendering under tests
+    ab.close()

@@ -30,8 +30,13 @@ def path_for(pid):
 
 
 def wanted(p):
-    return p.get("category") in VISUAL and not any(s["op"].startswith("anim.") for s in p.get("steps", [])) \
-        or p.get("category") == "Materials"
+    """Presets whose effect a picture shows: they build something, dress the active object, light,
+    surround or film the scene."""
+    if p.get("category") not in VISUAL:
+        return False
+    if p.get("category") in ("Materials", "Lighting", "World", "Camera") or "object" in p.get("needs", []):
+        return True
+    return any(s["op"] in ("object.add", "preset.apply") for s in p.get("steps", []))
 
 
 def _stage(ctx, p):
@@ -46,9 +51,16 @@ def _stage(ctx, p):
     for o in list(ctx.scene.objects):
         ctx.scene.objects.remove(o)
     cat = p.get("category")
-    builds = cat in ("Modeling", "Physics", "VFX", "Humans", "Scenes") and any(
-        s["op"] == "object.add" for s in p["steps"])
-    if not builds or cat == "Modeling" and "object" in p.get("needs", []):
+    def adds_ground(steps):
+        for st in steps:
+            if st["op"] == "object.add" and st["args"].get("kind") == "PLANE":
+                return True
+            if st["op"] == "preset.apply":
+                from .. import presets
+                if adds_ground(presets.get(st["args"]["preset"])["steps"]):
+                    return True
+        return False
+    if not adds_ground(p["steps"]):
         call("object.add", kind="PLANE", name="Floor")
         call("object.transform_set", name="Floor", scale=[20, 20, 1])
         call("material.new", object="Floor", name="Floor", base_color=[0.5, 0.5, 0.5])
@@ -71,14 +83,64 @@ def _stage(ctx, p):
         call("light.set", object="Key", power=700, size=2.0)
         call("object.add", kind="EMPTY", name="Key Target", location=[0, 0, 0.8])
         call("camera.track_to", object="Key", target="Key Target")
-    far = cat in ("Physics", "VFX", "Humans", "Scenes") and builds
-    call("object.add", kind="CAMERA", name="Thumb Camera", location=[0, -14, 6] if far else [0, -4.2, 1.6])
-    call("object.add", kind="EMPTY", name="Thumb Target", location=[0, 0, 1.2 if far else 1.0])
+    # framed on the subject; presets that build things are framed on what they built (_frame)
+    call("object.add", kind="CAMERA", name="Thumb Camera", location=[0, -4.2, 1.6])
+    call("object.add", kind="EMPTY", name="Thumb Target", location=[0, 0, 1.0])
     call("camera.track_to", object="Thumb Camera", target="Thumb Target")
-    call("camera.set", object="Thumb Camera", active=True, lens=40 if far else 50)
+    call("camera.set", object="Thumb Camera", active=True, lens=50)
     if subject is not None:
         ctx.scene.active = subject
         ctx.scene.selected = [subject]
+
+
+STAGE = ("Floor", "Subject", "Ball", "Key", "Key Target", "Thumb Camera", "Thumb Target")
+
+
+def _bounds(objs):
+    """World bounds of what a preset built (meshes by their vertices, people as 1.8 m boxes), leaving
+    out ground planes; None when there is nothing to frame."""
+    lo, hi = [1e18] * 3, [-1e18] * 3
+
+    def grow(p):
+        for i in range(3):
+            lo[i], hi[i] = min(lo[i], p[i]), max(hi[i], p[i])
+    for o in objs:
+        if not o.visible:
+            continue
+        if o.type == "MESH" and getattr(o.data, "verts", None):
+            m = o.matrix_world()
+            pts = [m.transform3(v) for v in o.data.verts]
+            xs, ys = [q.x for q in pts], [q.y for q in pts]
+            if max(xs) - min(xs) > 15 or max(ys) - min(ys) > 15:
+                continue   # the ground
+            for q in pts:
+                grow((q.x, q.y, q.z))
+        elif o.type == "HUMAN":
+            x, y, z = o.location.x, o.location.y, o.location.z
+            grow((x - 0.4, y - 0.4, z))
+            grow((x + 0.4, y + 0.4, z + 1.8))
+    return None if hi[0] < lo[0] else (lo, hi)
+
+
+def _frame(ctx, objs, lens=50.0):
+    import math
+    from ..core.mathutils import Vec3
+    b = _bounds(objs)
+    if b is None:
+        return
+    lo, hi = b
+    c = [(lo[i] + hi[i]) / 2 for i in range(3)]
+    r = max(0.3, 0.5 * math.dist(lo, hi))
+    half = math.atan(18.0 / lens)
+    d = r / math.sin(half) * 1.02
+    v = (0.0, -1.0, 0.42)
+    n = math.sqrt(sum(x * x for x in v))
+    cam = next(o for o in ctx.scene.objects if o.name == "Thumb Camera")
+    tgt = next(o for o in ctx.scene.objects if o.name == "Thumb Target")
+    cam.location = Vec3(*(c[i] + v[i] / n * d for i in range(3)))
+    tgt.location = Vec3(*c)
+    cam.props["lens"] = lens
+    cam.props["clip_end"] = max(1000.0, d * 4)
 
 
 def render_one(ctx, p, size=160, samples=24):
@@ -86,11 +148,17 @@ def render_one(ctx, p, size=160, samples=24):
     from ..render.ops import _render
     from ..render import output
     _stage(ctx, p)
+    before = {o.name for o in ctx.scene.objects}
     operators.call("preset.apply", raise_errors=True, preset=p["id"])
     cam = getattr(ctx.scene, "camera", None)
     if p.get("category") != "Camera" or cam is None or cam not in ctx.scene.objects:
         ctx.scene.camera = next(o for o in ctx.scene.objects if o.name == "Thumb Camera")
-    ctx.scene.frame_current = ctx.scene.frame_start
+        built = [o for o in ctx.scene.objects if o.name not in before]
+        if p.get("category") in ("Modeling", "Physics", "VFX", "Humans", "Scenes") and built:
+            _frame(ctx, built)
+    # simulations show best a little way in (smoke has risen, things have fallen)
+    frame = ctx.scene.frame_start + (30 if p.get("category") in ("VFX", "Physics") else 0)
+    operators.call("scene.frame_set", raise_errors=True, frame=frame)
     result, _engine, _w, _h = _render(ctx.scene, size, size, samples, True)
     os.makedirs(cache_dir(), exist_ok=True)
     tmp = path_for(p["id"]) + ".part.png"
@@ -106,7 +174,8 @@ def main(argv=None):
     ap.add_argument("--force", action="store_true")
     a = ap.parse_args(argv)
     from .. import presets
-    from ..core import ops_builtin  # noqa: F401  (registers the operators)
+    from ..core import ops_builtin  # noqa: F401,E501  pylint: disable=unused-import
+    assert ops_builtin   # registers the operators
     from ..core.context import ctx
     from ..render import pathtracer
     if not pathtracer.available():

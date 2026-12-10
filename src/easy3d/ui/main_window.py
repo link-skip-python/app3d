@@ -29,6 +29,7 @@ from ..render import get_engine, pathtracer
 from . import file_ui, menus
 from .addon_api import AddonAPI
 from .dialogs import AnimationRenderWindow, OperatorSearch, PreferencesDialog, RenderWindow
+from .editors.asset_browser import AssetBrowser
 from .editors.info_log import InfoLog
 from .editors.node_editor import NodeEditor
 from .editors.outliner import Outliner
@@ -77,6 +78,7 @@ class MainWindow(QMainWindow):
         self.node_editor = NodeEditor(ctx)
         self.editor_tabs = {
             "TIMELINE": self.bottom.addTab(self.timeline, "⏱  Timeline"),
+            "ASSETS": self.bottom.addTab(AssetBrowser(ctx), "❖  Assets"),
             "GRAPH": self.bottom.addTab(GraphEditor(ctx), "∿  Graph Editor"),
             "NODES": self.bottom.addTab(self.node_editor, "⬡  Node Editor"),
             "UV": self.bottom.addTab(UVImageEditor(ctx), "▦  UV / Image"),
