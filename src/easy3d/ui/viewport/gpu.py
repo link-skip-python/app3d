@@ -103,8 +103,8 @@ class GpuRenderer:
         ctx, scene = viewport.ctx, viewport.ctx.scene
         items, live, self._objects = [], set(), []
         for obj in scene.objects:
-            if not obj.visible or obj.props.get("render_only"):   # e.g. gunshot dust: a volume's box
-                continue
+            if not obj.visible or obj.props.get("render_only") or obj.props.get("display") == "BOUNDS":
+                continue   # gunshot dust (a volume's box); fluid domains are drawn as their bounds
             mesh = obj.data
             raw = obj is scene.active and ctx.mode in ("EDIT", "VERTEX_PAINT", "WEIGHT_PAINT", "TEXTURE_PAINT")
             if isinstance(mesh, Mesh):

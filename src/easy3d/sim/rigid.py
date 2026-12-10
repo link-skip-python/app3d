@@ -92,16 +92,20 @@ def rigid_objects(scene):
 def scenery(scene, rigid, guns):
     """Visible meshes that are neither rigid bodies, guns nor bullets: ray-only targets for bullets."""
     from .ballistics import is_bullet
+    from .cloth import cloth_objects
     from .gunfx import is_fx
-    skip = set(rigid) | set(guns)
+    from .smoke import is_gas
+    skip = set(rigid) | set(guns) | set(cloth_objects(scene))
     return [o for o in scene.objects if isinstance(o.data, Mesh) and o.data.faces and o.visible
-            and o not in skip and not is_bullet(o) and not is_fx(o)]
+            and o not in skip and not is_bullet(o) and not is_fx(o) and not is_gas(o)
+            and o.props.get("display") != "BOUNDS"]
 
 
 def active(scene):
-    """Does the world have anything to simulate (rigid bodies or guns)?"""
+    """Does the world have anything to simulate (rigid bodies, cloth or guns)?"""
     from .ballistics import emitters
-    return bool(rigid_objects(scene)) or bool(emitters(scene))
+    from .cloth import cloth_objects
+    return bool(rigid_objects(scene)) or bool(cloth_objects(scene)) or bool(emitters(scene))
 
 
 def _transform(obj):
@@ -127,6 +131,11 @@ class RigidWorld:
         self.gunfire = None     # ballistics.Gunfire when the scene has guns
         self.glue = []          # (object, object) per glue joint, in the native world's order
         self.bullet_cache = {}  # frame -> [(state, position, direction)] per round
+        self.cloths = []        # cloth.Cloth per cloth object
+        self.colliders = []     # (body, object) of keyframed Collision objects
+        self.cloth_cache = {}   # frame -> {object: flat world xyz per vertex}
+        self.cloth_now = {}     # object -> (key, flat world xyz) shown now (cloth._Deformer)
+        self._cloth_key = 0
 
     # -- bookkeeping ---------------------------------------------------------------------
     def _signature(self, scene, objs):
@@ -147,12 +156,17 @@ class RigidWorld:
                 parts.append((id(o), _transform(o), tuple(o.scale), o.data.version, len(o.data.verts),
                               ballistic_material(o)))
             parts += [(id(o), ballistic_material(o)) for o in objs]
+        from . import cloth
+        parts.append(cloth.signature(scene))
         return (tuple(parts), tuple(scene.gravity), scene.fps, scene.frame_start,
                 float(getattr(scene, "time_scale", 1.0)))
 
     def invalidate(self):
         self.cache.clear()
         self.bullet_cache.clear()
+        self.cloth_cache.clear()
+        self.cloth_now = {}
+        self.cloths = []
         self.gunfire = None
         self.world = None
         self.last = None
@@ -160,6 +174,11 @@ class RigidWorld:
         for o in list(self.rest):
             if "rigid_body" in o.simulations:
                 o.simulations["rigid_body"].baked = False
+        scene = self.scene_ref()
+        if scene is not None:
+            from .cloth import cloth_objects
+            for o in cloth_objects(scene):
+                o.simulations["cloth"].baked = False
 
     def _track_edits(self, scene, objs):
         """Transforms the user changed since we last placed the objects become rest transforms
@@ -211,10 +230,20 @@ class RigidWorld:
             if animated:
                 self.kinematic.add(len(self.order) - 1)
         self._glue(objs)
-        from . import ballistics
+        from . import ballistics, cloth
+        self.colliders = cloth.add_colliders(self.world, scene)
+        self._cloth_key += 1   # a new world: new deformed meshes
+        self.cloths = []
+        for o in cloth.cloth_objects(scene):
+            try:
+                self.cloths.append(cloth.Cloth(self.world, o, scene))
+            except (ValueError, RuntimeError) as exc:
+                log.warn(f"Cloth {o.name}: {exc}")
+        self.cloth_cache[scene.frame_start] = {c.obj: c.rest for c in self.cloths}
         guns = ballistics.emitters(scene)
         if guns:
             body_objects = dict(enumerate(self.order))
+            body_objects.update({c.body: c.obj for c in self.cloths})
             for o in scenery(scene, objs, guns):
                 mesh = modifiers.evaluated(o, scene)
                 sx, sy, sz = o.scale
@@ -272,6 +301,11 @@ class RigidWorld:
             for i in self.kinematic:   # animated passive bodies follow their keys
                 loc, rot = _keyed(self.order[i], nxt)
                 self.world.move_kinematic(i, loc, quat_from_euler(*rot), dt)
+            for i, o in self.colliders:
+                loc, rot = _keyed(o, nxt)
+                self.world.move_kinematic(i, loc, quat_from_euler(*rot), dt)
+            for c in self.cloths:      # pinned vertices ride with their object's keys
+                c.move_pins(self.world, nxt, dt)
             t0 = (self.last - scene.frame_start) * dt
             for k in range(substeps):
                 if self.gunfire is not None:   # bullets fly through the world as it is, then it steps
@@ -280,6 +314,8 @@ class RigidWorld:
             t = self.world.transforms()
             self.cache[nxt] = {o: (tuple(t[7 * i:7 * i + 3]), tuple(t[7 * i + 3:7 * i + 7]))
                                for i, o in enumerate(self.order)}
+            if self.cloths:
+                self.cloth_cache[nxt] = {c.obj: self.world.cloth_positions(c.body) for c in self.cloths}
             if self.gunfire is not None:
                 self.bullet_cache[nxt] = self.gunfire.snapshot(self.world)
             self.last = nxt
@@ -333,11 +369,30 @@ class RigidWorld:
             o.rotation = Vec3(*rot)
             self.euler[o] = tuple(rot)
             self.applied[o] = _transform(o)
+        self._place_cloth(scene, lo, hi, t, lo == start and t == 0)
         self._place_bullets(scene, lo, hi, t)
         if self.gunfire is not None:
             from . import gunfx
             gunfx.place(scene, self.gunfire, f)
         self.prev_frame = frame
+
+    def _place_cloth(self, scene, lo, hi, t, at_rest):
+        a, b = self.cloth_cache.get(lo), self.cloth_cache.get(hi)
+        if not self.cloths and not self.cloth_now:
+            return
+        now = {}
+        for c in self.cloths:
+            if at_rest or a is None or b is None or c.obj not in a or c.obj not in b:
+                continue   # the first frame shows the mesh as the user made it
+            pa, pb = a[c.obj], b[c.obj]
+            now[c.obj] = pa if t == 0 else [x + (y - x) * t for x, y in zip(pa, pb)]
+        key = ("cloth", id(self), self._cloth_key, lo, hi, t)
+        self.cloth_now = {o: (key, p) for o, p in now.items()}
+
+    def cloth_positions(self, obj, frame):
+        """World xyz per vertex of a cloth object at a cached frame (None when not simulated yet)."""
+        cached = self.cloth_cache.get(int(frame))
+        return None if cached is None else cached.get(obj)
 
     def _place_bullets(self, scene, lo, hi, t):
         from . import ballistics
@@ -401,6 +456,8 @@ class RigidWorld:
         self.baked = True
         for o in objs:
             o.simulations["rigid_body"].baked = True
+        for c in self.cloths:
+            c.obj.simulations["cloth"].baked = True
         self.evaluate(scene, scene.frame_current)
         events.emit("simulation")
         return len(self.cache) - before

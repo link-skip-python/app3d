@@ -4,7 +4,7 @@ import pytest
 
 from easy3d.core import editmesh as em
 from easy3d.core import matslots, operators
-from easy3d.render import pathtracer
+from easy3d.render import device, pathtracer
 
 
 def call(op, **kw):
@@ -28,6 +28,8 @@ def test_assign_draws_one_part_per_slot(ctx):
     parts = matslots.parts(cube, cube.data)
     assert [(m.name, len(sub.faces), len(sub.verts)) for m, sub in parts] == [("Red", 5, 8), ("Black", 1, 4)]
     assert matslots.parts(cube, cube.data)[0][1] is parts[0][1]   # cached: uploads once
+    if device.get() is None:
+        return   # scene_items uploads the meshes
     items = [i for i in pathtracer.scene_items(ctx.scene) if i[1] == list(cube.matrix_world().m)]
     assert sorted(round(i[2][0], 2) for i in items) == [0.02, 0.8]
 

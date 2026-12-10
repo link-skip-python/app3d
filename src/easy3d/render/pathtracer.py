@@ -109,8 +109,8 @@ def scene_items(scene, materials=None, render=False):
     items = []
     index = {}
     for obj in scene.objects:
-        if not obj.visible or obj.type in HELPERS:
-            continue
+        if not obj.visible or obj.type in HELPERS or obj.props.get("display") == "BOUNDS":
+            continue   # BOUNDS: a fluid domain, only its box is drawn (in the viewport)
         if isinstance(obj.data, Mesh):
             mesh = modifiers.evaluated(obj, scene, render)   # the modifier stack's result
             if not mesh.faces:

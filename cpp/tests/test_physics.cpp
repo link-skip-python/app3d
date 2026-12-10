@@ -218,3 +218,84 @@ TEST_CASE("physics: glue holds a cantilever until it is overloaded", "[physics]"
         }
     }
 }
+
+namespace {
+ClothDesc sheet(int n, double size, double z) {   // an n x n grid of quads, flat at height z
+    ClothDesc c;
+    for (int j = 0; j <= n; ++j)
+        for (int i = 0; i <= n; ++i) {
+            c.verts.push_back(-size / 2 + size * i / n);
+            c.verts.push_back(-size / 2 + size * j / n);
+            c.verts.push_back(z);
+        }
+    auto at = [n](int i, int j) { return j * (n + 1) + i; };
+    for (int j = 0; j < n; ++j)
+        for (int i = 0; i < n; ++i) {
+            c.tris.insert(c.tris.end(), {at(i, j), at(i + 1, j), at(i + 1, j + 1)});
+            c.tris.insert(c.tris.end(), {at(i, j), at(i + 1, j + 1), at(i, j + 1)});
+        }
+    return c;
+}
+}  // namespace
+
+TEST_CASE("physics: cloth drapes over a box, hangs from pins, ignores rigid-only colliders", "[physics]") {
+    {   // a 2 m sheet dropped on a 1 m box: the middle rests on top, the edges hang down
+        PhysicsWorld w(Vec3(0, 0, -9.81));
+        BodyDesc box;
+        box.shape = BodyShape::Box;
+        box.motion = BodyMotion::Static;
+        box.verts = cube(0.5);
+        box.position = {0, 0, 0.5};
+        w.add_body(box);
+        ClothDesc d = sheet(20, 2.0, 1.2);
+        d.damping = 1.0;   // settle instead of swinging
+        const int c = w.add_cloth(d);
+        for (int i = 0; i < 240; ++i) w.step(1.0 / 60, 2);
+        const auto p = w.cloth_positions(c);
+        REQUIRE(p.size() == 21 * 21 * 3);
+        const size_t mid = (10 * 21 + 10) * 3, edge = (10 * 21) * 3;   // the middle; the middle of the x = -1 edge
+        CHECK(p[mid + 2] == Approx(1.0 + 0.01).margin(0.03));   // on the box (plus thickness)
+        CHECK(p[edge + 2] < 0.65);                                // hangs down the side
+        CHECK(p[edge] > -0.6);                                    // against it, not sticking out
+    }
+    {   // pinned by two corners: it hangs; moving the pins drags it along
+        PhysicsWorld w(Vec3(0, 0, -9.81));
+        ClothDesc d = sheet(10, 1.0, 2.0);
+        d.inv_mass.assign(121, 1.0);
+        d.inv_mass[0] = d.inv_mass[10] = 0.0;   // the corners at y = -0.5
+        d.damping = 1.0;
+        const int c = w.add_cloth(d);
+        for (int i = 0; i < 240; ++i) w.step(1.0 / 60, 2);
+        auto p = w.cloth_positions(c);
+        CHECK(p[2] == Approx(2.0).margin(1e-4));                  // pins stay put
+        CHECK(p[(120) * 3 + 2] < 1.2);                            // the far edge hangs below them
+        std::vector<double> target = p;
+        target[0] += 0.5;
+        target[30] += 0.5;
+        for (int i = 0; i < 60; ++i) {
+            w.move_cloth_pins(c, target, 1.0 / 60);
+            w.step(1.0 / 60, 2);
+        }
+        p = w.cloth_positions(c);
+        CHECK(p[0] == Approx(target[0]).margin(1e-3));
+    }
+    {   // a Collision-only object catches cloth but not rigid bodies
+        PhysicsWorld w(Vec3(0, 0, -9.81));
+        BodyDesc floor;
+        floor.shape = BodyShape::Box;
+        floor.motion = BodyMotion::Static;
+        floor.verts = cube(5.0);
+        floor.position = {0, 0, -5.0};
+        floor.cloth_collider = true;
+        w.add_body(floor);
+        BodyDesc ball;
+        ball.shape = BodyShape::Sphere;
+        ball.verts = cube(0.2);
+        ball.position = {3, 3, 1};
+        const int b = w.add_body(ball);
+        const int c = w.add_cloth(sheet(6, 1.0, 1.0));
+        for (int i = 0; i < 90; ++i) w.step(1.0 / 60, 2);
+        CHECK(w.transforms()[7 * b + 2] < -1.0);                  // fell through
+        CHECK(w.cloth_positions(c)[2] == Approx(0.01).margin(0.03));   // lies on it
+    }
+}

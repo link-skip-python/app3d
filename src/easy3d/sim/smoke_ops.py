@@ -1,0 +1,148 @@
+"""Smoke and fire operators for agents and the UI (the simulation itself is sim/smoke.py)."""
+
+from ..core import events
+from ..core.mathutils import Vec3
+from ..core.operators import INTEGER, NUMBER, STRING, VEC3, described, enum, operator, schema
+from . import base, smoke
+from .rigid_ops import OBJ, _object
+
+KINDS = {"SMOKE": "Smoke", "FIRE": "Fire", "FIRE_AND_SMOKE": "Fire + Smoke"}
+BEHAVIORS = {"INFLOW": "Inflow", "OUTFLOW": "Outflow", "GEOMETRY": "Geometry"}
+
+
+def _gas_domain(obj, resolution=None):
+    sim = base.add_simulation(obj, "fluid_domain")
+    sim.settings["domain_type"] = "Gas"
+    if resolution is not None:
+        sim.settings["resolution"] = max(8, min(512, int(resolution)))
+    obj.props["display"] = "BOUNDS"
+    return sim
+
+
+@operator("smoke.domain_add", "Add Smoke Domain",
+          "Make a mesh the box smoke and fire are simulated in (its world bounding box; resolution = cells along "
+          "the longest side, default 64: 96-128 for detail, slower). It is drawn as its bounds; the smoke renders "
+          "in the path tracer. Gas leaves through the walls unless closed_walls.",
+          params=schema(object=OBJ, resolution=INTEGER, vorticity=NUMBER,
+                        buoyancy=described(NUMBER, "how fast hot gas rises (default 1.5)"),
+                        dissipation=described(NUMBER, "smoke fading per second (default 0)"),
+                        closed_walls={"type": "boolean"}))
+def op_domain_add(ctx, object=None, resolution=None, vorticity=None, buoyancy=None, dissipation=None, closed_walls=None):
+    obj = _object(ctx, object)
+    st = _gas_domain(obj, resolution).settings
+    for key, value in (("vorticity", vorticity), ("buoyancy_heat", buoyancy), ("dissipation", dissipation)):
+        if value is not None:
+            st[key] = float(value)
+    if closed_walls is not None:
+        st["closed_walls"] = bool(closed_walls)
+    events.emit("simulation")
+    return {"object": obj.name, "settings": dict(st)}
+
+
+@operator("smoke.emitter_add", "Add Smoke / Fire Emitter",
+          "Make a mesh inside a smoke domain emit: SMOKE, FIRE (fuel that burns into flame, heat and soot) or "
+          "FIRE_AND_SMOKE, from its volume (or surface, for planes). behavior INFLOW (keeps emitting), OUTFLOW "
+          "(removes gas), GEOMETRY (emits once at the first frame). It follows its keyframes.",
+          params=schema(object=OBJ, kind=enum(*KINDS), behavior=enum(*BEHAVIORS),
+                        density=described(NUMBER, "smoke emitted (default 1)"),
+                        temperature=described(NUMBER, "heat emitted (default 1; hotter rises faster)"),
+                        fuel=described(NUMBER, "fire: fuel emitted (default 1)"),
+                        velocity=described(VEC3, "m/s it blows the gas at")))
+def op_emitter_add(ctx, object=None, kind="SMOKE", behavior="INFLOW", density=None, temperature=None, fuel=None,
+                   velocity=None):
+    obj = _object(ctx, object)
+    if str(kind).upper() not in KINDS:
+        raise ValueError(f"Unknown kind {kind}: {', '.join(KINDS)}")
+    if str(behavior).upper() not in BEHAVIORS:
+        raise ValueError(f"Unknown behavior {behavior}: {', '.join(BEHAVIORS)}")
+    sim = base.add_simulation(obj, "fluid_flow")
+    st = sim.settings
+    st["flow_type"] = KINDS[str(kind).upper()]
+    st["flow_behavior"] = BEHAVIORS[str(behavior).upper()]
+    for key, value in (("density", density), ("temperature", temperature), ("fuel", fuel)):
+        if value is not None:
+            st[key] = float(value)
+    if velocity is not None:
+        st["velocity"] = tuple(float(c) for c in velocity)
+    events.emit("simulation")
+    return {"object": obj.name, "settings": dict(st)}
+
+
+@operator("smoke.obstacle_add", "Add Smoke Obstacle",
+          "Make a mesh an obstacle smoke and fire flow around (it follows its keyframes, pushing the gas).",
+          params=schema(object=OBJ))
+def op_obstacle_add(ctx, object=None):
+    obj = _object(ctx, object)
+    sim = base.add_simulation(obj, "fluid_effector")
+    sim.settings["effector_type"] = "Collision"
+    events.emit("simulation")
+    return {"object": obj.name}
+
+
+@operator("smoke.quick", "Quick Smoke / Fire",
+          "One step: make the object an emitter (kind SMOKE, FIRE or FIRE_AND_SMOKE) and put a smoke domain around "
+          "it with room to rise (height x times the object's size above it). Then scene.frame_set to a later "
+          "frame, and render (smoke shows in the path tracer).",
+          params=schema(object=OBJ, kind=enum(*KINDS), resolution=INTEGER,
+                        height=described(NUMBER, "domain height in object sizes (default 5)")))
+def op_quick(ctx, object=None, kind="SMOKE", resolution=64, height=5.0):
+    from ..core import modifiers
+    from ..core.scene import Object
+    from ..core import primitives
+    obj = _object(ctx, object)
+    op_emitter_add(ctx, object=obj.name, kind=kind)
+    m = obj.matrix_world()
+    pts = [m.transform3(v) for v in modifiers.evaluated(obj, ctx.scene).verts]
+    lo = [min(p[a] for p in pts) for a in range(3)]
+    hi = [max(p[a] for p in pts) for a in range(3)]
+    size = max(0.05, max(h - l for l, h in zip(lo, hi)))
+    mid = [(l + h) / 2 for l, h in zip(lo, hi)]
+    half_w = size * 1.5
+    top = hi[2] + size * max(1.0, float(height))
+    bottom = lo[2] - size * 0.25
+    dom = Object(f"{obj.name} Smoke Domain", "MESH", primitives.make_cube(2.0))
+    dom.location = Vec3(mid[0], mid[1], (top + bottom) / 2)
+    dom.scale = Vec3(half_w, half_w, (top - bottom) / 2)
+    ctx.scene.link(dom)
+    st = _gas_domain(dom, resolution).settings
+    if str(kind).upper() != "SMOKE":
+        st["smoke_color"] = (0.25, 0.25, 0.26)   # soot
+    events.emit("simulation")
+    return {"emitter": obj.name, "domain": dom.name, "bounds": [list(smoke.bounds(dom, ctx.scene)[0]),
+                                                                  list(smoke.bounds(dom, ctx.scene)[1])]}
+
+
+@operator("smoke.bake", "Bake Smoke", "Simulate every smoke domain to the last frame now (playing also bakes).")
+def op_bake(ctx):
+    if not smoke.available():
+        raise RuntimeError("Smoke needs the native core (easy3d._core)")
+    if not smoke.domains(ctx.scene):
+        raise ValueError("No smoke domain in the scene (smoke.domain_add or smoke.quick)")
+    n = smoke.bake(ctx.scene)
+    return {"frames_simulated": n, "frames": [ctx.scene.frame_start, ctx.scene.frame_end]}
+
+
+@operator("smoke.stats", "Smoke Statistics",
+          "How much smoke and flame a domain holds at the current frame, and where (to check a simulation "
+          "without rendering).", params=schema(object=described(STRING, "Domain; default: the first")))
+def op_stats(ctx, object=None):
+    doms = smoke.domains(ctx.scene)
+    dom = next((d for d in doms if d.name == object), None) if object else (doms[0] if doms else None)
+    if dom is None:
+        raise ValueError("No such smoke domain")
+    c = smoke.cache_of(dom)
+    f = c.ensure(ctx.scene, ctx.scene.frame_current)
+    out = {"domain": dom.name, "frame": f}
+    for name in ("density", "flame"):
+        g = c.grid(f, name)
+        import struct
+        vals = struct.unpack(f"{len(g['values']) // 4}f", g["values"])
+        nx, ny = g["nx"], g["ny"]
+        total = sum(vals)
+        out[name] = {"max": max(vals) if vals else 0.0, "total": total}
+        if total > 0:
+            t = g["index_to_world"]
+            cz = sum(v * (i // (nx * ny)) for i, v in enumerate(vals)) / total
+            out[name]["mean_height"] = t[11] + cz * t[10]
+    out["resolution"] = [c.cache[f][2]["nx"], c.cache[f][2]["ny"], c.cache[f][2]["nz"]]
+    return out

@@ -34,6 +34,24 @@ struct BodyDesc {
     Vec3 angular_velocity{0, 0, 0};                // rad/s
     bool start_asleep = false;                     // sleeping until something hits it (pre-fractured walls)
     bool ray_only = false;                         // static scenery for raycasts only: bodies pass through
+    bool cloth_collider = false;                   // static / kinematic, only cloth meets it (Collision sim)
+};
+
+// Cloth: a Jolt soft body (XPBD edge, shear and bend constraints made from the faces). Vertices
+// are in world space; inv_mass 0 pins a vertex (move it with move_cloth_pins).
+struct ClothDesc {
+    std::vector<double> verts;
+    std::vector<int> tris;
+    std::vector<double> inv_mass;   // per vertex (1 / kg); missing = 1
+    double edge_compliance = 1e-5;  // m/N: 0 = inextensible
+    double shear_compliance = 1e-4;
+    double bend_compliance = 1.0;   // large = floppy (0.01 is card)
+    int iterations = 10;
+    double damping = 0.1;           // linear, 1/s
+    double friction = 0.5;
+    double pressure = 0.0;          // n R T for closed meshes (balloons)
+    double thickness = 0.01;        // m: vertices keep this far from what they touch
+    double gravity_factor = 1.0;
 };
 
 struct RayHit {
@@ -68,6 +86,13 @@ public:
     void set_velocity(int body, const Vec3& linear, const Vec3& angular);
     void add_impulse(int body, const Vec3& impulse, const Vec3& point);
     void set_gravity(const Vec3& g);
+
+    // Cloth bodies take indices like any other body.
+    int add_cloth(const ClothDesc& desc);
+    std::vector<double> cloth_positions(int body) const;   // world space, xyz per vertex
+    // Pinned vertices (inv_mass 0) go to `positions` (world, xyz for every vertex; others ignored)
+    // over the next step of dt seconds.
+    void move_cloth_pins(int body, const std::vector<double>& positions, double dt);
 
     // Glue: holds two bodies in their current relative pose (a fixed constraint) until, in some step,
     // it has to pull harder than break_force (N) or twist harder than break_torque (N m); then it

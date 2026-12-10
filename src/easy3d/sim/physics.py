@@ -58,18 +58,34 @@ class Cloth(Simulation):
     idname = "cloth"
     label = "Cloth"
     category = "Physics"
-    description = "Fabric simulation with collisions."
-    native_solver = "ClothSolver"
+    description = "Fabric that drapes, hangs from pins and collides (sim/cloth.py)."
+    native_solver = "PhysicsWorld"
     settings_schema = [
-        ("quality", 5),
-        ("vertex_mass", 0.3),
-        ("tension", 15.0),
-        ("bending", 0.5),
+        ("quality", 5),                 # solver iterations / 2
+        ("vertex_mass", 0.3),           # kg per vertex
+        ("tension", 15.0),              # resistance to stretching
+        ("bending", 0.5),               # resistance to folding
         ("air_damping", 1.0),
-        ("pressure", 0.0),
-        ("self_collision", False),
+        ("pressure", 0.0),              # inflates closed meshes
+        ("friction", 0.5),
+        ("thickness", 0.01),            # m kept between the cloth and what it rests on
+        ("pin_group", ""),              # vertex group: weight >= 0.5 pins a vertex to the object
+        ("self_collision", False),      # not supported yet (Jolt has no cloth-cloth contacts)
         ("preset", ("Cotton", ["Cotton", "Denim", "Leather", "Rubber", "Silk"])),
     ]
+
+    def bake(self, scene):
+        from . import rigid
+        if not rigid.available():
+            return super().bake(scene)
+        rigid.world(scene).bake(scene)
+
+    def free_bake(self):
+        from . import rigid
+        for w in list(rigid._worlds.values()):
+            if any(c.obj is self.obj for c in w.cloths):
+                w.invalidate()
+        super().free_bake()
 
 
 @register

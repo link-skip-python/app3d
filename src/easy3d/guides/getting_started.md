@@ -83,6 +83,25 @@ with `rigidbody.add` and `initial_velocity` aimed at the wall. The cut faces get
 pieces hold together, so the object stands as one and only breaks apart where something hits it
 hard enough (`rigidbody.glue_status` counts what broke).
 
+## Cloth
+Cloth needs a finely divided mesh: `object.add kind=GRID subdivisions=40 size=2`, place it, then
+`cloth.add` (`preset` SILK, COTTON, DENIM, LEATHER or RUBBER; `tension`, `bending`, `vertex_mass`
+and friends override it). It falls and drapes over rigid bodies; `collision.add` lets it rest on
+other meshes (a mannequin, a table) without making them rigid. `pin_vertices=[...]` pins vertices,
+which then ride with the object: keyframe the object's location to drag the cloth by them. A
+Subdivision modifier after the cloth smooths it. `scene.frame_set` to a later frame to see it settle;
+`cloth.apply` keeps the current shape as the mesh. Cloth does not collide with itself yet.
+
+## Smoke and fire
+`smoke.quick kind=FIRE` (or SMOKE, FIRE_AND_SMOKE) on a mesh makes it an emitter and puts a smoke
+domain around it with room to rise; `resolution` (cells along the domain's longest side, default 64;
+96-128 for detail, slower). Or build it yourself: `smoke.domain_add` on a box, `smoke.emitter_add`
+on meshes inside it (`behavior` INFLOW, OUTFLOW or GEOMETRY, `velocity` to blow), and
+`smoke.obstacle_add` on things the gas flows around. Emitters and obstacles follow their keyframes.
+`scene.frame_set` to a later frame simulates up to it (`smoke.stats` tells how much smoke and flame
+there is and how high); the smoke and flames render in the path tracer (`render.write`, or the
+viewport's Rendered shading); the viewport draws the domain as a dashed box.
+
 ## Guns and bullets
 `object.add kind=GUN` (or RIFLE, or any mesh) then `ballistics.add aim_at=[x, y, z]` makes it fire
 along its +X at `fire_frame` (`rounds`, `fire_rate`, `spread_deg`, `muzzle_velocity`). Rounds drop

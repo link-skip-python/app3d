@@ -61,8 +61,8 @@ def op_remove(ctx, object=None):
 def op_bake(ctx):
     if not rigid.available():
         raise RuntimeError("Rigid bodies need the native core (easy3d._core)")
-    if not rigid.rigid_objects(ctx.scene):
-        raise ValueError("No rigid bodies in the scene (rigidbody.add)")
+    if not rigid.active(ctx.scene):
+        raise ValueError("Nothing to simulate in the scene (rigidbody.add, cloth.add)")
     w = rigid.world(ctx.scene)
     n = w.bake(ctx.scene)
     return {"frames_simulated": n, "frames": [ctx.scene.frame_start, ctx.scene.frame_end],
@@ -308,3 +308,94 @@ def op_impacts(ctx, frame=None):
     if not rigid.available():
         raise RuntimeError("Ballistics needs the native core (easy3d._core)")
     return rigid.world(ctx.scene).impacts(ctx.scene, frame)
+
+
+# -- cloth -------------------------------------------------------------------------------------------
+@operator("cloth.add", "Add Cloth",
+          "Make a mesh cloth (sim/cloth.py): it falls, drapes over rigid bodies and Collision objects "
+          "(collision.add) and hangs from pinned vertices, which ride with the object's keyframes. "
+          "Use a finely divided mesh (e.g. a grid of 30x30+). preset: SILK, COTTON (default), DENIM, LEATHER, "
+          "RUBBER; the other settings override it. pin_vertices: vertex indices to pin (stored in the vertex "
+          "group 'Pin'); or pin_group: an existing vertex group (weight >= 0.5 pins). The simulation runs from "
+          "the first frame as the timeline plays (scene.frame_set or rigidbody.bake).",
+          params=schema(object=OBJ, preset=enum("SILK", "COTTON", "DENIM", "LEATHER", "RUBBER"),
+                        pin_vertices={"type": "array", "items": INTEGER}, pin_group=STRING,
+                        vertex_mass=described(NUMBER, "kg per vertex"),
+                        tension=described(NUMBER, "stretch resistance (cotton 15)"),
+                        bending=described(NUMBER, "fold resistance (silk 0.05, cotton 0.5, denim 10)"),
+                        air_damping=NUMBER, friction=NUMBER, pressure=described(NUMBER, "inflates closed meshes"),
+                        thickness=described(NUMBER, "m kept from surfaces (default 0.01)"),
+                        quality=described(INTEGER, "solver quality 1..20 (default 5)")))
+def op_cloth_add(ctx, object=None, preset="COTTON", pin_vertices=None, pin_group=None, **overrides):
+    from . import cloth
+    obj = _object(ctx, object)
+    if "rigid_body" in obj.simulations:
+        raise ValueError(f"{obj.name} is a rigid body: remove that first (rigidbody.remove)")
+    name = str(preset).capitalize()
+    if name not in cloth.PRESETS:
+        raise ValueError(f"Unknown preset {preset}: {', '.join(p.upper() for p in cloth.PRESETS)}")
+    sim = base.add_simulation(obj, "cloth")
+    st = sim.settings
+    st.update(cloth.PRESETS[name])
+    st["preset"] = name
+    for key, value in overrides.items():
+        if value is not None:
+            st[key] = int(value) if key == "quality" else float(value)
+    if pin_vertices:
+        n = len(obj.data.verts)
+        bad = [i for i in pin_vertices if not 0 <= int(i) < n]
+        if bad:
+            raise ValueError(f"{obj.name} has {n} vertices: no vertex {bad[0]}")
+        weights = [0.0] * n
+        for i in pin_vertices:
+            weights[int(i)] = 1.0
+        obj.data.vertex_groups["Pin"] = weights
+        st["pin_group"] = "Pin"
+    elif pin_group is not None:
+        if pin_group and pin_group not in obj.data.vertex_groups:
+            raise ValueError(f"{obj.name} has no vertex group {pin_group!r}: {', '.join(obj.data.vertex_groups) or 'none'}")
+        st["pin_group"] = pin_group
+    events.emit("simulation")
+    return {"object": obj.name, "vertices": len(obj.data.verts), "pinned": len(cloth.pins(obj)), "settings": dict(st)}
+
+
+@operator("cloth.remove", "Remove Cloth", "Stop an object being cloth (it goes back to its own shape).",
+          params=schema(object=OBJ))
+def op_cloth_remove(ctx, object=None):
+    obj = _object(ctx, object)
+    base.remove_simulation(obj, "cloth")
+    events.emit("simulation")
+
+
+@operator("cloth.apply", "Apply Cloth Shape",
+          "Make the cloth's shape at the current frame its mesh (e.g. a draped tablecloth to keep), and remove "
+          "the cloth simulation.", params=schema(object=OBJ))
+def op_cloth_apply(ctx, object=None):
+    from ..core import modifiers
+    obj = _object(ctx, object)
+    if "cloth" not in obj.simulations:
+        raise ValueError(f"{obj.name} is not cloth")
+    deform = modifiers._deformed(obj, ctx.scene)
+    if deform is None:
+        raise ValueError("The cloth has not moved yet: go to a later frame first (scene.frame_set)")
+    obj.data.verts = [v.copy() for v in deform[1]]
+    obj.data.touch()
+    base.remove_simulation(obj, "cloth")
+    events.emit("simulation")
+    return {"object": obj.name, "vertices": len(obj.data.verts)}
+
+
+@operator("collision.add", "Add Collision",
+          "Let cloth collide with a mesh that is not a rigid body (a mannequin, a table); rigid bodies pass "
+          "through it. Keyframe it to move it (cloth rides along by friction); its shape is the first frame's.",
+          params=schema(object=OBJ, friction=described(NUMBER, "0..10 (default 5)"),
+                        thickness=described(NUMBER, "m cloth keeps from it (default 0.02)")))
+def op_collision_add(ctx, object=None, friction=None, thickness=None):
+    obj = _object(ctx, object)
+    sim = base.add_simulation(obj, "collision")
+    if friction is not None:
+        sim.settings["friction"] = float(friction)
+    if thickness is not None:
+        sim.settings["thickness_outer"] = float(thickness)
+    events.emit("simulation")
+    return {"object": obj.name, "settings": dict(sim.settings)}

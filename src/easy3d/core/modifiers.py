@@ -16,6 +16,9 @@ from .mathutils import Vec3
 from .scene import Mesh
 
 TYPES = {}   # type -> (label, defaults, function(mesh, settings, obj, scene) -> mesh)
+# Simulations that move the mesh's vertices before the stack (sim/cloth.py): objects with
+# deform(obj, scene) -> (key, local verts) or None. The key changes whenever the verts do.
+DEFORMERS = []
 
 
 def modifier(type_, label, **defaults):
@@ -90,18 +93,31 @@ def active(obj, render=False):
     return [m for m in obj.modifiers if m.get(key, True) and m.get("type") in TYPES]
 
 
+def _deformed(obj, scene):
+    for d in DEFORMERS:
+        out = d.deform(obj, scene)
+        if out is not None:
+            return out
+    return None
+
+
 def evaluated(obj, scene=None, render=False):
-    """The object's mesh after its modifiers (cached)."""
-    if not isinstance(obj.data, Mesh) or not active(obj, render):
+    """The object's mesh after its simulations (cloth) and modifiers (cached)."""
+    if not isinstance(obj.data, Mesh):
         return obj.data
-    if scene is None:
+    if scene is None and (obj.modifiers or obj.simulations):
         from .context import ctx
         scene = ctx.scene
-    key = _signature(obj, scene, render)
+    deform = _deformed(obj, scene) if obj.simulations else None
+    if deform is None and not active(obj, render):
+        return obj.data
+    key = (_signature(obj, scene, render), deform[0] if deform is not None else None)
     entry = _cache.get((id(obj), render))
     if entry is not None and entry[0] == key:
         return entry[1]
     mesh = _copy(obj.data)
+    if deform is not None:
+        mesh.verts = deform[1]
     for m in active(obj, render):
         _, _, fn = TYPES[m["type"]]
         settings = dict(m)

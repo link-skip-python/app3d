@@ -254,6 +254,7 @@ class Viewport(QWidget):
         self._draw_glyphs(p, [o for o in rest if not isinstance(o.data, Mesh)
                               and not (frame is not None and models.has_model(o)
                                        and not (pt and o.type in HELPER_TYPES))])
+        self._draw_bounds(p, [o for o in rest if o.props.get("display") == "BOUNDS" and isinstance(o.data, Mesh)])
         if self.ctx.mode == "EDIT":
             self._draw_edit_overlay(p)
         if self.ctx.show_overlays:
@@ -321,7 +322,7 @@ class Viewport(QWidget):
         near = self._near()
         polys = []
         for o in objs:
-            if not isinstance(o.data, Mesh):
+            if not isinstance(o.data, Mesh) or o.props.get("render_only") or o.props.get("display") == "BOUNDS":
                 continue
             MV = self._V @ o.matrix_world()
             vs = [MV.transform(v) for v in o.data.verts]
@@ -440,6 +441,31 @@ class Viewport(QWidget):
             MV = self._V @ o.matrix_world()
             for a, b in segs:
                 seg = self._clip_segment(MV.transform(a)[:3], MV.transform(b)[:3])
+                if seg:
+                    p.drawLine(seg[0], seg[1])
+                    self._pick_segments.append((seg[0], seg[1], o))
+
+    def _draw_bounds(self, p, objs):
+        """Objects shown as their bounding box (fluid domains): 12 edges, clickable like glyphs."""
+        scene = self.ctx.scene
+        for o in objs:
+            vs = o.data.verts
+            if not vs:
+                continue
+            lo = [min(v[a] for v in vs) for a in range(3)]
+            hi = [max(v[a] for v in vs) for a in range(3)]
+            corner = [(hi[0] if c & 1 else lo[0], hi[1] if c & 2 else lo[1], hi[2] if c & 4 else lo[2]) for c in range(8)]
+            edges = [(a, a | bit) for a in range(8) for bit in (1, 2, 4) if not a & bit]
+            if o is scene.active and o in scene.selected:
+                color = QColor(theme.SEL_ACTIVE)
+            elif o in scene.selected:
+                color = QColor(theme.SEL_OBJECT)
+            else:
+                color = QColor("#202020")
+            p.setPen(QPen(color, 1.2, Qt.PenStyle.DashLine))
+            MV = self._V @ o.matrix_world()
+            for a, b in edges:
+                seg = self._clip_segment(MV.transform(corner[a])[:3], MV.transform(corner[b])[:3])
                 if seg:
                     p.drawLine(seg[0], seg[1])
                     self._pick_segments.append((seg[0], seg[1], o))

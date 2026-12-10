@@ -8,16 +8,43 @@ class FluidDomain(Simulation):
     idname = "fluid_domain"
     label = "Fluid Domain"
     category = "Fluids"
-    description = "Bounding box the liquid or gas is simulated in."
-    native_solver = "FluidSolver"
+    description = "Bounding box the liquid or gas is simulated in (Gas: sim/smoke.py)."
+    native_solver = "GasSim"
     settings_schema = [
         ("domain_type", ("Liquid", ["Liquid", "Gas"])),
-        ("resolution", 64),
+        ("resolution", 64),             # cells along the longest side
         ("time_scale", 1.0),
         ("use_adaptive_domain", False),
         ("viscosity", 1.0),
         ("cache_type", ("Replay", ["Replay", "Modular", "All"])),
+        # Gas
+        ("vorticity", 0.25),            # small swirls
+        ("buoyancy_heat", 1.5),         # hot gas rises
+        ("buoyancy_density", 0.0),      # dense smoke sinks
+        ("dissipation", 0.0),           # smoke fades (per second)
+        ("cooling", 0.8),               # heat lost (per second)
+        ("burn_rate", 7.0),             # fuel burnt (per second): higher = shorter flames
+        ("flame_smoke", 0.6),           # soot per unit of fuel burnt
+        ("closed_walls", False),        # gas stays in the box instead of leaving
+        ("emitter_noise", 0.6),         # emitters flicker (0 = smooth, even emission)
+        ("smoke_density", 15.0),        # render: how thick the smoke looks
+        ("smoke_color", (0.55, 0.55, 0.57)),
+        ("flame_strength", 15.0),       # render: flame brightness
+        ("flame_color", (1.0, 0.5, 0.15)),
     ]
+
+    def bake(self, scene):
+        from . import smoke
+        if self.settings.get("domain_type") != "Gas" or not smoke.available():
+            return super().bake(scene)
+        smoke.bake(scene)
+
+    def free_bake(self):
+        from . import smoke
+        cache = smoke._caches.get(self.obj)
+        if cache is not None:
+            cache.invalidate()
+        super().free_bake()
 
 
 @register
@@ -30,9 +57,11 @@ class FluidFlow(Simulation):
         ("flow_type", ("Smoke", ["Smoke", "Fire", "Fire + Smoke", "Liquid"])),
         ("flow_behavior", ("Inflow", ["Geometry", "Inflow", "Outflow"])),
         ("smoke_color", (0.7, 0.7, 0.7)),
-        ("temperature", 1.0),
+        ("temperature", 1.0),           # heat it emits (fire: at least the ignition heat)
         ("fuel", 1.0),
-        ("initial_velocity", False),
+        ("density", 1.0),               # smoke it emits
+        ("velocity", (0.0, 0.0, 0.0)),  # m/s it pushes the gas at
+        ("initial_velocity", False),    # also carry its own (keyframed) motion
     ]
 
 

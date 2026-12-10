@@ -18,6 +18,7 @@
 #include "easy3d/physics.hpp"
 #include "easy3d/render_engine.hpp"
 #include "easy3d/sculpt.hpp"
+#include "easy3d/smoke.hpp"
 #include "easy3d/solvers.hpp"
 #include "easy3d/vk_viewport.hpp"
 
@@ -357,7 +358,7 @@ PYBIND11_MODULE(_core, m) {
                         const std::array<double, 3>& position, const std::array<double, 4>& rotation, double mass,
                         double friction, double restitution, double linear_damping, double angular_damping,
                         const std::array<double, 3>& linear_velocity, const std::array<double, 3>& angular_velocity,
-                        bool start_asleep, bool ray_only) {
+                        bool start_asleep, bool ray_only, bool cloth_collider) {
                  BodyDesc d;
                  static const std::pair<const char*, BodyShape> shapes[] = {
                      {"BOX", BodyShape::Box}, {"SPHERE", BodyShape::Sphere}, {"CAPSULE", BodyShape::Capsule},
@@ -386,7 +387,8 @@ PYBIND11_MODULE(_core, m) {
                  d.angular_velocity = v3(angular_velocity);
                  d.start_asleep = start_asleep;
                  d.ray_only = ray_only;
-                 if (ray_only) d.motion = BodyMotion::Static;
+                 d.cloth_collider = cloth_collider;
+                 if (ray_only || (cloth_collider && d.motion == BodyMotion::Dynamic)) d.motion = BodyMotion::Static;
                  return w.add_body(d);
              },
              py::arg("shape"), py::arg("motion"), py::arg("verts"), py::arg("tris") = std::vector<int>{},
@@ -395,7 +397,38 @@ PYBIND11_MODULE(_core, m) {
              py::arg("friction") = 0.5, py::arg("restitution") = 0.0, py::arg("linear_damping") = 0.04,
              py::arg("angular_damping") = 0.1, py::arg("linear_velocity") = std::array<double, 3>{0, 0, 0},
              py::arg("angular_velocity") = std::array<double, 3>{0, 0, 0}, py::arg("start_asleep") = false, py::arg("ray_only") = false,
-             "Add a body (verts: flat xyz in the body's frame, scale applied; tris for MESH). Returns its index.")
+             py::arg("cloth_collider") = false,
+             "Add a body (verts: flat xyz in the body's frame, scale applied; tris for MESH). Returns its index. "
+             "cloth_collider: static or kinematic, and only cloth collides with it.")
+        .def("add_cloth",
+             [](PhysicsWorld& w, const std::vector<double>& verts, const std::vector<int>& tris,
+                const std::vector<double>& inv_mass, double edge_compliance, double shear_compliance,
+                double bend_compliance, int iterations, double damping, double friction, double pressure,
+                double thickness, double gravity_factor) {
+                 ClothDesc d;
+                 d.verts = verts;
+                 d.tris = tris;
+                 d.inv_mass = inv_mass;
+                 d.edge_compliance = edge_compliance;
+                 d.shear_compliance = shear_compliance;
+                 d.bend_compliance = bend_compliance;
+                 d.iterations = iterations;
+                 d.damping = damping;
+                 d.friction = friction;
+                 d.pressure = pressure;
+                 d.thickness = thickness;
+                 d.gravity_factor = gravity_factor;
+                 return w.add_cloth(d);
+             },
+             py::arg("verts"), py::arg("tris"), py::arg("inv_mass") = std::vector<double>{},
+             py::arg("edge_compliance") = 1e-5, py::arg("shear_compliance") = 1e-4, py::arg("bend_compliance") = 1.0,
+             py::arg("iterations") = 10, py::arg("damping") = 0.1, py::arg("friction") = 0.5, py::arg("pressure") = 0.0,
+             py::arg("thickness") = 0.01, py::arg("gravity_factor") = 1.0,
+             "Cloth (an XPBD soft body): world-space verts (flat xyz), triangles, 1/kg per vertex (0 pins it). "
+             "Returns its body index.")
+        .def("cloth_positions", &PhysicsWorld::cloth_positions, py::arg("body"), "World xyz per vertex (flat).")
+        .def("move_cloth_pins", &PhysicsWorld::move_cloth_pins, py::arg("body"), py::arg("positions"), py::arg("dt"),
+             "Move the pinned vertices to positions (world xyz for every vertex) over the next dt seconds.")
         .def_property_readonly("body_count", &PhysicsWorld::body_count)
         .def("step", &PhysicsWorld::step, py::arg("dt"), py::arg("substeps") = 1,
              py::call_guard<py::gil_scoped_release>())
@@ -512,6 +545,63 @@ PYBIND11_MODULE(_core, m) {
             return out;
         },
         py::arg("path"), "Grids of an OpenVDB file: [{name, type, readable}].");
+    py::class_<GasSettings>(m, "GasSettings", "Smoke / fire solver settings (see smoke.hpp).")
+        .def_readwrite("gravity", &GasSettings::gravity)
+        .def_readwrite("smoke_buoyancy", &GasSettings::smoke_buoyancy)
+        .def_readwrite("heat_buoyancy", &GasSettings::heat_buoyancy)
+        .def_readwrite("vorticity", &GasSettings::vorticity)
+        .def_readwrite("dissipation", &GasSettings::dissipation)
+        .def_readwrite("cooling", &GasSettings::cooling)
+        .def_readwrite("burn_rate", &GasSettings::burn_rate)
+        .def_readwrite("ignition", &GasSettings::ignition)
+        .def_readwrite("flame_smoke", &GasSettings::flame_smoke)
+        .def_readwrite("flame_heat", &GasSettings::flame_heat)
+        .def_readwrite("flame_decay", &GasSettings::flame_decay)
+        .def_readwrite("emit_noise", &GasSettings::emit_noise)
+        .def_readwrite("pressure_iterations", &GasSettings::pressure_iterations)
+        .def_readwrite("closed_walls", &GasSettings::closed_walls)
+        .def_readwrite("max_cfl", &GasSettings::max_cfl);
+    py::class_<GasSim>(m, "GasSim",
+                       "Smoke and fire on a uniform grid (sim/smoke.py): emitters, obstacles, buoyancy, vorticity, "
+                       "combustion, pressure projection. Multithreaded.")
+        .def(py::init<int, int, int, double, std::array<double, 3>>(), py::arg("nx"), py::arg("ny"), py::arg("nz"),
+             py::arg("voxel"), py::arg("origin"))
+        .def_property_readonly("settings", [](GasSim& g) -> GasSettings& { return g.settings; },
+                               py::return_value_policy::reference_internal)
+        .def("set_emitter", &GasSim::set_emitter, py::arg("id"), py::arg("verts"), py::arg("tris"), py::arg("density"),
+             py::arg("heat"), py::arg("fuel"), py::arg("velocity") = std::array<double, 3>{0, 0, 0},
+             py::arg("use_velocity") = false, py::arg("outflow") = false,
+             "Emit into the cells a world-space mesh covers (inside and around its surface).")
+        .def("clear_emitter", &GasSim::clear_emitter, py::arg("id"))
+        .def("set_obstacle", &GasSim::set_obstacle, py::arg("id"), py::arg("verts"), py::arg("tris"),
+             py::arg("velocity") = std::array<double, 3>{0, 0, 0})
+        .def("clear_obstacle", &GasSim::clear_obstacle, py::arg("id"))
+        .def("step", [](GasSim& g, double dt) {
+            py::gil_scoped_release release;
+            return g.step(dt);
+        }, py::arg("dt"), "Advance dt seconds; returns the steps taken (CFL).")
+        .def("grid", [](const GasSim& g, const std::string& name) {
+            VdbVolume v = g.grid(name);
+            py::dict d;
+            d["name"] = v.name;
+            d["nx"] = v.nx;
+            d["ny"] = v.ny;
+            d["nz"] = v.nz;
+            d["index_min"] = py::make_tuple(v.index_min[0], v.index_min[1], v.index_min[2]);
+            d["index_max"] = py::make_tuple(v.index_max[0], v.index_max[1], v.index_max[2]);
+            d["step"] = v.step;
+            d["index_to_world"] = std::vector<double>(v.index_to_world.begin(), v.index_to_world.end());
+            d["max_value"] = v.max_value;
+            d["values"] = py::bytes(reinterpret_cast<const char*>(v.values.data()), v.values.size() * sizeof(float));
+            return d;
+        }, py::arg("name"), "density / heat / fuel / flame / speed in read_vdb's form.")
+        .def_property_readonly("shape", [](const GasSim& g) { return py::make_tuple(g.nx(), g.ny(), g.nz()); })
+        .def_property_readonly("voxel", &GasSim::voxel)
+        .def("emitter_cells", &GasSim::emitter_cells, py::arg("id"))
+        .def("obstacle_cells", &GasSim::obstacle_cells)
+        .def("total_density", &GasSim::total_density)
+        .def("max_speed", &GasSim::max_speed)
+        .def("velocity_at", &GasSim::velocity_at, py::arg("point"));
     m.def(
         "splat_puffs",
         [](const std::vector<double>& puffs, double voxel, double noise, uint32_t seed, int max_resolution,

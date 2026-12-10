@@ -18,6 +18,9 @@
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Constraints/FixedConstraint.h>
 #include <Jolt/Physics/PhysicsSettings.h>
+#include <Jolt/Physics/SoftBody/SoftBodyCreationSettings.h>
+#include <Jolt/Physics/SoftBody/SoftBodyMotionProperties.h>
+#include <Jolt/Physics/SoftBody/SoftBodySharedSettings.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/RegisterTypes.h>
 
@@ -35,13 +38,16 @@ namespace {
 
 using JPH::uint;
 
-// Object layers: things that never move, everything else (dynamic and kinematic), and ray-only
-// scenery that bullets hit but bodies pass through (sim/ballistics.py).
+// Object layers: things that never move, everything else (dynamic and kinematic), ray-only
+// scenery that bullets hit but bodies pass through (sim/ballistics.py), cloth, and static
+// colliders only cloth meets (the Collision simulation).
 namespace layers {
 constexpr JPH::ObjectLayer STATIC = 0;
 constexpr JPH::ObjectLayer MOVING = 1;
 constexpr JPH::ObjectLayer RAY_ONLY = 2;
-constexpr JPH::ObjectLayer COUNT = 3;
+constexpr JPH::ObjectLayer SOFT = 3;
+constexpr JPH::ObjectLayer COLLIDER = 4;
+constexpr JPH::ObjectLayer COUNT = 5;
 }  // namespace layers
 
 namespace bp {
@@ -54,6 +60,8 @@ class PairFilter final : public JPH::ObjectLayerPairFilter {
 public:
     bool ShouldCollide(JPH::ObjectLayer a, JPH::ObjectLayer b) const override {
         if (a == layers::RAY_ONLY || b == layers::RAY_ONLY) return false;
+        if (a == layers::COLLIDER || b == layers::COLLIDER) return a == layers::SOFT || b == layers::SOFT;
+        if (a == layers::SOFT || b == layers::SOFT) return a != b;   // Jolt: no cloth against cloth
         return a == layers::MOVING || b == layers::MOVING;
     }
 };
@@ -62,7 +70,7 @@ class BroadPhaseLayers final : public JPH::BroadPhaseLayerInterface {
 public:
     uint GetNumBroadPhaseLayers() const override { return bp::COUNT; }
     JPH::BroadPhaseLayer GetBroadPhaseLayer(JPH::ObjectLayer l) const override {
-        return l == layers::MOVING ? bp::MOVING : bp::STATIC;
+        return l == layers::MOVING || l == layers::SOFT ? bp::MOVING : bp::STATIC;
     }
 #if defined(JPH_EXTERNAL_PROFILE) || defined(JPH_PROFILE_ENABLED)
     const char* GetBroadPhaseLayerName(JPH::BroadPhaseLayer l) const override {
@@ -75,7 +83,7 @@ class ObjectVsBroadPhase final : public JPH::ObjectVsBroadPhaseLayerFilter {
 public:
     bool ShouldCollide(JPH::ObjectLayer l, JPH::BroadPhaseLayer b) const override {
         if (l == layers::RAY_ONLY) return false;
-        return l == layers::MOVING || b == bp::MOVING;
+        return l == layers::MOVING || l == layers::SOFT || b == bp::MOVING;
     }
 };
 
@@ -219,7 +227,9 @@ int PhysicsWorld::add_body(const BodyDesc& d) {
                                                                         : JPH::EMotionType::Dynamic;
     JPH::BodyCreationSettings s(shape, jr(d.position), jq(d.rotation), motion,
                                 d.ray_only ? layers::RAY_ONLY
+                                : d.cloth_collider ? layers::COLLIDER
                                 : d.motion == BodyMotion::Static ? layers::STATIC : layers::MOVING);
+    if (d.cloth_collider && motion == JPH::EMotionType::Dynamic) s.mMotionType = JPH::EMotionType::Static;
     s.mFriction = static_cast<float>(std::max(d.friction, 0.0));
     s.mRestitution = static_cast<float>(std::clamp(d.restitution, 0.0, 1.0));
     s.mLinearDamping = static_cast<float>(std::max(d.linear_damping, 0.0));
@@ -261,6 +271,84 @@ void PhysicsWorld::step(double dt, int substeps) {
             impl_->broken.push_back(static_cast<int>(i));
         }
     }
+}
+
+int PhysicsWorld::add_cloth(const ClothDesc& d) {
+    const size_t nv = d.verts.size() / 3;
+    if (nv < 3 || d.tris.size() < 3) throw std::invalid_argument("cloth needs at least one triangle");
+    JPH::Ref<JPH::SoftBodySharedSettings> shared = new JPH::SoftBodySharedSettings;
+    shared->mVertices.reserve(nv);
+    for (size_t i = 0; i < nv; ++i) {
+        const float im = i < d.inv_mass.size() ? static_cast<float>(std::max(d.inv_mass[i], 0.0)) : 1.0f;
+        shared->mVertices.emplace_back(JPH::Float3(static_cast<float>(d.verts[3 * i]), static_cast<float>(d.verts[3 * i + 1]),
+                                                   static_cast<float>(d.verts[3 * i + 2])),
+                                       JPH::Float3(0, 0, 0), im);
+    }
+    for (size_t t = 0; t + 2 < d.tris.size(); t += 3) {
+        const int a = d.tris[t], b = d.tris[t + 1], c = d.tris[t + 2];
+        if (a < 0 || b < 0 || c < 0 || static_cast<size_t>(std::max({a, b, c})) >= nv || a == b || b == c || a == c) continue;
+        shared->AddFace(JPH::SoftBodySharedSettings::Face(uint32_t(a), uint32_t(b), uint32_t(c)));
+    }
+    if (shared->mFaces.empty()) throw std::invalid_argument("cloth needs at least one triangle");
+    const JPH::SoftBodySharedSettings::VertexAttributes attr(static_cast<float>(std::max(d.edge_compliance, 0.0)),
+                                                             static_cast<float>(std::max(d.shear_compliance, 0.0)),
+                                                             static_cast<float>(std::max(d.bend_compliance, 0.0)));
+    shared->CreateConstraints(&attr, 1, JPH::SoftBodySharedSettings::EBendType::Dihedral);
+    shared->Optimize();
+    JPH::SoftBodyCreationSettings s(shared, JPH::RVec3::sZero(), JPH::Quat::sIdentity(), layers::SOFT);
+    s.mNumIterations = static_cast<uint32_t>(std::clamp(d.iterations, 1, 200));
+    s.mLinearDamping = static_cast<float>(std::max(d.damping, 0.0));
+    s.mFriction = static_cast<float>(std::max(d.friction, 0.0));
+    s.mPressure = static_cast<float>(std::max(d.pressure, 0.0));
+    s.mVertexRadius = static_cast<float>(std::max(d.thickness, 0.0));
+    s.mGravityFactor = static_cast<float>(d.gravity_factor);
+    s.mUpdatePosition = false;   // the body stays at the origin: its vertices are in world space
+    s.mFacesDoubleSided = true;
+    JPH::BodyInterface& bi = impl_->system.GetBodyInterface();
+    const JPH::BodyID id = bi.CreateAndAddSoftBody(s, JPH::EActivation::Activate);
+    if (id.IsInvalid()) throw std::runtime_error("too many bodies");
+    const int index = static_cast<int>(impl_->bodies.size());
+    impl_->bodies.push_back(id);
+    impl_->index_of[id.GetIndexAndSequenceNumber()] = index;
+    return index;
+}
+
+std::vector<double> PhysicsWorld::cloth_positions(int body) const {
+    std::vector<double> out;
+    JPH::BodyLockRead lock(impl_->system.GetBodyLockInterface(), impl_->id(body));
+    if (!lock.Succeeded() || !lock.GetBody().IsSoftBody()) throw std::invalid_argument("not a cloth body");
+    const JPH::Body& b = lock.GetBody();
+    const JPH::RMat44 com = b.GetCenterOfMassTransform();
+    const auto* mp = static_cast<const JPH::SoftBodyMotionProperties*>(b.GetMotionProperties());
+    out.reserve(mp->GetVertices().size() * 3);
+    for (const JPH::SoftBodyVertex& v : mp->GetVertices()) {
+        const JPH::RVec3 p = com * v.mPosition;
+        out.insert(out.end(), {double(p.GetX()), double(p.GetY()), double(p.GetZ())});
+    }
+    return out;
+}
+
+void PhysicsWorld::move_cloth_pins(int body, const std::vector<double>& positions, double dt) {
+    {
+        JPH::BodyLockWrite lock(impl_->system.GetBodyLockInterface(), impl_->id(body));
+        if (!lock.Succeeded() || !lock.GetBody().IsSoftBody()) throw std::invalid_argument("not a cloth body");
+        JPH::Body& b = lock.GetBody();
+        const JPH::RMat44 inv = b.GetCenterOfMassTransform().InversedRotationTranslation();
+        auto* mp = static_cast<JPH::SoftBodyMotionProperties*>(b.GetMotionProperties());
+        auto& verts = mp->GetVertices();
+        if (positions.size() < verts.size() * 3) throw std::invalid_argument("move_cloth_pins: xyz for every vertex");
+        for (size_t i = 0; i < verts.size(); ++i) {
+            if (verts[i].mInvMass > 0.0f) continue;
+            const JPH::Vec3 p = JPH::Vec3(inv * JPH::RVec3(positions[3 * i], positions[3 * i + 1], positions[3 * i + 2]));
+            if (dt > 0) {   // Jolt moves kinematic vertices by their velocity: arrive at the end of the step
+                verts[i].mVelocity = (p - verts[i].mPosition) / static_cast<float>(dt);
+            } else {
+                verts[i].mPosition = p;
+                verts[i].mVelocity = JPH::Vec3::sZero();
+            }
+        }
+    }
+    impl_->system.GetBodyInterface().ActivateBody(impl_->id(body));
 }
 
 int PhysicsWorld::add_glue(int a, int b, double break_force, double break_torque) {

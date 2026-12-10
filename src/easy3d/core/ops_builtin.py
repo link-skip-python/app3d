@@ -76,8 +76,10 @@ def select(ctx, name, extend=False):
           shortcut="Shift A",
           params=schema(["kind"], kind=enum(*ADD_KINDS),
                         name=described(STRING, "Optional name for the new object."),
-                        location=described(VEC3, "Optional world location [x, y, z] in metres (Z is up).")))
-def add(ctx, kind="CUBE", name=None, location=None):
+                        location=described(VEC3, "Optional world location [x, y, z] in metres (Z is up)."),
+                        subdivisions=described(INTEGER, "GRID: cuts per side (default 10; cloth wants 30+)."),
+                        size=described(NUMBER, "GRID: width in metres (default 2).")))
+def add(ctx, kind="CUBE", name=None, location=None, subdivisions=None, size=None):
     scene = ctx.scene
     lights = {"LIGHT_POINT": "Point", "LIGHT_SUN": "Sun", "LIGHT_SPOT": "Spot", "LIGHT_AREA": "Area"}
     if kind == "PLANE":
@@ -95,7 +97,8 @@ def add(ctx, kind="CUBE", name=None, location=None):
     elif kind == "ICO_SPHERE":
         obj = Object("Icosphere", "MESH", primitives.make_ico_sphere())
     elif kind == "GRID":
-        obj = Object("Grid", "MESH", primitives.make_grid())
+        n = max(1, min(500, int(subdivisions))) if subdivisions is not None else 10
+        obj = Object("Grid", "MESH", primitives.make_grid(n, n, float(size) if size is not None else 2.0))
     elif kind == "MONKEY":
         label = kind.title().replace("_", " ")
         obj = Object(label.replace(" ", ""), "MESH", primitives.make_placeholder(label))
@@ -485,6 +488,7 @@ from . import sculpt as _sculpt  # noqa: E402,F401
 from . import paint as _paint  # noqa: E402,F401
 from . import texpaint as _texpaint  # noqa: E402,F401
 from ..sim import rigid_ops as _rigid_ops  # noqa: E402,F401
+from ..sim import smoke_ops as _smoke_ops  # noqa: E402,F401
 from . import anim_ops as _anim_ops  # noqa: E402,F401  (keyframes)
 from ..io import ops as _io_ops  # noqa: E402,F401  (file, import / export and undo operators)
 from ..materials import ops as _material_ops  # noqa: E402,F401  (nodes, images, library, UVs)
