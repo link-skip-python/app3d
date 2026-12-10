@@ -69,6 +69,13 @@ public:
     void add_impulse(int body, const Vec3& impulse, const Vec3& point);
     void set_gravity(const Vec3& g);
 
+    // Glue: holds two bodies in their current relative pose (a fixed constraint) until, in some step,
+    // it has to pull harder than break_force (N) or twist harder than break_torque (N m); then it
+    // breaks for good. <= 0: unbreakable. Returns the glue's index.
+    int add_glue(int a, int b, double break_force, double break_torque);
+    int glue_count() const;
+    std::vector<int> broken_glue() const;   // indices, in the order they broke
+
     // Closest body hit by a ray from origin along dir (any length) up to max_t. With only_body >= 0,
     // that body alone, seen from inside too (back faces count, convex shapes are hollow): a ray from
     // just past where a bullet entered finds where it would come out.

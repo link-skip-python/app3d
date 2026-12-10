@@ -79,7 +79,9 @@ start (let a pile settle, then apply). `initial_velocity` throws an object.
 To make something shatter, `rigidbody.fracture` it (`pieces`, and `impact=[x, y, z]` with `spread`
 for small shards where it is hit): the pieces sleep until something hits them, e.g. a sphere added
 with `rigidbody.add` and `initial_velocity` aimed at the wall. The cut faces get their own material (`interior_color` or
-`interior_material`; by default a rougher, darker copy of the object's).
+`interior_material`; by default a rougher, darker copy of the object's). With `glue` (kPa, e.g. 20) the
+pieces hold together, so the object stands as one and only breaks apart where something hits it
+hard enough (`rigidbody.glue_status` counts what broke).
 
 ## Guns and bullets
 `object.add kind=GUN` (or RIFLE, or any mesh) then `ballistics.add aim_at=[x, y, z]` makes it fire

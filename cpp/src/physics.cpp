@@ -16,6 +16,7 @@
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Constraints/FixedConstraint.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/RegisterTypes.h>
@@ -139,8 +140,18 @@ struct PhysicsWorld::Impl {
     JPH::PhysicsSystem system;
     std::vector<JPH::BodyID> bodies;
     std::unordered_map<uint32_t, int> index_of;
+    struct Glue {
+        JPH::Ref<JPH::FixedConstraint> constraint;
+        double break_force, break_torque;
+        bool broken = false;
+    };
+    std::vector<Glue> glue;
+    std::vector<int> broken;
 
     ~Impl() {
+        for (Glue& g : glue)
+            if (!g.broken) system.RemoveConstraint(g.constraint);
+        glue.clear();
         JPH::BodyInterface& bi = system.GetBodyInterface();
         for (const JPH::BodyID& id : bodies) {
             if (bi.IsAdded(id)) bi.RemoveBody(id);
@@ -237,7 +248,36 @@ void PhysicsWorld::step(double dt, int substeps) {
     if (dt <= 0) return;
     impl_->system.OptimizeBroadPhase();
     impl_->system.Update(static_cast<float>(dt), std::max(1, substeps), impl_->temp.get(), impl_->jobs.get());
+    // Glue that had to push past its strength in the last collision step lets go.
+    const double h = dt / std::max(1, substeps);
+    for (size_t i = 0; i < impl_->glue.size(); ++i) {
+        auto& g = impl_->glue[i];
+        if (g.broken || !g.constraint->GetEnabled()) continue;
+        const double f = g.constraint->GetTotalLambdaPosition().Length() / h;
+        const double t = g.constraint->GetTotalLambdaRotation().Length() / h;
+        if ((g.break_force > 0 && f > g.break_force) || (g.break_torque > 0 && t > g.break_torque)) {
+            impl_->system.RemoveConstraint(g.constraint);
+            g.broken = true;
+            impl_->broken.push_back(static_cast<int>(i));
+        }
+    }
 }
+
+int PhysicsWorld::add_glue(int a, int b, double break_force, double break_torque) {
+    if (a == b) throw std::invalid_argument("glue needs two different bodies");
+    JPH::FixedConstraintSettings s;
+    s.mSpace = JPH::EConstraintSpace::WorldSpace;
+    s.mAutoDetectPoint = true;   // hold them as they are now
+    JPH::TwoBodyConstraint* c = impl_->system.GetBodyInterface().CreateConstraint(&s, impl_->id(a), impl_->id(b));
+    if (c == nullptr) throw std::runtime_error("glue: could not lock the bodies");
+    impl_->system.AddConstraint(c);
+    impl_->glue.push_back({JPH::Ref<JPH::FixedConstraint>(static_cast<JPH::FixedConstraint*>(c)), break_force, break_torque});
+    return static_cast<int>(impl_->glue.size()) - 1;
+}
+
+int PhysicsWorld::glue_count() const { return static_cast<int>(impl_->glue.size()); }
+
+std::vector<int> PhysicsWorld::broken_glue() const { return impl_->broken; }
 
 std::vector<double> PhysicsWorld::transforms() const {
     std::vector<double> out;

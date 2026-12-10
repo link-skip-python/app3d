@@ -140,3 +140,69 @@ def test_fractured_wall_stands_until_hit(ctx):
     call("scene.frame_set", frame=40)
     moved = sorted((p.location - start[p.name]).length() for p in pieces)
     assert moved[-1] > 0.5                                  # shattered
+
+
+# -- glue -----------------------------------------------------------------------------------------------
+def test_pieces_know_their_neighbours_and_the_area_they_share(ctx):
+    _clear(ctx)
+    call("object.add", kind="CUBE")                       # 2 m cube
+    names = call("rigidbody.fracture", pieces=2, seed=4, rigid=False)["pieces"]
+    a, b = (next(o for o in ctx.scene.objects if o.name == n) for n in names)
+    assert set(a.props["fracture_glue"]) == {b.name} and set(b.props["fracture_glue"]) == {a.name}
+    area = a.props["fracture_glue"][b.name]
+    assert area == b.props["fracture_glue"][a.name]
+    cut = 0.0                                             # two pieces: all of a's cut faces are shared
+    for fi in a.props["fracture_interior_faces"]:
+        vs = [a.data.verts[v] for v in a.data.faces[fi]]
+        n = sum((p.cross(q) for p, q in zip(vs, vs[1:] + vs[:1])), type(vs[0])())
+        cut += n.length() / 2
+    assert area == pytest.approx(cut, rel=1e-6) and 0.5 < area <= 4.0 * 3 ** 0.5
+    names = call("rigidbody.fracture", object="Cube", pieces=12, seed=2, rigid=False, hide_original=False)["pieces"]
+    pieces = [o for o in ctx.scene.objects if o.name in names]
+    assert all(p.props.get("fracture_glue") for p in pieces)
+    for p in pieces:                                      # symmetric
+        for other, area in p.props["fracture_glue"].items():
+            q = next(o for o in pieces if o.name == other)
+            assert q.props["fracture_glue"][p.name] == pytest.approx(area)
+
+
+def _bridge(ctx, glue):
+    """A 4 m slab resting only on two posts at its ends, fractured; pieces awake."""
+    _clear(ctx)
+    ctx.scene.frame_start, ctx.scene.frame_end = 1, 60
+    for x in (-1.8, 1.8):
+        call("object.add", kind="CUBE", name="Post")
+        call("object.transform_set", location=[x, 0, 0.5], scale=[0.2, 0.5, 0.5])
+        call("rigidbody.add", type="PASSIVE", shape="BOX")
+    call("object.add", kind="CUBE", name="Slab")
+    call("object.transform_set", location=[0, 0, 1.15], scale=[2.0, 0.5, 0.15])
+    names = call("rigidbody.fracture", object="Slab", pieces=10, seed=1, glue=glue)["pieces"]
+    pieces = [o for o in ctx.scene.objects if o.name in names]
+    for p in pieces:
+        p.simulations["rigid_body"].settings["start_deactivated"] = False
+    call("scene.frame_set", frame=1)
+    return pieces
+
+
+def test_glue_holds_a_bridge_that_falls_apart_without_it(ctx):
+    lowest = {}
+    for glue in (0.0, 200.0):
+        pieces = _bridge(ctx, glue)
+        call("scene.frame_set", frame=48)
+        lowest[glue] = min(p.location.z for p in pieces)
+        if glue:
+            status = call("rigidbody.glue_status")
+            assert status["joints"] >= 9 and status["broken"] == 0
+    assert lowest[0.0] < 0.6                    # the middle dropped through the gap
+    assert lowest[200.0] > 1.05                 # held (sagging a little at most)
+
+
+def test_a_heavy_hit_breaks_the_glue_where_it_lands(ctx):
+    _bridge(ctx, 200.0)
+    call("object.add", kind="UV_SPHERE", name="Ball")
+    call("object.transform_set", location=[0, 0, 4], scale=[0.3, 0.3, 0.3])
+    call("rigidbody.add", shape="SPHERE", mass=400, initial_velocity=[0, 0, -15])
+    call("scene.frame_set", frame=1)
+    status = call("rigidbody.glue_status", frame=40)
+    assert status["broken"] > 0 and status["broken"] < status["joints"] + 1
+

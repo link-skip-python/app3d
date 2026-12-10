@@ -188,3 +188,33 @@ TEST_CASE("physics: a ray cast against one body only measures its thickness", "[
     CHECK(w.raycast(Vec3(1.3, 0, 0), Vec3(1, 0, 0), 5.0).body == block);
     CHECK_THROWS(w.raycast(Vec3(0, 0, 0), Vec3(1, 0, 0), 1.0, 99));
 }
+
+TEST_CASE("physics: glue holds a cantilever until it is overloaded", "[physics]") {
+    for (const double strength : {0.0, 5000.0, 50.0}) {   // unbreakable, strong, weak
+        PhysicsWorld w(Vec3(0, 0, -9.81));
+        BodyDesc wall;   // a fixed block, and a 1 kg cube glued to its side, sticking out over nothing
+        wall.shape = BodyShape::Box;
+        wall.motion = BodyMotion::Static;
+        wall.verts = cube(0.5);
+        const int a = w.add_body(wall);
+        BodyDesc arm;
+        arm.shape = BodyShape::Box;
+        arm.verts = cube(0.5);
+        arm.position = {1.0, 0, 0};
+        arm.mass = 1.0;
+        const int b = w.add_body(arm);
+        const int g = w.add_glue(a, b, strength, strength);
+        for (int i = 0; i < 120; ++i) w.step(1.0 / 120, 1);
+        const double z = w.transforms()[7 * b + 2];
+        if (strength == 50.0) {   // ~10 N of weight is fine; a 5 kg-m/s knock is not
+            CHECK(z == Approx(0).margin(0.02));
+            w.add_impulse(b, Vec3(0, 0, -5), Vec3(1.5, 0, 0));
+            for (int i = 0; i < 120; ++i) w.step(1.0 / 120, 1);
+            CHECK(w.broken_glue() == std::vector<int>{g});
+            CHECK(w.transforms()[7 * b + 2] < -1.0);      // fell away
+        } else {
+            CHECK(z == Approx(0).margin(0.02));             // held
+            CHECK(w.broken_glue().empty());
+        }
+    }
+}

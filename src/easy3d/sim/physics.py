@@ -21,6 +21,7 @@ class RigidBody(Simulation):
         ("angular_damping", 0.1),
         ("animated", False),            # Passive: follow the object's keyframes (pushes Active bodies)
         ("start_deactivated", False),   # Active: sleep until hit (stacks, walls)
+        ("glue_strength", 0.0),         # kPa holding fracture pieces to their neighbours (0 = loose)
     ]
 
     def bake(self, scene):

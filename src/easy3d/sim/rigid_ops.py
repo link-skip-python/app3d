@@ -101,9 +101,11 @@ def op_apply(ctx, objects=None):
                         hide_original=BOOL,
                         interior_color=described(VEC3, "sRGB of the cut faces; default: a rougher, darker copy "
                                                        "of the object's material"),
-                        interior_material=described(STRING, "name of an existing material for the cut faces")))
+                        interior_material=described(STRING, "name of an existing material for the cut faces"),
+                        glue=described(NUMBER, "kPa holding each piece to its neighbours until a hit tears them "
+                                               "apart (0 = loose, default; ~20 stands up and breaks where hit)")))
 def op_fracture(ctx, object=None, pieces=20, seed=0, impact=None, spread=None, rigid=True, hide_original=True,
-                interior_color=None, interior_material=None):
+                interior_color=None, interior_material=None, glue=0.0):
     from . import fracture
     obj = _object(ctx, object)
     interior = interior_color
@@ -113,7 +115,7 @@ def op_fracture(ctx, object=None, pieces=20, seed=0, impact=None, spread=None, r
         if interior is None:
             raise ValueError(f"No material named {interior_material}")
     made = fracture.fracture(ctx.scene, obj, count=pieces, seed=seed, impact=impact, spread=spread,
-                             rigid=rigid, hide_original=hide_original, interior=interior)
+                             rigid=rigid, hide_original=hide_original, interior=interior, glue=float(glue or 0.0))
     if rigid:
         _rigid_world_reset(ctx)
     events.emit("scene")
@@ -264,6 +266,16 @@ def op_gun_effects(ctx, object=None, muzzle_flash=True, impacts=True, flash_inte
     return {"gun": gun.name, "effects": sorted(o.name for o in fx.values()),
             "muzzle_flash": dict(gun.simulations["muzzle_flash"].settings) if muzzle_flash else None,
             "impact_effects": dict(gun.simulations["impact_effects"].settings) if impacts else None}
+
+
+@operator("rigidbody.glue_status", "Glue Status",
+          "Simulate to `frame` (default: the current one) and report the glue between fracture pieces: joints in "
+          "all, how many have broken, and the pairs that broke.", params=schema(frame=INTEGER))
+def op_glue_status(ctx, frame=None):
+    w = rigid.world(ctx.scene)
+    w.impacts(ctx.scene, ctx.scene.frame_current if frame is None else frame)   # steps the world there
+    broken = w.broken_glue()
+    return {"joints": len(w.glue), "broken": len(broken), "pairs": [[a.name, b.name] for a, b in broken]}
 
 
 @operator("ballistics.material_set", "Set Ballistic Material",

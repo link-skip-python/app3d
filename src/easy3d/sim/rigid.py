@@ -125,6 +125,7 @@ class RigidWorld:
         self.baked = False
         self.euler = {}         # object -> last Euler written (continuity)
         self.gunfire = None     # ballistics.Gunfire when the scene has guns
+        self.glue = []          # (object, object) per glue joint, in the native world's order
         self.bullet_cache = {}  # frame -> [(state, position, direction)] per round
 
     # -- bookkeeping ---------------------------------------------------------------------
@@ -209,6 +210,7 @@ class RigidWorld:
             self.order.append(o)
             if animated:
                 self.kinematic.add(len(self.order) - 1)
+        self._glue(objs)
         from . import ballistics
         guns = ballistics.emitters(scene)
         if guns:
@@ -231,6 +233,33 @@ class RigidWorld:
             self.bullet_cache[scene.frame_start] = self.gunfire.snapshot(self.world)
         self.last = scene.frame_start
         self.cache[scene.frame_start] = {o: (self.rest[o][0], quat_from_euler(*self.rest[o][1])) for o in objs}
+
+    def _glue(self, objs):
+        """Fracture pieces with a glue strength hold on to their neighbours (props fracture_glue:
+        neighbour name -> shared area) until it takes more than strength x area to part them."""
+        self.glue = []
+        index = {o.name: i for i, o in enumerate(self.order)}
+        for i, o in enumerate(self.order):
+            st = o.simulations["rigid_body"].settings
+            kpa = float(st.get("glue_strength", 0.0))
+            if kpa <= 0 or st.get("type", "Active") == "Passive":
+                continue
+            for name, area in (o.props.get("fracture_glue") or {}).items():
+                j = index.get(name)
+                if j is None or j <= i:
+                    continue
+                other = self.order[j].simulations["rigid_body"].settings
+                strength = min(kpa, float(other.get("glue_strength", 0.0))) * 1000.0 * float(area)
+                if strength <= 0:
+                    continue
+                self.world.add_glue(i, j, strength, strength * math.sqrt(float(area)) * 0.5)
+                self.glue.append((o, self.order[j]))
+
+    def broken_glue(self):
+        """(object, object) of every glue joint that has broken so far."""
+        if self.world is None or not self.glue:
+            return []
+        return [self.glue[k] for k in self.world.broken_glue()]
 
     def _step_to(self, scene, frame):
         fps = max(1, int(scene.fps))

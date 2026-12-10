@@ -419,6 +419,12 @@ PYBIND11_MODULE(_core, m) {
                  w.add_impulse(b, v3(j), v3(p));
              }, py::arg("body"), py::arg("impulse"), py::arg("point"))
         .def("set_gravity", [v3](PhysicsWorld& w, const std::array<double, 3>& g) { w.set_gravity(v3(g)); }, py::arg("gravity"))
+        .def("add_glue", &PhysicsWorld::add_glue, py::arg("a"), py::arg("b"), py::arg("break_force") = 0.0,
+             py::arg("break_torque") = 0.0,
+             "Hold two bodies as they are now until it takes more than break_force N (or break_torque N m) to; "
+             "<= 0 never breaks. Returns the glue index.")
+        .def("glue_count", &PhysicsWorld::glue_count)
+        .def("broken_glue", &PhysicsWorld::broken_glue, "Indices of the glue that has broken, in order.")
         .def("raycast", [v3](const PhysicsWorld& w, const std::array<double, 3>& o, const std::array<double, 3>& d, double max_t, int body) -> py::object {
                  RayHit h = w.raycast(v3(o), v3(d), max_t, body);
                  if (h.body < 0) return py::none();

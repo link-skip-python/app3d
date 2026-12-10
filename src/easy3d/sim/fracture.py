@@ -153,11 +153,60 @@ def interior_material(obj, color=None):
     return inside
 
 
+def neighbours(built, seed_of, pts):
+    """Shared cut area (m^2) between pieces: {(i, j): area} with i < j (indices into built). A cut
+    face lies on the bisector plane of its piece's seed and the neighbour's, so reflecting the seed
+    across the face lands on the neighbour's seed."""
+    if len(pts) < 2:
+        return {}
+    lo = [min(p[k] for p in pts) for k in range(3)]
+    hi = [max(p[k] for p in pts) for k in range(3)]
+    h = max(1e-6, (max(1e-12, (hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2])) / len(pts)) ** (1 / 3),
+            max(b - a for a, b in zip(lo, hi)) / 64.0)
+    grid = {}
+    for j, p in enumerate(pts):
+        grid.setdefault(tuple(int(math.floor(c / h)) for c in p), []).append(j)
+    piece_of = {s: i for i, s in enumerate(seed_of)}
+    out = {}
+    for i, (mesh, centre, _, interior) in enumerate(built):
+        si = pts[seed_of[i]]
+        for fi in interior:
+            f = mesh.faces[fi]
+            vs = [mesh.verts[v] + centre for v in f]
+            nx = ny = nz = 0.0
+            for a, b in zip(vs, vs[1:] + vs[:1]):   # Newell normal: its length is twice the area
+                nx += (a.y - b.y) * (a.z + b.z)
+                ny += (a.z - b.z) * (a.x + b.x)
+                nz += (a.x - b.x) * (a.y + b.y)
+            ln = math.sqrt(nx * nx + ny * ny + nz * nz)
+            if ln <= 1e-15:
+                continue
+            n = (nx / ln, ny / ln, nz / ln)
+            c = [sum(v[k] for v in vs) / len(vs) for k in range(3)]
+            d = sum((si[k] - c[k]) * n[k] for k in range(3))
+            q = [si[k] - 2.0 * d * n[k] for k in range(3)]
+            cell = [int(math.floor(x / h)) for x in q]
+            best, best_d = None, 0.05 * h
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for dz in (-1, 0, 1):
+                        for j in grid.get((cell[0] + dx, cell[1] + dy, cell[2] + dz), ()):
+                            dist = math.dist(q, pts[j])
+                            if dist < best_d and j != seed_of[i]:
+                                best, best_d = j, dist
+            if best is None or best not in piece_of:
+                continue
+            key = tuple(sorted((i, piece_of[best])))
+            out[key] = out.get(key, 0.0) + ln / 2.0
+    return {k: a / 2.0 for k, a in out.items()}   # each shared face was counted from both sides
+
+
 def fracture(scene, obj, count=20, seed=0, impact=None, spread=None, rigid=True, hide_original=True,
-             interior=None):
+             interior=None, glue=0.0):
     """Split `obj` into about `count` pieces (new objects, returned). See the module docstring.
     `interior`: the material of the cut faces (a Material, an sRGB colour, or None: made from the
-    object's own); the pieces carry it in a second material slot."""
+    object's own); the pieces carry it in a second material slot. `glue` (kPa, rigid pieces): hold
+    each piece to its neighbours until something tears them apart (0: loose)."""
     if not available():
         raise RuntimeError("Fracture needs the native core (easy3d._core)")
     if not isinstance(obj.data, Mesh) or not obj.data.faces:
@@ -188,7 +237,12 @@ def fracture(scene, obj, count=20, seed=0, impact=None, spread=None, rigid=True,
 
     sim = obj.simulations.get("rigid_body")
     base = dict(sim.settings) if sim is not None else {}
-    built = [b for b in (_piece_mesh(c, f"{obj.name}_cell", uvs is not None) for c in cells if c is not None) if b]
+    built, seed_of = [], []
+    for k, c in enumerate(cells):
+        b = _piece_mesh(c, f"{obj.name}_cell", uvs is not None) if c is not None else None
+        if b:
+            built.append(b)
+            seed_of.append(k)
     total = sum(b[2] for b in built) or 1.0
     mass = float(base["mass"]) if "mass" in base else DENSITY * total   # whole object, split by volume
     from ..materials.material import Material
@@ -210,6 +264,7 @@ def fracture(scene, obj, count=20, seed=0, impact=None, spread=None, rigid=True,
         o.props = dict(obj.props)
         o.props["fracture_interior_faces"] = sorted(interior)
         o.props["fractured_from"] = obj.name
+        o.props.pop("fracture_glue", None)   # a piece fractured again: its pieces get their own
         if "ballistic_material" in obj.props:
             o.props["ballistic_material"] = obj.props["ballistic_material"]
         scene.link(o, select=False)
@@ -223,7 +278,12 @@ def fracture(scene, obj, count=20, seed=0, impact=None, spread=None, rigid=True,
             s.settings["shape"] = "Convex Hull"       # Voronoi cells of convex parts are convex
             s.settings["mass"] = mass * vol / total
             s.settings["start_deactivated"] = True
+            s.settings["glue_strength"] = float(glue)
         pieces.append(o)
+    shared = neighbours(built, seed_of, pts)
+    for (i, j), area in shared.items():   # names, so it survives saving and undo
+        pieces[i].props.setdefault("fracture_glue", {})[pieces[j].name] = round(area, 8)
+        pieces[j].props.setdefault("fracture_glue", {})[pieces[i].name] = round(area, 8)
     if hide_original:
         obj.visible = False
         if sim is not None:
