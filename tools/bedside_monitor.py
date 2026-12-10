@@ -16,6 +16,7 @@ import json
 import math
 import os
 import subprocess
+import threading
 import sys
 import time
 import tkinter as tk
@@ -85,6 +86,29 @@ def history(n=6):
     return out[-n:]
 
 
+def ci_poll(monitor):
+    """Background thread: the latest GitHub Actions run, every 45 s (gh CLI; nothing if missing)."""
+    while True:
+        try:
+            out = subprocess.run(["gh", "run", "list", "--limit", "1", "--json",
+                                  "status,conclusion,displayTitle,createdAt,updatedAt"],
+                                 cwd=ROOT, capture_output=True, text=True, timeout=30,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            runs = json.loads(out.stdout or "[]")
+            monitor.ci = runs[0] if runs else None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        time.sleep(45)
+
+
+def iso_time(text):
+    try:
+        import calendar
+        return calendar.timegm(time.strptime(text, "%Y-%m-%dT%H:%M:%SZ"))
+    except (TypeError, ValueError):
+        return None
+
+
 def git(*args):
     try:
         out = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, timeout=5,
@@ -106,6 +130,7 @@ class Monitor:
         self.bar_shown = 0.0       # animated progress (items done, fractional)
         self.dirty_shown = 0.0     # animated uncommitted-files count
         self.dirty, self.log = 0, ""
+        self.ci = None             # latest CI run (ci_poll thread)
         self.code_time = os.path.getmtime(os.path.abspath(__file__))
         root.title("What Claude is doing")
         root.configure(bg=BG)
@@ -124,6 +149,7 @@ class Monitor:
         self.beat = tk.Canvas(top, width=34, height=34, bg=BG, highlightthickness=0)
         self.beat.pack(side="left", padx=(0, 14))
         self._label(top, "clock", DIM, 24, "normal", side="left")
+        self._label(top, "ci", DIM, 20, "bold", side="left", padx=(30, 0))
         self._label(top, "phase", ACCENT, 24, "bold", side="right")
         self.bar = tk.Canvas(root, height=26, bg=BG, highlightthickness=0)
         self.bar.pack(fill="x", padx=40, pady=(10, 0))
@@ -153,6 +179,7 @@ class Monitor:
         self._label(self.right, "git", DIM, 15, "normal", fill="x", padx=14, pady=(10, 0))
         self.apply_fonts()
         self.root.bind("<Configure>", lambda e: self.wrap())
+        threading.Thread(target=ci_poll, args=(self,), daemon=True).start()
         self.refresh()
         self.pulse()
         self.animate()
@@ -259,7 +286,26 @@ class Monitor:
         self.set("files", 
             text="Files just changed\n" + "\n".join(f"{ago(now - t):>12}   {name}" for t, name in self.files))
         self.set("git", text=f"Uncommitted files: {self.dirty_shown:.0f}\nLast commits:\n{self.log}")
+        self.show_ci(now)
         self.root.after(33, self.animate)
+
+    def show_ci(self, now):
+        run = self.ci
+        if not run:
+            self.set("ci", text="")
+            return
+        title = run.get("displayTitle", "")[:38]
+        start = iso_time(run.get("createdAt"))
+        if run.get("status") != "completed":
+            dots = "◐◓◑◒"[int(now * 4) % 4]
+            took = f"  {span(now - start)}" if start else ""
+            self.set("ci", text=f"{dots} CI building{took}  ·  {title}", fg=WARN)
+        else:
+            ok = run.get("conclusion") == "success"
+            end = iso_time(run.get("updatedAt"))
+            when = f"  {ago(now - end)}" if end else ""
+            self.set("ci", text=f"{'✔ CI passed' if ok else '✘ CI ' + str(run.get('conclusion'))}{when}  ·  {title}",
+                     fg=GOOD if ok else WARN)
 
     def show_image(self, path):
         if path == self.image_path:

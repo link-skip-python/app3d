@@ -110,7 +110,7 @@ add_library(easy3d_engine STATIC
     cpp/src/sculpt.cpp
     cpp/src/smoke.cpp
     cpp/src/human.cpp
-    cpp/src/synth.cpp
+    cpp/src/audio.cpp
     cpp/src/vk/vk_viewport.cpp)
 add_dependencies(easy3d_engine easy3d_shaders)
 target_link_libraries(easy3d_engine PRIVATE Jolt)
@@ -141,7 +141,7 @@ if(EASY3D_BUILD_TESTS)
     add_executable(easy3d_tests
         cpp/tests/test_math.cpp
         cpp/tests/test_vk_viewport.cpp
-        cpp/tests/test_pathtracer.cpp cpp/tests/test_materials.cpp cpp/tests/test_vdb.cpp cpp/tests/test_geometry.cpp cpp/tests/test_sculpt.cpp cpp/tests/test_light_tree.cpp cpp/tests/test_physics.cpp cpp/tests/test_smoke.cpp cpp/tests/test_flip.cpp cpp/tests/test_human.cpp
+        cpp/tests/test_pathtracer.cpp cpp/tests/test_materials.cpp cpp/tests/test_vdb.cpp cpp/tests/test_geometry.cpp cpp/tests/test_sculpt.cpp cpp/tests/test_light_tree.cpp cpp/tests/test_physics.cpp cpp/tests/test_smoke.cpp cpp/tests/test_flip.cpp cpp/tests/test_human.cpp cpp/tests/test_audio.cpp
         ${TP}/catch2/catch_amalgamated.cpp)
     target_include_directories(easy3d_tests SYSTEM PRIVATE ${TP}/catch2)
     target_link_libraries(easy3d_tests PRIVATE easy3d_engine)

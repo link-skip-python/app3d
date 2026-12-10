@@ -267,6 +267,12 @@ Parametric human + auto-rig · Jolt ragdoll blend · jiggle/correctives · RVO c
 F-curves + Graph Editor · camera tools · video editor · FFmpeg output · miniaudio · DSP sound graph ·
 auto-placed sim sounds · spatial audio + reverb zones.
 
+- [x] Procedural sound effects (`cpp/src/audio.cpp`, `audio/synth.py`): layers of filtered noise bursts, falling body thumps, struck modal resonators, gliding whines, whooshes, crackle and glass shards, with soft saturation; presets for shots, explosions, ricochets, glass, footsteps, body falls, debris and an impact per material (metal, wood, glass, concrete, brick, drywall, flesh, plastic, rubber). Sound Maker: generate, preview, export WAV
+- [x] Spatial mixer: sounds heard from the camera's animated path, delayed by distance at 343 m/s (Doppler falls out), inverse-distance falloff, air absorption, panning; Freeverb reverb buses for the scene and for reverb zones (`sound.reverb_zone`); WAV import (8/16/24/32-bit, float, any rate, cubic resampling); normalised 16-bit mixdown (`sound.mixdown`)
+- [x] Auto-placed simulation sounds (`audio/scene_audio.py`): gunshots, bullet impacts by material and ricochets, rigid body and ragdoll collisions (contact speed; pitch by size), footsteps of crowds and walking humans (heel strikes from the gait phase); speakers and sequencer clips. `sound.events / set / speaker / synth_export / presets`
+- [x] Playback in the app (Qt Multimedia): the soundtrack plays along with the timeline from the playhead; the Sound Maker plays the scene or one effect. (Qt's audio output instead of miniaudio: no new dependency)
+- [ ] Video files with sound; Graph Editor; camera tools; video editor; DSP sound graph
+
 ### Phase 9: Ease of use
 Simple/Pro toggle · ~300 presets + guides · asset browser · top-bar search · interactive tutorial ·
 icon labels · hover hints.

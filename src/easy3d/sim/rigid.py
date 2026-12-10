@@ -132,6 +132,8 @@ class RigidWorld:
         self.baked = False
         self.euler = {}         # object -> last Euler written (continuity)
         self.gunfire = None     # ballistics.Gunfire when the scene has guns
+        self.collisions = []    # {frame, object, speed, position}: bodies hitting things (sounds)
+        self._last_hit = {}     # body -> frame of its last recorded collision
         self.glue = []          # (object, object) per glue joint, in the native world's order
         self.bullet_cache = {}  # frame -> [(state, position, direction)] per round
         self.cloths = []        # cloth.Cloth per cloth object
@@ -180,6 +182,8 @@ class RigidWorld:
             rd.obj._ragdoll_pose = None
         self.ragdolls = []
         self.gunfire = None
+        self.collisions = []
+        self._last_hit = {}
         self.world = None
         self.last = None
         self.baked = False
@@ -242,6 +246,9 @@ class RigidWorld:
             if animated:
                 self.kinematic.add(len(self.order) - 1)
         self._glue(objs)
+        for i in range(len(self.order)):   # report what dynamic bodies hit (impact sounds)
+            if i not in self.kinematic and self.order[i].simulations["rigid_body"].settings.get("type", "Active") != "Passive":
+                self.world.watch_contacts(i)
         from . import ballistics, cloth
         self.colliders = cloth.add_colliders(self.world, scene)
         self._cloth_key += 1   # a new world: new deformed meshes
@@ -367,9 +374,11 @@ class RigidWorld:
                                for i, o in enumerate(self.order)}
             if self.cloths:
                 self.cloth_cache[nxt] = {c.obj: self.world.cloth_positions(c.body) for c in self.cloths}
+            touched = self.world.contacts()
+            self._record_collisions(touched, t, nxt)
             if self.ragdolls:
                 from .ragdoll import HIT_SPEED
-                hit = {b for b, speed in self.world.contacts() if speed > HIT_SPEED}
+                hit = {b for b, speed in touched if speed > HIT_SPEED}
                 for rd in self.ragdolls:
                     if rd.mode == "Impact" and not rd.active and hit & rd.bodies():
                         rd.activate(self.world, nxt)
@@ -377,6 +386,25 @@ class RigidWorld:
             if self.gunfire is not None:
                 self.bullet_cache[nxt] = self.gunfire.snapshot(self.world)
             self.last = nxt
+
+    SOUND_SPEED = 0.8   # m/s: slower touches make no sound
+
+    def _record_collisions(self, touched, t, frame):
+        owner = None
+        for b, speed in touched:
+            if speed < self.SOUND_SPEED or frame - self._last_hit.get(b, -99) < 3:
+                continue
+            if b < len(self.order):
+                obj = self.order[b]
+            else:
+                if owner is None:
+                    owner = {i: rd.obj for rd in self.ragdolls for i in rd.bodies()}
+                obj = owner.get(b)
+                if obj is None:
+                    continue
+            self._last_hit[b] = frame
+            self.collisions.append({"frame": frame, "object": obj, "speed": float(speed),
+                                    "position": tuple(t[7 * b:7 * b + 3])})
 
     # -- frames ---------------------------------------------------------------------------------
     def moves(self, scene):
@@ -509,12 +537,11 @@ class RigidWorld:
             o.location = Vec3(*pos)
             o.rotation = Vec3(*ballistics.rotation_along(d))
 
-    def impacts(self, scene, upto=None):
-        """Impact events simulated so far (the world steps to `upto` first, default the last frame)."""
+    def _simulate_to(self, scene, upto):
         end = max(scene.frame_start, scene.frame_end) if upto is None else int(upto)
         end = min(max(end, scene.frame_start), max(scene.frame_start, scene.frame_end))
         if not active(scene):
-            return []
+            return None
         objs = rigid_objects(scene)
         self._track_edits(scene, objs)
         sig = self._signature(scene, objs)
@@ -525,9 +552,31 @@ class RigidWorld:
             self.cache.clear()
             self._build(scene, objs)
         self._step_to(scene, end)
-        if self.gunfire is None:
+        return end
+
+    def impacts(self, scene, upto=None):
+        """Impact events simulated so far (the world steps to `upto` first, default the last frame)."""
+        end = self._simulate_to(scene, upto)
+        if end is None or self.gunfire is None:
             return []
         return [e for e in self.gunfire.impacts if e["frame"] <= end + 1e-6]
+
+    def sound_events(self, scene, upto=None):
+        """What the physics did that can be heard, to `upto` (default the last frame): shots
+        [{frame, gun, position, direction}], bullet impacts (as `impacts`) and collisions
+        [{frame, object, speed, position}]."""
+        end = self._simulate_to(scene, upto)
+        if end is None:
+            return [], [], []
+        shots, hits = [], []
+        if self.gunfire is not None:
+            for s in self.gunfire.shots:
+                f = self.gunfire.frame_at(s["time"])
+                if f <= end + 1e-6:
+                    shots.append({"frame": f, "gun": s["gun"], "position": tuple(s["position"]),
+                                  "direction": tuple(s.get("direction", (1.0, 0.0, 0.0)))})
+            hits = [e for e in self.gunfire.impacts if e["frame"] <= end + 1e-6]
+        return shots, hits, [c for c in self.collisions if c["frame"] <= end]
 
     def bake(self, scene):
         """Fill the cache to the last frame. Returns the number of frames simulated."""

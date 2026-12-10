@@ -9,6 +9,7 @@
 #include <tuple>
 #include <vector>
 
+#include "easy3d/audio.hpp"
 #include "easy3d/denoise.hpp"
 #include "easy3d/flip.hpp"
 #include "easy3d/human.hpp"
@@ -28,7 +29,6 @@ namespace py = pybind11;
 using namespace easy3d;
 
 namespace easy3d {
-std::vector<float> synth_generate(const std::string& preset, int sample_rate, double duration);
 }
 
 PYBIND11_MODULE(_core, m) {
@@ -140,7 +140,6 @@ PYBIND11_MODULE(_core, m) {
         .def_readwrite("muzzle_velocity", &BallisticsSolver::muzzle_velocity);
     py::class_<RagdollSolver, Solver>(m, "RagdollSolver").def(py::init<>());
 
-    m.def("synth_generate", &synth_generate, py::arg("preset"), py::arg("sample_rate"), py::arg("duration"));
 
     // -- Vulkan viewport (Phase 2) ----------------------------------------------------------------
     py::class_<ViewportSettings>(m, "ViewportSettings")
@@ -639,6 +638,112 @@ PYBIND11_MODULE(_core, m) {
              "Waypoints (x, y flat, goal last) around the obstacles keeping `clearance`.")
         .def("positions", &Crowd::positions)
         .def("velocities", &Crowd::velocities);
+
+    // -- sound (src/easy3d/audio) --------------------------------------------------------------------
+    using audio::Mixer;
+    using audio::SynthParams;
+    py::class_<SynthParams>(m, "SynthParams", "Layers of a procedural sound effect (see cpp/include/easy3d/audio.hpp).")
+        .def(py::init<>())
+        .def_readwrite("duration", &SynthParams::duration)
+        .def_readwrite("pitch", &SynthParams::pitch)
+        .def_readwrite("gain", &SynthParams::gain)
+        .def_readwrite("noise", &SynthParams::noise)
+        .def_readwrite("noise_attack", &SynthParams::noise_attack)
+        .def_readwrite("noise_decay", &SynthParams::noise_decay)
+        .def_readwrite("brightness", &SynthParams::brightness)
+        .def_readwrite("resonance", &SynthParams::resonance)
+        .def_readwrite("punch", &SynthParams::punch)
+        .def_readwrite("punch_freq", &SynthParams::punch_freq)
+        .def_readwrite("punch_decay", &SynthParams::punch_decay)
+        .def_readwrite("click", &SynthParams::click)
+        .def_readwrite("sweep", &SynthParams::sweep)
+        .def_readwrite("sweep_from", &SynthParams::sweep_from)
+        .def_readwrite("sweep_to", &SynthParams::sweep_to)
+        .def_readwrite("vibrato", &SynthParams::vibrato)
+        .def_readwrite("whoosh", &SynthParams::whoosh)
+        .def_readwrite("crackle", &SynthParams::crackle)
+        .def_readwrite("crackle_rate", &SynthParams::crackle_rate)
+        .def_readwrite("shards", &SynthParams::shards)
+        .def_readwrite("shard_count", &SynthParams::shard_count)
+        .def_readwrite("shard_freq", &SynthParams::shard_freq)
+        .def_readwrite("shard_spread", &SynthParams::shard_spread)
+        .def_readwrite("drive", &SynthParams::drive)
+        .def_readwrite("seed", &SynthParams::seed)
+        .def_property(
+            "modes",
+            [](const SynthParams& p) {
+                std::vector<std::tuple<double, double, double>> out;
+                for (const auto& md : p.modes) out.emplace_back(md.freq, md.t60, md.amp);
+                return out;
+            },
+            [](SynthParams& p, const std::vector<std::tuple<double, double, double>>& v) {
+                p.modes.clear();
+                for (const auto& [f, t, a] : v) p.modes.push_back({f, t, a});
+            },
+            "[(freq Hz, t60 s, amplitude)]");
+    py::class_<Mixer>(m, "Mixer",
+                      "Sounds placed in time and space, rendered as heard by a listener moving along a path: "
+                      "distance delay (343 m/s), falloff, air absorption, panning and reverb buses.")
+        .def(py::init<int>(), py::arg("rate") = 48000)
+        .def_property_readonly("rate", &Mixer::rate)
+        .def_readwrite("ref_distance", &Mixer::ref_distance)
+        .def_readwrite("speed_of_sound", &Mixer::speed_of_sound)
+        .def_readwrite("air_absorption", &Mixer::air_absorption)
+        .def_readwrite("master", &Mixer::master)
+        .def("synth", &Mixer::synth, py::arg("params"), py::call_guard<py::gil_scoped_release>(),
+             "Synthesize a sound effect; returns its sound id.")
+        .def("add_sound", [](Mixer& mx, const py::bytes& f32) {
+                 const std::string b = f32;
+                 std::vector<float> v(b.size() / 4);
+                 std::memcpy(v.data(), b.data(), v.size() * 4);
+                 return mx.add_sound(std::move(v));
+             }, py::arg("float32"), "Mono float32 samples (bytes) at the mixer's rate; returns a sound id.")
+        .def("add_pcm", [](Mixer& mx, const py::bytes& data, int channels, int rate, int width, bool is_float) {
+                 const std::string b = data;
+                 py::gil_scoped_release release;
+                 return mx.add_pcm(b, channels, rate, width, is_float);
+             }, py::arg("data"), py::arg("channels"), py::arg("rate"), py::arg("width"), py::arg("is_float") = false,
+             "Interleaved little-endian PCM (a WAV file's data), mixed to mono and resampled; returns a sound id.")
+        .def("sound_bytes", [](const Mixer& mx, int id) {
+                 const auto& v = mx.sound(id);
+                 return py::bytes(reinterpret_cast<const char*>(v.data()), v.size() * 4);
+             }, py::arg("sound"), "A sound's mono float32 samples as bytes.")
+        .def("sound_length", [](const Mixer& mx, int id) { return static_cast<double>(mx.sound(id).size()) / mx.rate(); },
+             py::arg("sound"), "Seconds.")
+        .def_property_readonly("sound_count", &Mixer::sound_count)
+        .def("add_bus", &Mixer::add_bus, py::arg("room") = 0.5, py::arg("damping") = 0.5, py::arg("wet") = 0.3,
+             py::arg("width") = 1.0, "A reverb bus (Freeverb); returns its id.")
+        .def("add_event", &Mixer::add_event, py::arg("sound"), py::arg("time"), py::arg("x") = 0.0, py::arg("y") = 0.0,
+             py::arg("z") = 0.0, py::arg("gain") = 1.0, py::arg("pitch") = 1.0, py::arg("bus") = -1,
+             py::arg("send") = 0.0, py::arg("spatial") = true)
+        .def("set_listener", &Mixer::set_listener, py::arg("times"), py::arg("positions"), py::arg("rights"))
+        .def("render_pcm16", [](const Mixer& mx, double duration, bool normalize) {
+                 double peak = 0;
+                 std::string pcm;
+                 {
+                     py::gil_scoped_release release;
+                     pcm = mx.render_pcm16(duration, &peak, normalize);
+                 }
+                 return py::make_tuple(py::bytes(pcm), peak);
+             }, py::arg("duration"), py::arg("normalize") = false,
+             "(interleaved stereo 16-bit PCM bytes, peak before limiting); normalize turns a mix louder than "
+             "full scale down to fit")
+        .def("render_float", [](const Mixer& mx, double duration) {
+                 std::vector<float> f;
+                 {
+                     py::gil_scoped_release release;
+                     f = mx.render(duration);
+                 }
+                 return py::bytes(reinterpret_cast<const char*>(f.data()), f.size() * 4);
+             }, py::arg("duration"), "Interleaved stereo float32 bytes.");
+    m.def("synthesize", [](const SynthParams& p, int rate) {
+              std::vector<float> f;
+              {
+                  py::gil_scoped_release release;
+                  f = audio::synthesize(p, rate);
+              }
+              return py::bytes(reinterpret_cast<const char*>(f.data()), f.size() * 4);
+          }, py::arg("params"), py::arg("rate") = 48000, "Mono float32 samples (bytes) of a sound effect.");
     py::class_<LiquidSettings>(m, "LiquidSettings", "Liquid (FLIP) solver settings (see flip.hpp).")
         .def_readwrite("gravity", &LiquidSettings::gravity)
         .def_readwrite("flip_ratio", &LiquidSettings::flip_ratio)

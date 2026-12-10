@@ -35,7 +35,7 @@ class WaveformView(QWidget):
         p.drawLine(QPointF(0, mid), QPointF(self.width(), mid))
         if not self.samples:
             p.setPen(QColor(theme.TEXT_DIM))
-            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "No audio generated (synth is a stub)")
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Press Generate to make the sound")
             return
         p.setPen(QPen(QColor(theme.ACCENT), 1))
         n = len(self.samples)
@@ -98,9 +98,8 @@ class SoundEditor(QWidget):
         h.add(QLabel("Sound Maker"))
         h.add_stretch()
         for label, fn in (("+ Track", self._add_track), ("+ Clip at Playhead", self._add_clip),
-                          ("Import Audio  •", lambda: ctx.scene.sequencer.import_audio("")),
-                          ("Play  •", lambda: ctx.scene.sequencer.play(ctx.scene.frame_current)),
-                          ("Mixdown  •", lambda: ctx.scene.sequencer.mixdown(""))):
+                          ("Import Audio…", self._import), ("▶ Play Scene", self._play_scene),
+                          ("■ Stop", self._stop), ("Mixdown…", self._mixdown)):
             b = QPushButton(label)
             b.clicked.connect(lambda _=False, f=fn: f())
             h.add(b)
@@ -125,10 +124,10 @@ class SoundEditor(QWidget):
         row = QHBoxLayout()
         gen = QPushButton("♪  Generate")
         gen.clicked.connect(self._generate)
-        prev = QPushButton("▶  Preview  •")
-        prev.clicked.connect(self.synth.preview)
-        exp = QPushButton("Export WAV  •")
-        exp.clicked.connect(lambda: self.synth.export_wav(""))
+        prev = QPushButton("▶  Preview")
+        prev.clicked.connect(self._preview)
+        exp = QPushButton("Export WAV…")
+        exp.clicked.connect(self._export)
         row.addWidget(gen)
         row.addWidget(prev)
         row.addWidget(exp)
@@ -155,6 +154,53 @@ class SoundEditor(QWidget):
     def _generate(self):
         params = {k: f.value() for k, f in self.params.items()}
         self.wave.set_samples(self.synth.generate(self.preset.currentText(), params))
+
+    def _preview(self):
+        if self.synth.last_samples is None:
+            self._generate()
+        self.synth.preview()
+
+    def _save_path(self, title, name):
+        from PySide6.QtWidgets import QFileDialog
+        path, _ = QFileDialog.getSaveFileName(self, title, name, "WAV audio (*.wav)")
+        return path
+
+    def _export(self):
+        if self.synth.last_samples is None:
+            self._generate()
+        path = self._save_path("Export Sound Effect", f"{self.preset.currentText()}.wav")
+        if path:
+            self.synth.export_wav(path)
+
+    def _mixdown(self):
+        from ...core import operators
+        path = self._save_path("Mixdown Scene Audio", "soundtrack.wav")
+        if path:
+            operators.call("sound.mixdown", filepath=path, overwrite=True)
+
+    def _import(self):
+        from PySide6.QtWidgets import QFileDialog
+        from ...audio import synth
+        path, _ = QFileDialog.getOpenFileName(self, "Import Audio", "", "WAV audio (*.wav)")
+        if not path:
+            return
+        data, channels, rate, width, _ = synth.read_wav(path)
+        s = self.ctx.scene
+        seconds = len(data) / max(1, channels * width * rate)
+        import os
+        s.sequencer.add_clip(min(1, len(s.sequencer.tracks) - 1),
+                             Clip(os.path.basename(path), s.frame_current, max(1, int(seconds * s.fps)), path))
+        self.seq_view.update()
+
+    def _play_scene(self):
+        from ...audio.playback import ScenePlayer
+        if getattr(self, "_player", None) is None:
+            self._player = ScenePlayer()
+        self._player.start(self.ctx.scene)
+
+    def _stop(self):
+        from ...audio import playback
+        playback.stop()
 
     def _add_track(self):
         self.ctx.scene.sequencer.add_track()

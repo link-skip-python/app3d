@@ -515,3 +515,52 @@ def _register():
 
 
 _register()
+
+
+# == footsteps (audio/scene_audio.py) ===============================================================
+STRIKES = (0.25, 0.75)   # gait phases at which the left and right heels land (core/gait.py)
+
+
+def _crossed(a, b, mark):
+    """Did the phase pass `mark` going from a to b (forward, wrapping at 1)?"""
+    d = (b - a) % 1.0
+    return d < 0.5 and 0 < (mark - a) % 1.0 <= d
+
+
+def footsteps(scene, upto=None):
+    """[{frame, object, position, speed}] each time a walking human's heel lands: crowd agents
+    and humans with a Locomotion simulation, from the first frame to `upto` (default the last)."""
+    start = int(scene.frame_start)
+    end = int(scene.frame_end if upto is None else min(upto, scene.frame_end))
+    out = []
+    for c in crowds(scene):
+        r = run(scene, c)
+        if r is None:
+            continue
+        prev = r.at(start)
+        names = [ref() for ref in r.members]
+        for f in range(start + 1, end + 1):
+            cur = r.at(f)
+            for i, (a, b) in enumerate(zip(prev, cur)):
+                if b[3] > 0.2 and names[i] is not None:
+                    for m in STRIKES:
+                        if _crossed(a[4], b[4], m):
+                            out.append({"frame": f, "object": names[i], "position": (b[0], b[1], c.location.z),
+                                        "speed": b[3]})
+            prev = cur
+    fps = float(scene.fps)
+    for o in scene.objects:
+        if o.type != "HUMAN" or "locomotion" not in o.simulations or o.props.get("crowd") or not anim.is_animated(o):
+            continue
+        tr = _Track(o, fps, start, int(scene.frame_end), None)
+        prev = tr.at(start)
+        for f in range(start + 1, end + 1):
+            cur = tr.at(f)
+            if cur[1] > 0.2:
+                for m in STRIKES:
+                    if _crossed(prev[0], cur[0], m):
+                        mt = anim.matrix_at(o, f)
+                        out.append({"frame": f, "object": o, "position": (mt.m[3], mt.m[7], mt.m[11]), "speed": cur[1]})
+            prev = cur
+    out.sort(key=lambda e: e["frame"])
+    return out

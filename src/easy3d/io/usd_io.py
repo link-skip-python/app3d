@@ -108,7 +108,7 @@ def _scene_settings(scene):
         "format": FORMAT_VERSION, "name": scene.name,
         "frame_current": scene.frame_current, "frame_start": scene.frame_start, "frame_end": scene.frame_end,
         "fps": scene.fps, "cursor": scene.cursor, "gravity": scene.gravity, "unit_system": scene.unit_system,
-        "time_scale": scene.time_scale,
+        "time_scale": scene.time_scale, "sound": dict(scene.sound),
         "render": dict(vars(scene.render)), "world": dict(vars(scene.world)),
         "node_trees": {k: t.to_dict() for k, t in scene.node_trees.items()},
         "sequencer": [dataclasses.asdict(t) for t in scene.sequencer.tracks] if scene.sequencer else None,

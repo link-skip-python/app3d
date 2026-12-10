@@ -1,8 +1,7 @@
-"""Audio sequencer: tracks of clips placed on the timeline (frames)."""
+"""Audio sequencer: tracks of clips placed on the timeline (frames). A clip's source is a WAV file
+or "synth:<preset>"; audio/scene_audio.py mixes them with the rest of the scene's sounds."""
 
 from dataclasses import dataclass, field
-
-from ..core.stub import not_implemented
 
 
 @dataclass
@@ -35,12 +34,3 @@ class Sequencer:
     def add_clip(self, track_index, clip):
         self.tracks[track_index].clips.append(clip)
         return clip
-
-    def play(self, frame):
-        not_implemented("Audio sequencer playback")  # TODO(impl)
-
-    def mixdown(self, path):
-        not_implemented("Audio mixdown")  # TODO(impl)
-
-    def import_audio(self, path):
-        not_implemented("Import audio file")  # TODO(impl)

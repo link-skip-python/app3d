@@ -4,7 +4,7 @@
     Fracture    -> pre-fracture with rigidbody.fracture (sim/fracture.py); rounds wake the pieces
     MuzzleFlash   -> flash petals, a point light, powder sparks and smoke at the muzzle: sim/gunfx.py
     ImpactEffects -> sparks, debris, dust and bullet holes at every hit: sim/gunfx.py
-    TODO: impact events trigger the Sound maker (audio.synth.SfxSynth.from_sim_event)
+    Sounds      -> shots, impacts (by material) and ricochets in the scene soundtrack: audio/scene_audio.py
 """
 
 from .base import Simulation, register

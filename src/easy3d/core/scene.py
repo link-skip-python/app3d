@@ -134,6 +134,7 @@ class Scene:
         self.render = RenderSettings()
         self.world = WorldSettings()
         self.sequencer = None           # audio.sequencer.Sequencer, set at startup
+        self.sound = {}                 # scene sound settings (audio/scene_audio.py SETTINGS)
         self.node_trees = {}            # non-material trees: "GEOMETRY", "SOUND", ...
 
     # -- objects --------------------------------------------------------------

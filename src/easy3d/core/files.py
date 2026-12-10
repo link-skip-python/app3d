@@ -102,6 +102,7 @@ def _fresh_scene(settings):
                 setattr(target, k, tuple(v) if isinstance(v, list) and k == "color" else v)
     for k, d in (settings.get("node_trees") or {}).items():
         scene.node_trees[k] = NodeTree.from_dict(d)
+    scene.sound = dict(settings.get("sound") or {})
     tracks = settings.get("sequencer")
     if tracks is not None:
         scene.sequencer.tracks = [Track(**{**t, "clips": [Clip(**c) for c in t.get("clips", [])]}) for t in tracks]

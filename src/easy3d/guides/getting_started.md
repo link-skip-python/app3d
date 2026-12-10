@@ -142,6 +142,16 @@ Motion capture: `human.mocap_search query="walk"` finds clips in the bundled lib
   walk_speed=1.4 gait=WALK`. They avoid each other and walk round the meshes in their way.
   `crowd.state` lists where each agent is, its speed and the closest any two come.
 
+## Sound
+Scenes make their own soundtrack: every shot, bullet impact (by the material hit: steel rings,
+wood knocks, glass shatters; ricochets whine), rigid body and ragdoll collision and footstep is a
+sound, heard from the camera: late and quiet when far (343 m/s), panned, with reverb.
+`sound.events` lists them; `sound.mixdown filepath=out.wav` writes the frame range to a WAV.
+`sound.speaker sound=Explosion frame=40 location=[x, y, z]` places a sound (a preset from
+`sound.presets`, or a WAV file); `sound.reverb_zone size=[10, 10, 4] room=0.9 wet=0.6` makes a
+hall whose sounds ring; `sound.set` changes the scene's reverb, volume, listener or switches the
+automatic sounds off. `sound.synth_export preset=Gunshot filepath=shot.wav` saves one effect.
+
 ## Things to know
 - Tools whose description says **NOT IMPLEMENTED YET** are placeholders. They only log a message.
 - Destructive tools (delete, bake all, open file) **ask the user** in the app first and may be

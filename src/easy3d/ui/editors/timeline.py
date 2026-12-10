@@ -159,9 +159,25 @@ class TimelineEditor(QWidget):
         if self.timer.isActive():
             self.timer.stop()
             self.play_btn.setText("▶")
+            self._sound().stop()
         else:
             self.timer.start(int(1000 / max(1, self.ctx.scene.fps)))
             self.play_btn.setText("⏸")
+            self._start_sound()
+
+    def _sound(self):
+        if getattr(self, "_player", None) is None:
+            from ...audio.playback import ScenePlayer
+            self._player = ScenePlayer()
+        return self._player
+
+    def _start_sound(self):
+        """The soundtrack plays along from the playhead (mixed again when the scene changed)."""
+        try:
+            self._sound().start(self.ctx.scene)
+        except Exception as exc:   # sound must never stop playback
+            from ...core import log
+            log.warn(f"Sound: {exc}")
 
     def _tick(self):
         s = self.ctx.scene
@@ -169,6 +185,8 @@ class TimelineEditor(QWidget):
         if nxt > s.frame_end:
             nxt = s.frame_start
         s.set_frame(nxt)
+        if nxt == s.frame_start:
+            self._start_sound()
         for obj in s.objects:
             for sim in obj.simulations.values():
                 sim.step(s, nxt)   # TODO(impl): solvers advance here
