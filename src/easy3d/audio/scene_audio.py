@@ -202,11 +202,11 @@ def build_mixer(scene, upto=None):
     times, pos, right = [], [], []
     if lis is not None:
         for f in range(int(scene.frame_start), int(scene.frame_end) + 1):
-            m = anim.matrix_at(lis, f) if anim.is_animated(lis) else lis.matrix_world()
+            m = anim.matrix_at(lis, f) if anim.moves(lis) else lis.matrix_world()
             times.append(_t(scene, f))
             pos += [m.m[3], m.m[7], m.m[11]]
             right += [m.m[0], m.m[4], m.m[8]]
-            if not anim.is_animated(lis):
+            if not anim.moves(lis):
                 break
         mx.set_listener(times, pos, right)
     scene_bus = mx.add_bus(float(st["room"]), float(st["damping"]), 1.0, 1.0)

@@ -292,11 +292,42 @@ def scene_moves(scene):
     return any(is_animated(o) for o in scene.objects) or any(ev.moves(scene) for ev in EVALUATORS)
 
 
+# Things that change an object's transform after its keys (constraints, core/camera_tools.py):
+# objects with ``applies(obj)`` and ``transform(obj, frame, loc, rot, scale) -> (loc, rot, scale)``.
+MATRIX_HOOKS = []
+
+
+def moves(obj):
+    """Does the object's transform change over time (keys or a constraint)?"""
+    return is_animated(obj) or any(h.applies(obj) for h in MATRIX_HOOKS)
+
+
 def matrix_at(obj, frame):
-    """World matrix at a (sub-)frame, without changing the object."""
+    """World matrix at a (sub-)frame, without changing the object (constraints included)."""
     loc, rot, scale = (evaluate_path(obj, p, frame) for p in TRANSFORMS)
-    return Mat4.compose(Vec3(*loc) if loc else obj.location, Vec3(*rot) if rot else obj.rotation,
-                        Vec3(*scale) if scale else obj.scale)
+    loc = Vec3(*loc) if loc else obj.location
+    rot = Vec3(*rot) if rot else obj.rotation
+    scale = Vec3(*scale) if scale else obj.scale
+    for h in MATRIX_HOOKS:
+        if h.applies(obj):
+            loc, rot, scale = h.transform(obj, frame, loc, rot, scale)
+    return Mat4.compose(loc, rot, scale)
+
+
+def modifier_offset(obj, path, frame):
+    """What a channel's modifiers add at a frame (per component; zeros without modifiers)."""
+    comps = curves(obj).get(path)
+    mods = modifiers(obj, path)
+    if not comps or not mods:
+        return None
+    out = []
+    for i, keys in enumerate(comps):
+        if not keys:
+            out.append(0.0)
+            continue
+        base = evaluate_keys(keys, frame)
+        out.append(_apply_modifiers(mods, i, keys, frame, lambda f, k=keys: evaluate_keys(k, f)) - base)
+    return out
 
 
 def snapshot(scene):

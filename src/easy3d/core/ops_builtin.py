@@ -496,6 +496,7 @@ from ..sim import smoke_ops as _smoke_ops  # noqa: E402,F401
 from ..sim import human_ops as _human_ops  # noqa: E402,F401
 from ..audio import sound_ops as _sound_ops  # noqa: E402,F401  (sound, mixdown)
 from . import anim_ops as _anim_ops  # noqa: E402,F401  (keyframes)
+from . import camera_tools as _camera_tools  # noqa: E402,F401  (track to, shake, orbit, dolly, focus)
 from ..io import ops as _io_ops  # noqa: E402,F401  (file, import / export and undo operators)
 from ..materials import ops as _material_ops  # noqa: E402,F401  (nodes, images, library, UVs)
 from ..render import ops as _render_ops  # noqa: E402,F401  (render.write)

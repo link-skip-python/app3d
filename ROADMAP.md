@@ -273,7 +273,8 @@ auto-placed sim sounds · spatial audio + reverb zones.
 - [x] Playback in the app (Qt Multimedia): the soundtrack plays along with the timeline from the playhead; the Sound Maker plays the scene or one effect. (Qt's audio output instead of miniaudio: no new dependency)
 - [x] Video files with the soundtrack (`render/video.py`): Motion-JPEG + PCM AVI written in-house (no dependencies), or MP4 / MOV / MKV (H.264 + AAC) and WebM (VP9 + Opus) piped through FFmpeg when installed (encoders probed, so old builds work). `render.video` for agents; Render ▸ Render Video (Ctrl Shift F12) renders in the non-blocking window
 - [x] Graph Editor (`ui/editors/graph_editor.py`): the active object's F-curves per component with their keys; click / Shift / box select, drag to retime and change values (whole frames, Ctrl free), wheel and Ctrl-wheel zoom, middle-drag pan, Home frames all, X deletes, T sets interpolation; undoable. New interpolations: ease in / out / in-out, back, bounce, elastic. F-curve modifiers: Noise (fractal wobble with a frame range and fade: camera shake, flicker) and Cycles (loop the keys), seen by motion blur and the sound listener too. `anim.key_set / keys_move / modifier_add / modifier_remove`
-- [ ] Camera tools; video editor; DSP sound graph
+- [x] Camera tools (`core/camera_tools.py`): Track To (any object aims at a target every frame, roll, shake kept on top; a transform hook so motion blur and the sound listener see it too), shake presets (handheld, walk, run, vehicle, earthquake, explosion; ranges with fades), keyed orbits round a target or point, dolly moves and dolly zooms (lens keyed so the subject keeps its size), focus pulls that follow a target. `camera.track_to / shake / orbit / dolly / focus`
+- [ ] Video editor; DSP sound graph
 
 ### Phase 9: Ease of use
 Simple/Pro toggle · ~300 presets + guides · asset browser · top-bar search · interactive tutorial ·

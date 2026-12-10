@@ -38,6 +38,10 @@ Interpolations also include EASE_IN, EASE_OUT, EASE_IN_OUT, BACK, BOUNCE and ELA
 (`anim.key_set channel=location component=2 frame=1 interpolation=BOUNCE` for one key).
 `anim.modifier_add channel=rotation type=NOISE strength=0.5 scale=12` adds a handheld wobble (camera
 shake); `type=CYCLES` loops the keys. `anim.keys_move frames=[...] offset=10` retimes keys.
+Camera moves: `camera.track_to target=Hero` (keeps looking at it), `camera.shake preset=HANDHELD`
+(or WALK, RUN, VEHICLE, EARTHQUAKE, EXPLOSION with frame_start / frame_end), `camera.orbit
+target=Statue degrees=360`, `camera.dolly target=Hero distance_end=3 zoom=true` (dolly zoom),
+`camera.focus target=Hero fstop=1.8` (depth of field that follows it).
 
 ## Modifiers and Geometry Nodes
 Modifiers change what is rendered without touching the mesh:
