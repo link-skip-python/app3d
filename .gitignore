@@ -30,3 +30,5 @@ assets/particles/**
 !assets/particles/manifest.jsonl
 build-tests/
 .claude-status.json
+.claude-status-history.jsonl
+.claude-status-images/
