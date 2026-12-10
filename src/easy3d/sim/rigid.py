@@ -106,7 +106,9 @@ def active(scene):
     """Does the world have anything to simulate (rigid bodies, cloth or guns)?"""
     from .ballistics import emitters
     from .cloth import cloth_objects
-    return bool(rigid_objects(scene)) or bool(cloth_objects(scene)) or bool(emitters(scene))
+    from .ragdoll import wants_world
+    return (bool(rigid_objects(scene)) or bool(cloth_objects(scene)) or bool(emitters(scene))
+            or wants_world(scene))
 
 
 def _transform(obj):
@@ -137,6 +139,9 @@ class RigidWorld:
         self.cloth_cache = {}   # frame -> {object: flat world xyz per vertex}
         self.cloth_now = {}     # object -> (key, flat world xyz) shown now (cloth._Deformer)
         self._cloth_key = 0
+        self.ragdolls = []      # ragdoll.Ragdoll per human
+        self.ragdoll_cache = {}   # frame -> (flat body transforms, {human: active})
+        self._stepping = None   # frame being stepped to
 
     # -- bookkeeping ---------------------------------------------------------------------
     def _signature(self, scene, objs):
@@ -152,13 +157,15 @@ class RigidWorld:
             parts.append((id(o), _transform(o), tuple(o.scale), repr(anim.curves(o)) if anim.is_animated(o) else None,
                           tuple(sorted((k, repr(v)) for k, v in sim.settings.items())),
                           getattr(o.data, "version", None), repr(o.props.get("gun_model"))))
-        if guns:
+        from . import ragdoll
+        if guns or ragdoll.ragdoll_objects(scene):
             for o in scenery(scene, objs, guns):
                 parts.append((id(o), _transform(o), tuple(o.scale), o.data.version, len(o.data.verts),
                               ballistic_material(o)))
             parts += [(id(o), ballistic_material(o)) for o in objs]
-        from . import cloth
+        from . import cloth, ragdoll
         parts.append(cloth.signature(scene))
+        parts.append(ragdoll.signature(scene))
         return (tuple(parts), tuple(scene.gravity), scene.fps, scene.frame_start,
                 float(getattr(scene, "time_scale", 1.0)))
 
@@ -168,6 +175,10 @@ class RigidWorld:
         self.cloth_cache.clear()
         self.cloth_now = {}
         self.cloths = []
+        self.ragdoll_cache.clear()
+        for rd in self.ragdolls:
+            rd.obj._ragdoll_pose = None
+        self.ragdolls = []
         self.gunfire = None
         self.world = None
         self.last = None
@@ -241,10 +252,33 @@ class RigidWorld:
             except (ValueError, RuntimeError) as exc:
                 log.warn(f"Cloth {o.name}: {exc}")
         self.cloth_cache[scene.frame_start] = {c.obj: c.rest for c in self.cloths}
+        from . import ragdoll
+        self.ragdolls = []
+        for o in ragdoll.ragdoll_objects(scene):
+            try:
+                self.ragdolls.append(ragdoll.Ragdoll(self.world, o, scene))
+            except (ValueError, RuntimeError) as exc:
+                log.warn(f"Ragdoll {o.name}: {exc}")
+        if self.ragdolls:   # the scene's meshes are ground for ragdolls (not for rigid bodies)
+            for o in scenery(scene, objs, ballistics.emitters(scene)):
+                mesh = modifiers.evaluated(o, scene)
+                sx, sy, sz = o.scale
+                verts = [c for v in mesh.verts for c in (v.x * sx, v.y * sy, v.z * sz)]
+                tris = [i for f in mesh.faces for k in range(1, len(f) - 1) for i in (f[0], f[k], f[k + 1])]
+                try:
+                    self.world.add_body("MESH", "STATIC", verts, tris, tuple(o.location),
+                                        quat_from_euler(*o.rotation), ragdoll_collider=True)
+                except (ValueError, RuntimeError) as exc:
+                    log.warn(f"Ragdoll ground {o.name}: {exc}")
+            self.world.contacts()
+            self.ragdoll_cache[scene.frame_start] = (tuple(self.world.transforms()),
+                                                     {rd.obj: rd.active for rd in self.ragdolls})
         guns = ballistics.emitters(scene)
         if guns:
             body_objects = dict(enumerate(self.order))
             body_objects.update({c.body: c.obj for c in self.cloths})
+            for rd in self.ragdolls:
+                body_objects.update({b: rd.obj for b in rd.bodies()})
             for o in scenery(scene, objs, guns):
                 mesh = modifiers.evaluated(o, scene)
                 sx, sy, sz = o.scale
@@ -260,6 +294,15 @@ class RigidWorld:
             self.gunfire = ballistics.Gunfire(scene, guns, body_objects)
             self.gunfire.dynamic = {i for i, o in enumerate(self.order)
                                     if o.simulations["rigid_body"].settings.get("type", "Active") != "Passive"}
+            owner = {b: rd for rd in self.ragdolls for b in rd.bodies()}
+            self.gunfire.dynamic |= set(owner)
+            world = self.world
+
+            def on_hit(body, owner=owner, world=world):
+                rd = owner.get(body)
+                if rd is not None and rd.mode == "Impact" and not rd.active:
+                    rd.activate(world, self._stepping)
+            self.gunfire.on_hit = on_hit
             self.bullet_cache[scene.frame_start] = self.gunfire.snapshot(self.world)
         self.last = scene.frame_start
         self.cache[scene.frame_start] = {o: (self.rest[o][0], quat_from_euler(*self.rest[o][1])) for o in objs}
@@ -307,6 +350,13 @@ class RigidWorld:
                 self.world.move_kinematic(i, loc, quat_from_euler(*rot), dt)
             for c in self.cloths:      # pinned vertices ride with their object's keys
                 c.move_pins(self.world, nxt, dt)
+            self._stepping = nxt
+            for rd in self.ragdolls:   # follow the animation until something sets them off
+                rd.check(self.world, nxt)
+                if rd.active:
+                    rd.drive(self.world, scene, nxt)
+                else:
+                    rd.follow(self.world, scene, nxt, dt)
             t0 = (self.last - scene.frame_start) * dt
             for k in range(substeps):
                 if self.gunfire is not None:   # bullets fly through the world as it is, then it steps
@@ -317,6 +367,13 @@ class RigidWorld:
                                for i, o in enumerate(self.order)}
             if self.cloths:
                 self.cloth_cache[nxt] = {c.obj: self.world.cloth_positions(c.body) for c in self.cloths}
+            if self.ragdolls:
+                from .ragdoll import HIT_SPEED
+                hit = {b for b, speed in self.world.contacts() if speed > HIT_SPEED}
+                for rd in self.ragdolls:
+                    if rd.mode == "Impact" and not rd.active and hit & rd.bodies():
+                        rd.activate(self.world, nxt)
+                self.ragdoll_cache[nxt] = (tuple(t), {rd.obj: rd.active for rd in self.ragdolls})
             if self.gunfire is not None:
                 self.bullet_cache[nxt] = self.gunfire.snapshot(self.world)
             self.last = nxt
@@ -328,7 +385,7 @@ class RigidWorld:
     def evaluate(self, scene, frame):
         objs = rigid_objects(scene)
         if not active(scene):
-            if self.rest:
+            if self.rest or self.ragdolls:
                 self.rest.clear()
                 self.invalidate()
             self.prev_frame = frame
@@ -371,6 +428,7 @@ class RigidWorld:
             self.euler[o] = tuple(rot)
             self.applied[o] = _transform(o)
         self._place_cloth(scene, lo, hi, t, lo == start and t == 0)
+        self._place_ragdolls(lo, hi, t)
         self._place_bullets(scene, lo, hi, t)
         if self.gunfire is not None:
             from . import gunfx
@@ -389,6 +447,29 @@ class RigidWorld:
             now[c.obj] = pa if t == 0 else [x + (y - x) * t for x, y in zip(pa, pb)]
         key = ("cloth", id(self), self._cloth_key, lo, hi, t)
         self.cloth_now = {o: (key, p) for o, p in now.items()}
+
+    def _place_ragdolls(self, lo, hi, t):
+        a, b = self.ragdoll_cache.get(lo), self.ragdoll_cache.get(hi)
+        for rd in self.ragdolls:
+            o = rd.obj
+            if a is None or b is None or not b[1].get(o):
+                o._ragdoll_pose = None   # the animation drives it
+                continue
+            ta, tb = (a[0] if a[1].get(o) else b[0]), b[0]
+            if t <= 0:
+                tr = ta
+            else:
+                tr = list(tb)
+                for body in rd.bodies():
+                    k = 7 * body
+                    tr[k:k + 3] = [x + (y - x) * t for x, y in zip(ta[k:k + 3], tb[k:k + 3])]
+                    tr[k + 3:k + 7] = slerp(tuple(ta[k + 3:k + 7]), tuple(tb[k + 3:k + 7]), t)
+            o._ragdoll_pose = rd.bone_pose(tr, lo + t)
+
+    def ragdoll_state(self, obj):
+        """(active now, frame it activated) of a human's ragdoll, or None when it has none."""
+        rd = next((r for r in self.ragdolls if r.obj is obj), None)
+        return None if rd is None else (rd.active, rd.active_from)
 
     def cloth_positions(self, obj, frame):
         """World xyz per vertex of a cloth object at a cached frame (None when not simulated yet)."""
@@ -459,6 +540,8 @@ class RigidWorld:
             o.simulations["rigid_body"].baked = True
         for c in self.cloths:
             c.obj.simulations["cloth"].baked = True
+        for rd in self.ragdolls:
+            rd.obj.simulations["ragdoll"].baked = True
         self.evaluate(scene, scene.frame_current)
         events.emit("simulation")
         return len(self.cache) - before

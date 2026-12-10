@@ -16,7 +16,12 @@
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Body/BodyLock.h>
+#include <Jolt/Physics/Collision/ContactListener.h>
+#include <Jolt/Physics/Collision/GroupFilterTable.h>
 #include <Jolt/Physics/Constraints/FixedConstraint.h>
+#include <Jolt/Physics/Constraints/HingeConstraint.h>
+#include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/Physics/SoftBody/SoftBodyCreationSettings.h>
 #include <Jolt/Physics/SoftBody/SoftBodyMotionProperties.h>
@@ -47,7 +52,9 @@ constexpr JPH::ObjectLayer MOVING = 1;
 constexpr JPH::ObjectLayer RAY_ONLY = 2;
 constexpr JPH::ObjectLayer SOFT = 3;
 constexpr JPH::ObjectLayer COLLIDER = 4;
-constexpr JPH::ObjectLayer COUNT = 5;
+constexpr JPH::ObjectLayer RAGDOLL = 5;   // moving, and also meets COLLIDER
+constexpr JPH::ObjectLayer RAGDOLL_ONLY = 6;   // static scenery only ragdolls stand on
+constexpr JPH::ObjectLayer COUNT = 7;
 }  // namespace layers
 
 namespace bp {
@@ -60,7 +67,13 @@ class PairFilter final : public JPH::ObjectLayerPairFilter {
 public:
     bool ShouldCollide(JPH::ObjectLayer a, JPH::ObjectLayer b) const override {
         if (a == layers::RAY_ONLY || b == layers::RAY_ONLY) return false;
-        if (a == layers::COLLIDER || b == layers::COLLIDER) return a == layers::SOFT || b == layers::SOFT;
+        if (a == layers::RAGDOLL_ONLY || b == layers::RAGDOLL_ONLY) return a == layers::RAGDOLL || b == layers::RAGDOLL;
+        if (a == layers::COLLIDER || b == layers::COLLIDER) {
+            const JPH::ObjectLayer o = a == layers::COLLIDER ? b : a;
+            return o == layers::SOFT || o == layers::RAGDOLL;
+        }
+        if (a == layers::RAGDOLL) a = layers::MOVING;
+        if (b == layers::RAGDOLL) b = layers::MOVING;
         if (a == layers::SOFT || b == layers::SOFT) return a != b;   // Jolt: no cloth against cloth
         return a == layers::MOVING || b == layers::MOVING;
     }
@@ -70,7 +83,7 @@ class BroadPhaseLayers final : public JPH::BroadPhaseLayerInterface {
 public:
     uint GetNumBroadPhaseLayers() const override { return bp::COUNT; }
     JPH::BroadPhaseLayer GetBroadPhaseLayer(JPH::ObjectLayer l) const override {
-        return l == layers::MOVING || l == layers::SOFT ? bp::MOVING : bp::STATIC;
+        return l == layers::MOVING || l == layers::SOFT || l == layers::RAGDOLL ? bp::MOVING : bp::STATIC;
     }
 #if defined(JPH_EXTERNAL_PROFILE) || defined(JPH_PROFILE_ENABLED)
     const char* GetBroadPhaseLayerName(JPH::BroadPhaseLayer l) const override {
@@ -83,7 +96,7 @@ class ObjectVsBroadPhase final : public JPH::ObjectVsBroadPhaseLayerFilter {
 public:
     bool ShouldCollide(JPH::ObjectLayer l, JPH::BroadPhaseLayer b) const override {
         if (l == layers::RAY_ONLY) return false;
-        return l == layers::MOVING || l == layers::SOFT || b == bp::MOVING;
+        return l == layers::MOVING || l == layers::SOFT || l == layers::RAGDOLL || b == bp::MOVING;
     }
 };
 
@@ -139,7 +152,50 @@ JPH::RefConst<JPH::Shape> primitive(BodyShape kind, const Vec3& lo, const Vec3& 
 
 }  // namespace
 
+// Records the fastest approach speed of anything touching a watched body (ragdoll impact activation).
+class Contacts final : public JPH::ContactListener {
+public:
+    std::mutex mutex;
+    std::unordered_map<uint32_t, double> watched;   // body id -> fastest since the last read (-1: none)
+
+    void OnContactAdded(const JPH::Body& b1, const JPH::Body& b2, const JPH::ContactManifold& m,
+                        JPH::ContactSettings&) override { record(b1, b2, m); }
+    void OnContactPersisted(const JPH::Body& b1, const JPH::Body& b2, const JPH::ContactManifold& m,
+                            JPH::ContactSettings&) override { record(b1, b2, m); }
+
+private:
+    void record(const JPH::Body& b1, const JPH::Body& b2, const JPH::ContactManifold& m) {
+        if (watched.empty()) return;
+        const uint32_t i1 = b1.GetID().GetIndexAndSequenceNumber(), i2 = b2.GetID().GetIndexAndSequenceNumber();
+        const bool w1 = watched.count(i1) != 0, w2 = watched.count(i2) != 0;
+        if (!w1 && !w2) return;
+        if (b1.GetCollisionGroup().GetGroupID() != JPH::CollisionGroup::cInvalidGroup &&
+            b1.GetCollisionGroup().GetGroupID() == b2.GetCollisionGroup().GetGroupID())
+            return;   // its own ragdoll
+        const JPH::RVec3 p = m.GetWorldSpaceContactPointOn1(0);
+        const JPH::Vec3 rel = b2.GetPointVelocity(p) - b1.GetPointVelocity(p);
+        const double speed = std::abs(static_cast<double>(rel.Dot(m.mWorldSpaceNormal)));
+        std::lock_guard<std::mutex> lock(mutex);
+        if (w1) watched[i1] = std::max(watched[i1], speed);
+        if (w2) watched[i2] = std::max(watched[i2], speed);
+    }
+};
+
 struct PhysicsWorld::Impl {
+    Contacts contacts;
+    struct Joint {
+        JPH::Ref<JPH::TwoBodyConstraint> constraint;
+        JointKind kind;
+        JPH::Vec3 hinge_axis1;   // hinge: axis in body a's space
+        JPH::Quat rest;          // hinge: body b's rotation relative to body a's at creation
+    };
+    std::vector<Joint> joints;
+    uint32_t next_group = 1;
+    void wake(const Joint& j) {
+        JPH::BodyInterface& bi = system.GetBodyInterface();
+        bi.ActivateBody(j.constraint->GetBody1()->GetID());
+        bi.ActivateBody(j.constraint->GetBody2()->GetID());
+    }
     BroadPhaseLayers bpl;
     ObjectVsBroadPhase ovb;
     PairFilter pairs;
@@ -157,6 +213,8 @@ struct PhysicsWorld::Impl {
     std::vector<int> broken;
 
     ~Impl() {
+        for (Joint& j : joints) system.RemoveConstraint(j.constraint);
+        joints.clear();
         for (Glue& g : glue)
             if (!g.broken) system.RemoveConstraint(g.constraint);
         glue.clear();
@@ -180,6 +238,7 @@ PhysicsWorld::PhysicsWorld(Vec3 gravity, int max_bodies) : impl_(std::make_uniqu
     const uint n = static_cast<uint>(std::max(16, max_bodies));
     impl_->system.Init(n, 0, n, std::max<uint>(n, 10240), impl_->bpl, impl_->ovb, impl_->pairs);
     impl_->system.SetGravity(jv(gravity));
+    impl_->system.SetContactListener(&impl_->contacts);
 }
 
 PhysicsWorld::~PhysicsWorld() = default;
@@ -228,13 +287,16 @@ int PhysicsWorld::add_body(const BodyDesc& d) {
     JPH::BodyCreationSettings s(shape, jr(d.position), jq(d.rotation), motion,
                                 d.ray_only ? layers::RAY_ONLY
                                 : d.cloth_collider ? layers::COLLIDER
+                                : d.ragdoll ? layers::RAGDOLL
+                                : d.ragdoll_collider ? layers::RAGDOLL_ONLY
                                 : d.motion == BodyMotion::Static ? layers::STATIC : layers::MOVING);
-    if (d.cloth_collider && motion == JPH::EMotionType::Dynamic) s.mMotionType = JPH::EMotionType::Static;
+    if ((d.cloth_collider || d.ragdoll_collider) && motion == JPH::EMotionType::Dynamic) s.mMotionType = JPH::EMotionType::Static;
     s.mFriction = static_cast<float>(std::max(d.friction, 0.0));
     s.mRestitution = static_cast<float>(std::clamp(d.restitution, 0.0, 1.0));
     s.mLinearDamping = static_cast<float>(std::max(d.linear_damping, 0.0));
     s.mAngularDamping = static_cast<float>(std::max(d.angular_damping, 0.0));
-    if (d.motion == BodyMotion::Dynamic) {
+    if (d.ragdoll) s.mAllowDynamicOrKinematic = true;
+    if (d.motion == BodyMotion::Dynamic || d.ragdoll) {
         s.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
         s.mMassPropertiesOverride.mMass = static_cast<float>(std::max(d.mass, 1e-3));
         s.mMotionQuality = JPH::EMotionQuality::LinearCast;   // fast small things do not tunnel
@@ -361,6 +423,139 @@ int PhysicsWorld::add_glue(int a, int b, double break_force, double break_torque
     impl_->system.AddConstraint(c);
     impl_->glue.push_back({JPH::Ref<JPH::FixedConstraint>(static_cast<JPH::FixedConstraint*>(c)), break_force, break_torque});
     return static_cast<int>(impl_->glue.size()) - 1;
+}
+
+int PhysicsWorld::add_joint(const JointDesc& d) {
+    if (d.a == d.b) throw std::invalid_argument("a joint needs two different bodies");
+    JPH::BodyInterface& bi = impl_->system.GetBodyInterface();
+    const JPH::Vec3 twist = jv(d.twist_axis).Normalized();
+    JPH::Vec3 plane = jv(d.plane_axis);
+    plane = (plane - twist * plane.Dot(twist)).NormalizedOr(twist.GetNormalizedPerpendicular());
+    JPH::TwoBodyConstraint* c = nullptr;
+    Impl::Joint joint;
+    joint.kind = d.kind;
+    if (d.kind == JointKind::Hinge) {
+        JPH::HingeConstraintSettings s;
+        s.mSpace = JPH::EConstraintSpace::WorldSpace;
+        s.mPoint1 = s.mPoint2 = jr(d.pivot);
+        s.mHingeAxis1 = s.mHingeAxis2 = twist;
+        s.mNormalAxis1 = s.mNormalAxis2 = plane;
+        s.mLimitsMin = static_cast<float>(std::clamp(d.twist_min, -JPH::JPH_PI * 1.0, 0.0));
+        s.mLimitsMax = static_cast<float>(std::clamp(d.twist_max, 0.0, JPH::JPH_PI * 1.0));
+        s.mMaxFrictionTorque = static_cast<float>(std::max(d.friction_torque, 0.0));
+        c = bi.CreateConstraint(&s, impl_->id(d.a), impl_->id(d.b));
+        const JPH::Quat ra = bi.GetRotation(impl_->id(d.a)), rb = bi.GetRotation(impl_->id(d.b));
+        joint.hinge_axis1 = ra.Conjugated() * twist;
+        joint.rest = ra.Conjugated() * rb;
+    } else {
+        JPH::SwingTwistConstraintSettings s;
+        s.mSpace = JPH::EConstraintSpace::WorldSpace;
+        s.mPosition1 = s.mPosition2 = jr(d.pivot);
+        s.mTwistAxis1 = s.mTwistAxis2 = twist;
+        s.mPlaneAxis1 = s.mPlaneAxis2 = plane;
+        s.mNormalHalfConeAngle = static_cast<float>(std::clamp(d.normal_half_cone, 0.0, JPH::JPH_PI * 1.0));
+        s.mPlaneHalfConeAngle = static_cast<float>(std::clamp(d.plane_half_cone, 0.0, JPH::JPH_PI * 1.0));
+        s.mTwistMinAngle = static_cast<float>(std::clamp(d.twist_min, -JPH::JPH_PI * 1.0, JPH::JPH_PI * 1.0));
+        s.mTwistMaxAngle = static_cast<float>(std::clamp(d.twist_max, -JPH::JPH_PI * 1.0, JPH::JPH_PI * 1.0));
+        if (s.mTwistMinAngle > s.mTwistMaxAngle) std::swap(s.mTwistMinAngle, s.mTwistMaxAngle);
+        s.mMaxFrictionTorque = static_cast<float>(std::max(d.friction_torque, 0.0));
+        c = bi.CreateConstraint(&s, impl_->id(d.a), impl_->id(d.b));
+        joint.rest = JPH::Quat::sIdentity();
+    }
+    if (c == nullptr) throw std::runtime_error("joint: could not connect the bodies");
+    impl_->system.AddConstraint(c);
+    joint.constraint = c;
+    impl_->joints.push_back(joint);
+    return static_cast<int>(impl_->joints.size()) - 1;
+}
+
+void PhysicsWorld::set_joint_motor(int joint, const std::array<double, 4>& target, double frequency, double damping,
+                                   double max_torque) {
+    if (joint < 0 || static_cast<size_t>(joint) >= impl_->joints.size()) throw std::out_of_range("no such joint");
+    Impl::Joint& j = impl_->joints[static_cast<size_t>(joint)];
+    const bool on = frequency > 0.0 && max_torque > 0.0;
+    const float limit = static_cast<float>(std::max(max_torque, 0.0));
+    JPH::MotorSettings ms(static_cast<float>(std::max(frequency, 0.0)), static_cast<float>(std::max(damping, 0.0)));
+    ms.SetTorqueLimit(limit);
+    const JPH::Quat q = jq(target);
+    if (j.kind == JointKind::Hinge) {
+        auto* h = static_cast<JPH::HingeConstraint*>(j.constraint.GetPtr());
+        h->GetMotorSettings() = ms;
+        if (!on) {
+            h->SetMotorState(JPH::EMotorState::Off);
+            impl_->wake(j);
+            return;
+        }
+        const JPH::Quat d = q * j.rest.Conjugated();   // the turn about the hinge axis from rest
+        const float angle = 2.0f * std::atan2(d.GetXYZ().Dot(j.hinge_axis1), d.GetW());
+        h->SetMotorState(JPH::EMotorState::Position);
+        h->SetTargetAngle(std::clamp(angle, h->GetLimitsMin(), h->GetLimitsMax()));
+    } else {
+        auto* st = static_cast<JPH::SwingTwistConstraint*>(j.constraint.GetPtr());
+        st->GetSwingMotorSettings() = ms;
+        st->GetTwistMotorSettings() = ms;
+        if (!on) {
+            st->SetSwingMotorState(JPH::EMotorState::Off);
+            st->SetTwistMotorState(JPH::EMotorState::Off);
+            impl_->wake(j);
+            return;
+        }
+        st->SetSwingMotorState(JPH::EMotorState::Position);
+        st->SetTwistMotorState(JPH::EMotorState::Position);
+        st->SetTargetOrientationBS(q);
+    }
+    impl_->wake(j);
+}
+
+void PhysicsWorld::set_motion(int body, BodyMotion motion) {
+    JPH::BodyInterface& bi = impl_->system.GetBodyInterface();
+    const JPH::BodyID& id = impl_->id(body);
+    if (bi.GetObjectLayer(id) != layers::RAGDOLL) throw std::invalid_argument("only ragdoll bodies switch motion");
+    const JPH::EMotionType m = motion == BodyMotion::Kinematic ? JPH::EMotionType::Kinematic
+                               : motion == BodyMotion::Static  ? JPH::EMotionType::Static
+                                                               : JPH::EMotionType::Dynamic;
+    bi.SetMotionType(id, m, JPH::EActivation::Activate);
+}
+
+void PhysicsWorld::teleport(int body, const Vec3& position, const std::array<double, 4>& rotation) {
+    impl_->system.GetBodyInterface().SetPositionAndRotation(impl_->id(body), jr(position), jq(rotation),
+                                                            JPH::EActivation::Activate);
+}
+
+void PhysicsWorld::no_collide(const std::vector<int>& bodies, const std::vector<int>& pairs) {
+    if (bodies.empty()) return;
+    JPH::Ref<JPH::GroupFilterTable> table = new JPH::GroupFilterTable(static_cast<uint>(bodies.size()));
+    for (size_t k = 0; k + 1 < pairs.size(); k += 2) {
+        const int i = pairs[k], j = pairs[k + 1];
+        if (i < 0 || j < 0 || i == j || static_cast<size_t>(std::max(i, j)) >= bodies.size()) continue;
+        table->DisableCollision(static_cast<JPH::CollisionGroup::SubGroupID>(i), static_cast<JPH::CollisionGroup::SubGroupID>(j));
+    }
+    const uint32_t group = impl_->next_group++;
+    const JPH::BodyLockInterface& locks = impl_->system.GetBodyLockInterface();
+    for (size_t i = 0; i < bodies.size(); ++i) {
+        JPH::BodyLockWrite lock(locks, impl_->id(bodies[i]));
+        if (lock.Succeeded())
+            lock.GetBody().SetCollisionGroup(JPH::CollisionGroup(table, group, static_cast<JPH::CollisionGroup::SubGroupID>(i)));
+    }
+}
+
+void PhysicsWorld::watch_contacts(int body) {
+    std::lock_guard<std::mutex> lock(impl_->contacts.mutex);
+    impl_->contacts.watched[impl_->id(body).GetIndexAndSequenceNumber()] = -1.0;
+}
+
+std::vector<std::pair<int, double>> PhysicsWorld::contacts() {
+    std::vector<std::pair<int, double>> out;
+    std::lock_guard<std::mutex> lock(impl_->contacts.mutex);
+    for (auto& [id, speed] : impl_->contacts.watched) {
+        if (speed >= 0.0) {
+            auto it = impl_->index_of.find(id);
+            if (it != impl_->index_of.end()) out.emplace_back(it->second, speed);
+        }
+        speed = -1.0;
+    }
+    std::sort(out.begin(), out.end());
+    return out;
 }
 
 int PhysicsWorld::glue_count() const { return static_cast<int>(impl_->glue.size()); }

@@ -360,7 +360,8 @@ PYBIND11_MODULE(_core, m) {
                         const std::array<double, 3>& position, const std::array<double, 4>& rotation, double mass,
                         double friction, double restitution, double linear_damping, double angular_damping,
                         const std::array<double, 3>& linear_velocity, const std::array<double, 3>& angular_velocity,
-                        bool start_asleep, bool ray_only, bool cloth_collider) {
+                        bool start_asleep, bool ray_only, bool cloth_collider, bool ragdoll,
+                        bool ragdoll_collider) {
                  BodyDesc d;
                  static const std::pair<const char*, BodyShape> shapes[] = {
                      {"BOX", BodyShape::Box}, {"SPHERE", BodyShape::Sphere}, {"CAPSULE", BodyShape::Capsule},
@@ -390,6 +391,9 @@ PYBIND11_MODULE(_core, m) {
                  d.start_asleep = start_asleep;
                  d.ray_only = ray_only;
                  d.cloth_collider = cloth_collider;
+                 d.ragdoll = ragdoll;
+                 d.ragdoll_collider = ragdoll_collider;
+                 if (ragdoll_collider) d.motion = BodyMotion::Static;
                  if (ray_only || (cloth_collider && d.motion == BodyMotion::Dynamic)) d.motion = BodyMotion::Static;
                  return w.add_body(d);
              },
@@ -399,9 +403,10 @@ PYBIND11_MODULE(_core, m) {
              py::arg("friction") = 0.5, py::arg("restitution") = 0.0, py::arg("linear_damping") = 0.04,
              py::arg("angular_damping") = 0.1, py::arg("linear_velocity") = std::array<double, 3>{0, 0, 0},
              py::arg("angular_velocity") = std::array<double, 3>{0, 0, 0}, py::arg("start_asleep") = false, py::arg("ray_only") = false,
-             py::arg("cloth_collider") = false,
+             py::arg("cloth_collider") = false, py::arg("ragdoll") = false, py::arg("ragdoll_collider") = false,
              "Add a body (verts: flat xyz in the body's frame, scale applied; tris for MESH). Returns its index. "
-             "cloth_collider: static or kinematic, and only cloth collides with it.")
+             "cloth_collider: static or kinematic, and only cloth collides with it. ragdoll: a ragdoll bone (set_motion "
+             "switches it between KINEMATIC and DYNAMIC; Collision objects meet it).")
         .def("add_cloth",
              [](PhysicsWorld& w, const std::vector<double>& verts, const std::vector<int>& tris,
                 const std::vector<double>& inv_mass, double edge_compliance, double shear_compliance,
@@ -459,6 +464,51 @@ PYBIND11_MODULE(_core, m) {
              "Hold two bodies as they are now until it takes more than break_force N (or break_torque N m) to; "
              "<= 0 never breaks. Returns the glue index.")
         .def("glue_count", &PhysicsWorld::glue_count)
+        .def(
+            "add_joint",
+            [v3](PhysicsWorld& w, const std::string& kind, int a, int b, const std::array<double, 3>& pivot,
+                 const std::array<double, 3>& twist_axis, const std::array<double, 3>& plane_axis,
+                 double normal_half_cone, double plane_half_cone, double twist_min, double twist_max,
+                 double friction_torque) {
+                JointDesc d;
+                if (kind == "HINGE") d.kind = JointKind::Hinge;
+                else if (kind == "SWING_TWIST") d.kind = JointKind::SwingTwist;
+                else throw py::value_error("kind: SWING_TWIST or HINGE");
+                d.a = a, d.b = b;
+                d.pivot = v3(pivot), d.twist_axis = v3(twist_axis), d.plane_axis = v3(plane_axis);
+                d.normal_half_cone = normal_half_cone, d.plane_half_cone = plane_half_cone;
+                d.twist_min = twist_min, d.twist_max = twist_max, d.friction_torque = friction_torque;
+                return w.add_joint(d);
+            },
+            py::arg("kind"), py::arg("a"), py::arg("b"), py::arg("pivot"), py::arg("twist_axis"), py::arg("plane_axis"),
+            py::arg("normal_half_cone") = 0.5, py::arg("plane_half_cone") = 0.5, py::arg("twist_min") = -0.5,
+            py::arg("twist_max") = 0.5, py::arg("friction_torque") = 0.0,
+            "Ragdoll joint between parent body a and child b at a world pivot (bodies as they are now = the "
+            "reference pose). SWING_TWIST: cone limits about the normal and plane axes, twist range about "
+            "twist_axis. HINGE: turns about twist_axis within [twist_min, twist_max]. Radians. Returns its index.")
+        .def("set_joint_motor", &PhysicsWorld::set_joint_motor, py::arg("joint"), py::arg("target"),
+             py::arg("frequency"), py::arg("damping") = 1.0, py::arg("max_torque") = 1e9,
+             "Drive a joint toward body b's rotation relative to a's (quaternion xyzw) as a spring; frequency "
+             "<= 0 turns the motor off.")
+        .def(
+            "set_motion",
+            [](PhysicsWorld& w, int body, const std::string& motion) {
+                if (motion == "KINEMATIC") w.set_motion(body, BodyMotion::Kinematic);
+                else if (motion == "DYNAMIC") w.set_motion(body, BodyMotion::Dynamic);
+                else throw py::value_error("motion: KINEMATIC or DYNAMIC");
+            },
+            py::arg("body"), py::arg("motion"), "Switch a ragdoll body between KINEMATIC and DYNAMIC.")
+        .def(
+            "teleport",
+            [v3, quat](PhysicsWorld& w, int body, const std::array<double, 3>& position, const std::array<double, 4>& rotation) {
+                w.teleport(body, v3(position), quat(rotation));
+            },
+            py::arg("body"), py::arg("position"), py::arg("rotation"), "Put a body somewhere at once (no velocity).")
+        .def("no_collide", &PhysicsWorld::no_collide, py::arg("bodies"), py::arg("pairs"),
+             "Put bodies in one collision group where the listed pairs (flat indices into bodies) never collide.")
+        .def("watch_contacts", &PhysicsWorld::watch_contacts, py::arg("body"))
+        .def("contacts", &PhysicsWorld::contacts,
+             "[(body, fastest approach speed m/s)] for watched bodies something touched since the last call.")
         .def("broken_glue", &PhysicsWorld::broken_glue, "Indices of the glue that has broken, in order.")
         .def("raycast", [v3](const PhysicsWorld& w, const std::array<double, 3>& o, const std::array<double, 3>& d, double max_t, int body) -> py::object {
                  RayHit h = w.raycast(v3(o), v3(d), max_t, body);

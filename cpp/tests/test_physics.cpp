@@ -299,3 +299,84 @@ TEST_CASE("physics: cloth drapes over a box, hangs from pins, ignores rigid-only
         CHECK(w.cloth_positions(c)[2] == Approx(0.01).margin(0.03));   // lies on it
     }
 }
+
+namespace {
+BodyDesc bone(Vec3 pos, double hx, double hy, double hz, BodyMotion motion) {
+    BodyDesc b;
+    b.shape = BodyShape::Box;
+    b.motion = motion;
+    b.ragdoll = true;
+    b.verts = {-hx, -hy, -hz, hx, hy, hz};
+    b.position = pos;
+    b.mass = 1.0;
+    b.linear_damping = 0.0;
+    b.angular_damping = 0.0;
+    return b;
+}
+Vec3 pos_of(const PhysicsWorld& w, int body) {
+    const std::vector<double> t = w.transforms();
+    return Vec3(t[7 * body], t[7 * body + 1], t[7 * body + 2]);
+}
+}  // namespace
+
+TEST_CASE("physics: ragdoll hinge with a motor, swing cone, switching motion, contacts", "[physics]") {
+    PhysicsWorld w(Vec3(0, 0, -9.81));
+    w.add_body(ground());
+    const int upper = w.add_body(bone(Vec3(0, 0, 1.2), 0.05, 0.05, 0.2, BodyMotion::Kinematic));
+    const int lower = w.add_body(bone(Vec3(0, 0, 0.8), 0.05, 0.05, 0.2, BodyMotion::Dynamic));
+    w.no_collide({upper, lower}, {0, 1});
+    const int hinge = w.add_joint({JointKind::Hinge, upper, lower, Vec3(0, 0, 1.0), Vec3(1, 0, 0), Vec3(0, 1, 0), 0, 0,
+                                   -0.1, 2.5, 0.0});
+    w.add_impulse(lower, Vec3(0.3, 1.0, 0), Vec3(0, 0, 0.6));   // sideways part must not move it off the hinge
+    for (int i = 0; i < 60; ++i) w.step(1.0 / 60, 2);
+    CHECK(std::abs(pos_of(w, lower).x) < 0.01);
+    // a motor lifts the forearm 90 degrees about +X (the elbow bends forward-up in +Y)
+    const double h = std::sqrt(0.5);
+    w.set_joint_motor(hinge, {h, 0, 0, h}, 4.0, 1.0, 200.0);
+    for (int i = 0; i < 180; ++i) w.step(1.0 / 60, 2);
+    Vec3 p = pos_of(w, lower);
+    CHECK(p.z == Approx(1.0).margin(0.06));
+    CHECK(std::abs(p.y) == Approx(0.2).margin(0.04));
+    w.set_joint_motor(hinge, {h, 0, 0, h}, 0.0, 1.0, 0.0);   // off: it falls back
+    CHECK(w.is_active(lower));   // woken up
+    for (int i = 0; i < 120; ++i) w.step(1.0 / 60, 2);
+    CHECK(pos_of(w, lower).z < 0.9);
+
+    // swing cone: a horizontal arm droops only as far as its cone allows
+    const int shoulder = w.add_body(bone(Vec3(3, 0, 1.5), 0.05, 0.05, 0.05, BodyMotion::Kinematic));
+    BodyDesc arm = bone(Vec3(3, 0.25, 1.5), 0.04, 0.2, 0.04, BodyMotion::Dynamic);
+    const int a = w.add_body(arm);
+    w.no_collide({shoulder, a}, {0, 1});
+    w.add_joint({JointKind::SwingTwist, shoulder, a, Vec3(3, 0.05, 1.5), Vec3(0, 1, 0), Vec3(0, 0, 1), 0.3, 0.3, -0.2,
+                 0.2, 0.0});
+    for (int i = 0; i < 120; ++i) w.step(1.0 / 60, 2);
+    p = pos_of(w, a);
+    const double droop = std::atan2(1.5 - p.z, p.y - 0.05);
+    CHECK(droop > 0.2);
+    CHECK(droop < 0.4);
+
+    // the kinematic shoulder lets go and everything drops to the floor
+    w.set_motion(shoulder, BodyMotion::Dynamic);
+    for (int i = 0; i < 120; ++i) w.step(1.0 / 60, 2);
+    CHECK(pos_of(w, shoulder).z < 0.3);
+    CHECK_THROWS(w.set_motion(0, BodyMotion::Dynamic));   // the ground is no ragdoll
+
+    // contacts: a ball dropped on a watched bone is reported with its speed
+    const int target = w.add_body(bone(Vec3(-3, 0, 0.1), 0.3, 0.3, 0.1, BodyMotion::Kinematic));
+    w.watch_contacts(target);
+    BodyDesc ball;
+    ball.shape = BodyShape::Sphere;
+    ball.verts = cube(0.1);
+    ball.position = Vec3(-3, 0, 1.5);
+    w.add_body(ball);
+    w.contacts();
+    double fastest = 0;
+    for (int i = 0; i < 60; ++i) {
+        w.step(1.0 / 60, 2);
+        for (const auto& [body, speed] : w.contacts()) {
+            CHECK(body == target);
+            fastest = std::max(fastest, speed);
+        }
+    }
+    CHECK(fastest > 3.0);
+}

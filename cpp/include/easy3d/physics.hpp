@@ -7,6 +7,7 @@
 #include <array>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "easy3d/math.hpp"
@@ -35,6 +36,24 @@ struct BodyDesc {
     bool start_asleep = false;                     // sleeping until something hits it (pre-fractured walls)
     bool ray_only = false;                         // static scenery for raycasts only: bodies pass through
     bool cloth_collider = false;                   // static / kinematic, only cloth meets it (Collision sim)
+    bool ragdoll = false;                          // a ragdoll bone: switches kinematic <-> dynamic, meets
+                                                   // Collision objects and cloth too
+    bool ragdoll_collider = false;                 // static scenery only ragdolls meet
+};
+
+// Ragdoll joints (sim/ragdoll.py). Axes and pivot in world space at creation, when the two bodies
+// are in the pose the limits are measured from. Angles in radians.
+enum class JointKind : int { SwingTwist = 0, Hinge = 1 };
+struct JointDesc {
+    JointKind kind = JointKind::SwingTwist;
+    int a = -1, b = -1;                 // parent body, child body
+    Vec3 pivot{0, 0, 0};
+    Vec3 twist_axis{0, 0, 1};           // swing-twist: along the child bone; hinge: the hinge axis
+    Vec3 plane_axis{1, 0, 0};           // perpendicular to twist_axis
+    double normal_half_cone = 0.5;      // swing-twist: swing about the normal (twist x plane) axis
+    double plane_half_cone = 0.5;       // swing-twist: swing about plane_axis
+    double twist_min = -0.5, twist_max = 0.5;   // swing-twist: twist; hinge: the hinge range
+    double friction_torque = 0.0;       // N m resisting motion when no motor drives it
 };
 
 // Cloth: a Jolt soft body (XPBD edge, shear and bend constraints made from the faces). Vertices
@@ -100,6 +119,23 @@ public:
     int add_glue(int a, int b, double break_force, double break_torque);
     int glue_count() const;
     std::vector<int> broken_glue() const;   // indices, in the order they broke
+
+    // Ragdolls: joints with limits, motors driving them to a target, bodies switching between
+    // kinematic (following animation) and dynamic, and no collisions between listed pairs.
+    int add_joint(const JointDesc& desc);
+    // Drives a joint toward `target`: body b's rotation relative to body a's (R_b = R_a * target),
+    // as a spring of `frequency` Hz (<= 0 turns the motor off) and damping ratio, up to max_torque N m.
+    void set_joint_motor(int joint, const std::array<double, 4>& target, double frequency, double damping,
+                         double max_torque);
+    void set_motion(int body, BodyMotion motion);   // ragdoll bodies only
+    void teleport(int body, const Vec3& position, const std::array<double, 4>& rotation);   // no velocity
+    // The bodies form one collision group in which the listed pairs (indices into `bodies`, two per
+    // pair) never collide.
+    void no_collide(const std::vector<int>& bodies, const std::vector<int>& pairs);
+    // Bodies to report contacts for; contacts() gives (body, fastest approach speed m/s) for each that
+    // something else (not of its own collision group) touched since the last call.
+    void watch_contacts(int body);
+    std::vector<std::pair<int, double>> contacts();
 
     // Closest body hit by a ray from origin along dir (any length) up to max_t. With only_body >= 0,
     // that body alone, seen from inside too (back faces count, convex shapes are hollow): a ray from

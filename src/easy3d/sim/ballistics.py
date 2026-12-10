@@ -183,6 +183,7 @@ class Gunfire:
         self.hits = []       # per impact: what the effects need (sim/gunfx.py), parallel to impacts
         self.body_objects = body_objects          # body index -> object (rigid bodies and scenery)
         self.dynamic = set()                      # body indices that respond to impulses
+        self.on_hit = None                        # callback(body) before a hit pushes it (ragdolls)
         fps = max(1, int(scene.fps))
         self.time_scale = max(1e-6, float(getattr(scene, "time_scale", 1.0)))
         self.fps, self.frame_start = fps, scene.frame_start
@@ -304,6 +305,8 @@ class Gunfire:
         down = world.raycast(tuple(a + 0.005 * b for a, b in zip(pos, n)), (0.0, 0.0, -1.0), 100.0)
         self._event(rnd, obj, material, pos, n, d, _norm(new_v) if ricochet else None, speed, ricochet,
                     through is not None, False, local, down)
+        if self.on_hit is not None:   # a ragdoll goes limp before the round pushes it
+            self.on_hit(body)
         if body in self.dynamic and push > 0:
             world.add_impulse(body, transfer, pos)
         if ricochet:

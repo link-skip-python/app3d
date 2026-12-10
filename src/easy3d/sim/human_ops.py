@@ -2,7 +2,7 @@
 core/mocap.py). Ragdoll, muscle and crowd operators live with their simulations."""
 
 from ..core import anim, events, humanoid, mocap
-from ..core.operators import BOOL, INTEGER, NUMBER, STRING, VEC3, described, operator, schema
+from ..core.operators import BOOL, INTEGER, NUMBER, STRING, VEC3, described, enum, operator, schema
 
 HUMAN = described(STRING, "Human object; default: the active object")
 BONE = described(STRING, "Bone: " + ", ".join(humanoid.BONES))
@@ -188,3 +188,70 @@ def op_mocap_bake(ctx, object=None, step=1):
         del obj.props[key]
     events.emit("object")
     return {"object": obj.name, "keys": keyed, "frames": [frames[0][0], frames[-1][0]] if frames else []}
+
+
+# -- ragdoll ---------------------------------------------------------------------------------------------
+ACTIVATE = {"START": "Start", "FRAME": "Frame", "IMPACT": "Impact"}
+
+
+@operator("human.ragdoll", "Ragdoll",
+          "Give a human a ragdoll (or change it): it follows its animation until it activates, then falls and "
+          "collides as jointed rigid parts. activate_on START (limp from the first frame), FRAME (at "
+          "activate_frame) or IMPACT (a bullet, or anything hitting it faster than 2 m/s; the default). "
+          "stiffness 0..1: muscles pulling toward the animated pose (0 limp, 0.3 stumbling, 1 nearly holds "
+          "it); damping: joint friction; mass in kg; blend_from_animation keeps the animation's momentum. It "
+          "lands on the scene's meshes, rigid bodies and Collision objects. scene.frame_set plays it.",
+          params=schema(object=HUMAN, activate_on=enum(*ACTIVATE), activate_frame=INTEGER,
+                        stiffness=described(NUMBER, "0..1 (default 0.3)"),
+                        damping=described(NUMBER, "joint friction (default 0.5)"),
+                        mass=described(NUMBER, "kg (default 75)"), blend_from_animation=BOOL))
+def op_ragdoll(ctx, object=None, activate_on=None, activate_frame=None, stiffness=None, damping=None, mass=None,
+               blend_from_animation=None):
+    from . import base
+    obj = human(ctx, object)
+    sim = base.add_simulation(obj, "ragdoll")
+    st = sim.settings
+    if activate_on is not None:
+        key = str(activate_on).upper()
+        if key not in ACTIVATE:
+            raise ValueError(f"activate_on: {', '.join(ACTIVATE)}")
+        st["activate_on"] = ACTIVATE[key]
+    if activate_frame is not None:
+        st["activate_frame"] = int(activate_frame)
+    for key, value, lo, hi in (("joint_stiffness", stiffness, 0.0, 1.0), ("joint_damping", damping, 0.0, 10.0),
+                               ("body_mass_kg", mass, 1.0, 1000.0)):
+        if value is not None:
+            st[key] = max(lo, min(hi, float(value)))
+    if blend_from_animation is not None:
+        st["blend_from_animation"] = bool(blend_from_animation)
+    events.emit("simulation")
+    return {"object": obj.name, "settings": dict(st)}
+
+
+@operator("human.ragdoll_state", "Ragdoll State",
+          "Whether a human's ragdoll has activated by the current frame (and on which frame), and where its "
+          "pelvis and head are (world).",
+          params=schema(object=HUMAN))
+def op_ragdoll_state(ctx, object=None):
+    from . import rigid
+    obj = human(ctx, object)
+    if "ragdoll" not in obj.simulations:
+        raise ValueError(f"{obj.name} has no ragdoll (human.ragdoll)")
+    state = rigid.world(ctx.scene).ragdoll_state(obj) if rigid.available() else None
+    active, since = state if state else (False, None)
+    active = active and getattr(obj, "_ragdoll_pose", None) is not None
+    m = obj.matrix_world()
+    j = humanoid.joints(obj)
+    return {"object": obj.name, "active": bool(active), "activated_frame": since if active else None,
+            "pelvis": [round(c, 4) for c in m.transform3(j["pelvis"][0])],
+            "head": [round(c, 4) for c in m.transform3(j["head"][1])]}
+
+
+@operator("human.ragdoll_remove", "Remove Ragdoll", "Take a human's ragdoll away (it only follows its animation).",
+          params=schema(object=HUMAN))
+def op_ragdoll_remove(ctx, object=None):
+    obj = human(ctx, object)
+    obj.simulations.pop("ragdoll", None)
+    obj._ragdoll_pose = None
+    events.emit("simulation")
+    return {"object": obj.name}
