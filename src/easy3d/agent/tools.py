@@ -239,8 +239,7 @@ class AgentTools:
             for p in presets.all_presets():
                 counts.setdefault(p.get("category", "Other"), []).append(p["id"])
             return text(json.dumps({c: {"count": len(ids), "examples": ids[:6]} for c, ids in counts.items()},
-                                   indent=1) + "
-Call list_presets with a category or query for details.")
+                                   indent=1) + chr(10) + "Call list_presets with a category or query for details.")
         items = [{**{k: p.get(k) for k in ("id", "name", "category", "tags", "description", "needs")},
                   **({"unavailable": why} if (why := presets.missing(p)) else {})}
                  for p in presets.search(query, category)]

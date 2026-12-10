@@ -94,6 +94,39 @@ class Preferences:
         self.undo_steps = 32
         self.autosave_minutes = 2       # 0 = off (core/autosave.py)
         self.addons_enabled: set[str] = set()
+        self.interface_mode = "PRO"     # SIMPLE: fewer editors and panels, tools labelled (ui/modes.py)
+        self.tutorial_done = False      # the first-run tutorial was finished or skipped
+
+    SAVED = ("orbit_with_rmb", "orbit_with_mmb", "invert_zoom", "ui_scale", "theme", "undo_steps",
+             "autosave_minutes", "interface_mode", "tutorial_done")
+
+    @staticmethod
+    def path():
+        import os
+        from . import files
+        return os.path.join(files.data_dir(), "preferences.json")
+
+    def load(self):
+        """Read the saved preferences (a missing or broken file keeps the defaults)."""
+        import json
+        try:
+            with open(self.path(), encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return self
+        for key in self.SAVED:
+            if key in data and isinstance(data[key], type(getattr(self, key))):
+                setattr(self, key, data[key])
+        return self
+
+    def save(self):
+        import json
+        import os
+        path = self.path()
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({k: getattr(self, k) for k in self.SAVED}, f, indent=1)
+        os.replace(tmp, path)
 
 
 class Context:

@@ -58,10 +58,23 @@ def _environment():
         lines.append(f"Native: {describe()}")
     except Exception:   # noqa: BLE001
         pass
-    commit = _git("rev-parse", "--short", "HEAD")
-    if commit:
-        lines.append(f"Commit {commit}" + (" (with local changes)" if _git("status", "--porcelain", "-uno") else ""))
+    running = _started_commit or _code_commit()
+    if running:
+        lines.append(f"Commit {running} (the code this process loaded)")
+        now = _code_commit()
+        if now and now != running:
+            lines.append(f"The checkout has since moved to {now}: restart Easy3D to run it")
     return "\n".join(lines)
+
+
+_started_commit = None
+
+
+def _code_commit():
+    commit = _git("rev-parse", "--short", "HEAD")
+    if commit and _git("status", "--porcelain", "-uno"):
+        commit += " (with local changes)"
+    return commit
 
 
 def _recent_log(n=40):
@@ -99,6 +112,8 @@ def install():
     if _installed:
         return
     _installed = True
+    global _started_commit
+    _started_commit = _code_commit()
     sys.excepthook = lambda t, e, tb: _report_exception(t, e, tb)
     threading.excepthook = lambda a: _report_exception(a.exc_type, a.exc_value, a.exc_traceback,
                                                        f"thread {a.thread.name if a.thread else '?'}")
