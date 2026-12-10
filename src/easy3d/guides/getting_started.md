@@ -22,7 +22,9 @@ Easy3D is a Blender-like 3D suite. You drive it through MCP tools. Each operator
 | Colour, roughness, metal | `material_set` |
 | Several materials on one mesh | `material_new` per material, then `material_assign` (faces + slot) |
 | Physics and VFX | `sim_add`, `sim_set` (see the settings returned by `sim_add`) |
-| Ready-made setups | `list_presets`, then `preset_apply` |
+| Ready-made setups (~300) | `list_presets` (query="gold", category="Lighting"...), then `preset_apply` |
+| Lights, camera lens, sky, render | `light_set`, `camera_set`, `world_set` (`world_hdri_search` for skies), `render_settings` |
+| Quick animation | `anim_motion` (SPIN, BOUNCE, PULSE, FLOAT, SWING, POP_IN, DROP_IN, WOBBLE...) |
 | Timing | `scene_frame_range_set`, `scene_frame_set` |
 | See the scene | `get_scene`, `screenshot`, `render_views` |
 | Animate | `anim_keyframe_insert` (channels + frame + value), `anim_keyframes_get`, `anim_interpolation_set` |
@@ -34,6 +36,8 @@ Key a value directly, without moving the object first:
 `frame=48, value=[4, 0, 0]`. Channels: `location`, `rotation` (degrees), `scale`, `visible`,
 `props.<name>` (e.g. `props.power` on lights, `props.lens` on cameras). Keys ease in and out (BEZIER)
 unless you pass `interpolation="LINEAR"` or `"CONSTANT"`. `scene_frame_set` shows any frame.
+For a ready-made move relative to where the object is: `anim.motion motion=BOUNCE amount=2
+frame_start=1 frame_end=25` (loops; `anim.clear` removes keys and loops).
 Interpolations also include EASE_IN, EASE_OUT, EASE_IN_OUT, BACK, BOUNCE and ELASTIC
 (`anim.key_set channel=location component=2 frame=1 interpolation=BOUNCE` for one key).
 `anim.modifier_add channel=rotation type=NOISE strength=0.5 scale=12` adds a handheld wobble (camera

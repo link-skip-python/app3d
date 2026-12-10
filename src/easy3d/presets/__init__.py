@@ -28,22 +28,73 @@ from ..core.scene import Object
 PRESET_DIR = os.path.dirname(__file__)
 
 
+CATEGORIES = ("Scenes", "Materials", "Lighting", "World", "Camera", "Animation", "Modeling", "Physics", "VFX",
+              "Humans", "Sound", "Render", "Editing")
+_cache = None
+
+
 def all_presets():
-    out = []
-    for fn in sorted(os.listdir(PRESET_DIR)):
-        if fn.endswith(".json"):
-            with open(os.path.join(PRESET_DIR, fn), encoding="utf-8") as f:
-                data = json.load(f)
-            data["id"] = fn[:-5]
-            out.append(data)
-    return out
+    """The JSON recipes in this folder, then the built-in library (presets/library.py)."""
+    global _cache
+    if _cache is None:
+        from . import library
+        out = []
+        for fn in sorted(os.listdir(PRESET_DIR)):
+            if fn.endswith(".json"):
+                with open(os.path.join(PRESET_DIR, fn), encoding="utf-8") as f:
+                    data = json.load(f)
+                data["id"] = fn[:-5]
+                data.setdefault("needs", [])
+                out.append(data)
+        seen = {p["id"] for p in out}
+        out += [p for p in library.recipes() if p["id"] not in seen]
+        _cache = out
+    return _cache
 
 
 def get(preset_id):
     for p in all_presets():
         if p["id"] == preset_id or p["name"] == preset_id:
             return p
-    raise ValueError(f"No preset {preset_id!r}. Available: {[p['id'] for p in all_presets()]}")
+    import difflib
+    close = difflib.get_close_matches(str(preset_id), [p["id"] for p in all_presets()], n=4, cutoff=0.6)
+    hint = f" Did you mean: {', '.join(close)}?" if close else ""
+    raise ValueError(f"No preset {preset_id!r}.{hint} (list_presets lists them)")
+
+
+def missing(p, scene=None):
+    """Why a preset cannot run here ('' when it can): a library HDRI that is not installed; and, given
+    a scene, no active object or no camera for presets that work on one."""
+    for need in p.get("needs", []):
+        if need.startswith("hdri:"):
+            from ..core import settings_ops
+            if not any(e["id"] == need[5:] for e in settings_ops.hdris()):
+                return f"the HDRI '{need[5:]}' is not installed"
+        elif need == "native":
+            from ..core.native import HAS_NATIVE
+            if not HAS_NATIVE:
+                return "it needs the compiled core (pip install -e . builds it)"
+        elif scene is not None and need == "object" and scene.active is None:
+            return "it works on the active object: select one first"
+        elif scene is not None and need == "camera" and not any(o.type == "CAMERA" for o in scene.objects):
+            return "it works on the scene camera: add a camera first"
+    return ""
+
+
+def search(query="", category=None, limit=None):
+    """Presets whose name, id, category, tags or description contain every word of `query`."""
+    words = str(query or "").lower().split()
+    out = []
+    for p in all_presets():
+        if category and p.get("category", "").lower() != str(category).lower():
+            continue
+        hay = " ".join([p["id"], p.get("name", ""), p.get("category", ""), *p.get("tags", []),
+                        p.get("description", "")]).lower()
+        if all(w in hay for w in words):
+            out.append(p)
+            if limit and len(out) >= limit:
+                break
+    return out
 
 
 def _substitute(value, created):
@@ -64,6 +115,9 @@ def _substitute(value, created):
                     params=schema(["preset"], preset=STRING))
 def apply(ctx, preset):
     p = get(preset)
+    why = missing(p, ctx.scene)
+    if why:
+        raise ValueError(f"Preset '{p['name']}' cannot run: {why}")
     created = []
     for i, step in enumerate(p["steps"]):
         args = _substitute(step.get("args", {}), created)

@@ -204,3 +204,97 @@ def keyframe_jump(ctx, next=True):
         return cur
     s.set_frame(int(round(target)))
     return s.frame_current
+
+
+# -- ready-made motions ----------------------------------------------------------------------------
+MOTIONS = ("SPIN", "BOUNCE", "PULSE", "FLOAT", "SWING", "FLIP", "POP_IN", "POP_OUT", "SLIDE_IN", "DROP_IN",
+           "WOBBLE", "JITTER")
+
+
+def _motion(obj, motion, f0, f1, amount, loop):
+    loc, rot, scl = (anim.get_value(obj, p) for p in ("location", "rotation", "scale"))
+    mid = (f0 + f1) / 2.0
+
+    def key(path, frame, value, interp):
+        anim.insert(obj, path, frame, list(value), interp)
+
+    def add(v, i, d):
+        v = list(v)
+        v[i] += d
+        return v
+
+    looped = []
+    if motion == "SPIN":
+        key("rotation", f0, rot, "LINEAR")
+        key("rotation", f1, add(rot, 2, 360.0 * amount), "LINEAR")
+        looped.append("rotation")
+    elif motion == "BOUNCE":
+        key("location", f0, loc, "EASE_OUT")
+        key("location", mid, add(loc, 2, 1.0 * amount), "EASE_IN")
+        key("location", f1, loc, "EASE_OUT")
+        looped.append("location")
+    elif motion == "PULSE":
+        k = 1.0 + 0.2 * amount
+        key("scale", f0, scl, "EASE_IN_OUT")
+        key("scale", mid, [c * k for c in scl], "EASE_IN_OUT")
+        key("scale", f1, scl, "EASE_IN_OUT")
+        looped.append("scale")
+    elif motion == "FLOAT":
+        key("location", f0, loc, "EASE_IN_OUT")
+        key("location", mid, add(loc, 2, 0.15 * amount), "EASE_IN_OUT")
+        key("location", f1, loc, "EASE_IN_OUT")
+        looped.append("location")
+    elif motion == "SWING":
+        q1, q3 = f0 + (f1 - f0) / 4.0, f0 + 3 * (f1 - f0) / 4.0
+        key("rotation", f0, rot, "EASE_IN_OUT")
+        key("rotation", q1, add(rot, 1, 20.0 * amount), "EASE_IN_OUT")
+        key("rotation", q3, add(rot, 1, -20.0 * amount), "EASE_IN_OUT")
+        key("rotation", f1, rot, "EASE_IN_OUT")
+        looped.append("rotation")
+    elif motion == "FLIP":
+        key("rotation", f0, rot, "EASE_IN_OUT")
+        key("rotation", f1, add(rot, 0, 360.0 * amount), "EASE_IN_OUT")
+    elif motion == "POP_IN":
+        key("scale", f0, [0.0, 0.0, 0.0], "BACK")
+        key("scale", f1, scl, "BEZIER")
+    elif motion == "POP_OUT":
+        key("scale", f0, scl, "EASE_IN")
+        key("scale", f1, [0.0, 0.0, 0.0], "CONSTANT")
+    elif motion == "SLIDE_IN":
+        key("location", f0, add(loc, 0, -5.0 * amount), "EASE_OUT")
+        key("location", f1, loc, "BEZIER")
+    elif motion == "DROP_IN":
+        key("location", f0, add(loc, 2, 3.0 * amount), "BOUNCE")
+        key("location", f1, loc, "BEZIER")
+    elif motion == "WOBBLE":
+        anim.insert(obj, "rotation", f0)
+        anim.add_modifier(obj, "rotation", "NOISE", strength=6.0 * amount, scale=12.0, seed=1)
+    elif motion == "JITTER":
+        anim.insert(obj, "location", f0)
+        anim.add_modifier(obj, "location", "NOISE", strength=0.04 * amount, scale=2.0, seed=1)
+    if loop:
+        for path in looped:
+            anim.remove_modifiers(obj, path, "CYCLES")
+            anim.add_modifier(obj, path, "CYCLES")
+
+
+@operator("anim.motion", "Add Motion",
+          "Give objects a ready-made motion, relative to where they are now: SPIN (turns about Z), BOUNCE (up and "
+          "back down), PULSE (grows and shrinks), FLOAT (hovers), SWING (pendulum), FLIP (somersault), POP_IN / "
+          "POP_OUT (scale from / to nothing), SLIDE_IN (from the left), DROP_IN (falls in and bounces), WOBBLE / "
+          "JITTER (random rotation / position noise). frame_start / frame_end give one cycle (default the next "
+          "48 frames); amount scales it (turns, metres...); loop repeats it forever.",
+          params=schema(["motion"], motion=enum(*MOTIONS), names=NAMES, frame_start=NUMBER, frame_end=NUMBER,
+                        amount=NUMBER, loop=described(BOOL, "Repeat forever (default true for SPIN, BOUNCE, PULSE, "
+                                                            "FLOAT, SWING)")))
+def motion(ctx, motion, names=None, frame_start=None, frame_end=None, amount=1.0, loop=None):
+    objs = _objects(ctx, names)
+    f0 = float(ctx.scene.frame_current if frame_start is None else frame_start)
+    f1 = float(f0 + 48 if frame_end is None else frame_end)
+    if f1 <= f0:
+        raise ValueError("frame_end must come after frame_start")
+    loop = motion in ("SPIN", "BOUNCE", "PULSE", "FLOAT", "SWING") if loop is None else bool(loop)
+    for o in objs:
+        _motion(o, motion, f0, f1, float(amount), loop)
+    _refresh(ctx, objs)
+    return {"motion": motion, "objects": [o.name for o in objs], "frames": [f0, f1], "loop": loop}

@@ -331,7 +331,9 @@ def test_render_video_window_writes_a_video_with_sound(ctx, win, tmp_path):
         QApplication.processEvents()
     assert not w.running
     info = video.read_avi(path)
-    assert info["frames"] == 6 and info["width"] == 64 and info["audio_bytes"] == int(6 / 24 * 48000) * 4
+    from easy3d.audio import scene_audio
+    sound = int(6 / 24 * 48000) * 4 if scene_audio.available() else 0   # no native core: no soundtrack
+    assert info["frames"] == 6 and info["width"] == 64 and info["audio_bytes"] == sound
     w.close()
 
 

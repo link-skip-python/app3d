@@ -113,8 +113,13 @@ class AgentTools:
                                       "depth", "normal", "albedo", "id", "material"]},
                                       "description": "Which passes to return."}}},
                               self._render_passes),
-            "list_presets": ("List preset recipes (id, name, category, tags, description). Apply with preset_apply.",
-                             EMPTY_SCHEMA, self._list_presets),
+            "list_presets": ("List preset recipes (id, name, category, tags, description; ~300). Filter with "
+                             "query (words, e.g. 'gold', 'sunset sky', 'crowd') and / or category (Scenes, "
+                             "Materials, Lighting, World, Camera, Animation, Modeling, Physics, VFX, Humans, Sound, "
+                             "Render, Editing); without either, one line per category. Apply with preset_apply. "
+                             "'needs' says what a preset works on: the active object, the camera, an HDRI.",
+                             operators.schema(query=operators.STRING, category=operators.STRING),
+                             self._list_presets),
             "list_guides": ("List how-to guides for using Easy3D.", EMPTY_SCHEMA, self._list_guides),
             "read_guide": ("Read a guide by id (see list_guides). Start with 'getting_started'.",
                            operators.schema(["guide"], guide=operators.STRING), self._read_guide),
@@ -227,9 +232,18 @@ class AgentTools:
             vp.update()
         return {"content": content, "isError": False}
 
-    def _list_presets(self, _args):
-        items = [{k: p.get(k) for k in ("id", "name", "category", "tags", "description")}
-                 for p in presets.all_presets()]
+    def _list_presets(self, args):
+        query, category = (args or {}).get("query"), (args or {}).get("category")
+        if not query and not category:
+            counts = {}
+            for p in presets.all_presets():
+                counts.setdefault(p.get("category", "Other"), []).append(p["id"])
+            return text(json.dumps({c: {"count": len(ids), "examples": ids[:6]} for c, ids in counts.items()},
+                                   indent=1) + "
+Call list_presets with a category or query for details.")
+        items = [{**{k: p.get(k) for k in ("id", "name", "category", "tags", "description", "needs")},
+                  **({"unavailable": why} if (why := presets.missing(p)) else {})}
+                 for p in presets.search(query, category)]
         return text(json.dumps(items, indent=1))
 
     def _list_guides(self, _args):

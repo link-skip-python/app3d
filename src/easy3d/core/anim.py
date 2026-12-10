@@ -403,12 +403,15 @@ def delete(obj, path, frame):
 
 
 def clear(obj, path=None):
+    """Remove the keys (and the F-curve modifiers) of one channel or of all."""
     data = _editable(obj)
     if path is None:
         data = {}
     else:
         data.pop(path, None)
     _store(obj, data)
+    if obj.props.get(MODS):
+        remove_modifiers(obj, path)
 
 
 def set_interpolation(obj, interpolation, path=None, frames=None):
