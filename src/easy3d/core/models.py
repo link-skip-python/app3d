@@ -321,7 +321,11 @@ def _signature(obj):
 
 
 def display_parts(obj):
-    """Cached parts for an object (rebuilt when its type or model props change)."""
+    """Cached parts for an object (rebuilt when its type or model props change). Humans are
+    skinned to their current pose (core/humanoid.py)."""
+    if obj.type == "HUMAN":
+        from . import humanoid
+        return humanoid.display_parts(obj)
     sig = _signature(obj)
     cache = getattr(obj, "_display_cache", None)
     if cache is None or cache[0] != sig:

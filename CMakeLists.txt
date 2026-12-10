@@ -109,6 +109,7 @@ add_library(easy3d_engine STATIC
     cpp/src/render_engine.cpp
     cpp/src/sculpt.cpp
     cpp/src/smoke.cpp
+    cpp/src/human.cpp
     cpp/src/synth.cpp
     cpp/src/vk/vk_viewport.cpp)
 add_dependencies(easy3d_engine easy3d_shaders)

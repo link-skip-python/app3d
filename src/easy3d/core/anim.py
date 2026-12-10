@@ -9,7 +9,8 @@ it like any other prop)::
      "props.power": [[[1, 1000.0, "BEZIER"], [24, 50.0, "BEZIER"]]]}
 
 Channel paths: ``location`` / ``rotation`` (Euler degrees) / ``scale`` (3 components each),
-``visible`` (stepped) and ``props.<key>`` for numbers or colour tuples (light power, camera lens...).
+``visible`` (stepped), ``props.<key>`` for numbers or colour tuples (light power, camera lens...)
+and, on humans, ``pose.<bone>`` (the bone's Euler rotation, core/humanoid.py).
 A key's interpolation covers the segment to the next key: BEZIER (auto-clamped handles, never
 overshooting between keys), LINEAR or CONSTANT. Before the first and after the last key the curve
 holds its end value.
@@ -38,6 +39,8 @@ def get_value(obj, path):
         return [v.x, v.y, v.z]
     if path == "visible":
         return [1.0 if obj.visible else 0.0]
+    if path.startswith("pose."):
+        return list(_pose_value(obj, path[5:]))
     if path.startswith("props."):
         key = path[6:]
         if key not in obj.props:
@@ -46,7 +49,18 @@ def get_value(obj, path):
         if isinstance(v, bool) or not isinstance(v, (int, float, tuple, list, Vec3)):
             raise ValueError(f"{obj.name}.{key} is not a number or a colour; it cannot be animated")
         return [float(x) for x in v] if isinstance(v, (tuple, list, Vec3)) else [float(v)]
-    raise ValueError(f"Unknown channel {path!r}: location, rotation, scale, visible or props.<name>")
+    raise ValueError(f"Unknown channel {path!r}: location, rotation, scale, visible, props.<name> or "
+                     "pose.<bone> (humans)")
+
+
+def _pose_value(obj, bone):
+    """A human bone's pose rotation (Euler degrees, core/humanoid.py)."""
+    from . import humanoid
+    if obj.type != "HUMAN":
+        raise ValueError(f"{obj.name} is not a human; pose.<bone> channels need one")
+    if bone not in humanoid.INDEX:
+        raise ValueError(f"Unknown bone {bone!r}: {', '.join(humanoid.BONES)}")
+    return [float(v) for v in (obj.props.get("pose") or {}).get(bone, (0.0, 0.0, 0.0))]
 
 
 def set_value(obj, path, values):
@@ -54,6 +68,12 @@ def set_value(obj, path, values):
         setattr(obj, path, Vec3(*values[:3]))
     elif path == "visible":
         obj.visible = values[0] >= 0.5
+    elif path.startswith("pose."):
+        bone = path[5:]
+        _pose_value(obj, bone)
+        pose = dict(obj.props.get("pose") or {})
+        pose[bone] = [float(v) for v in values[:3]]
+        obj.props["pose"] = pose
     elif path.startswith("props."):
         key = path[6:]
         old = obj.props.get(key)

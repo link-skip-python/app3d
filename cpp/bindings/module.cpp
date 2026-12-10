@@ -11,6 +11,7 @@
 
 #include "easy3d/denoise.hpp"
 #include "easy3d/flip.hpp"
+#include "easy3d/human.hpp"
 #include "easy3d/geometry.hpp"
 #include "easy3d/ktx2.hpp"
 #include "easy3d/vdb.hpp"
@@ -546,6 +547,16 @@ PYBIND11_MODULE(_core, m) {
             return out;
         },
         py::arg("path"), "Grids of an OpenVDB file: [{name, type, readable}].");
+    m.def(
+        "skin",
+        [](const std::vector<double>& rest, const std::vector<int>& bones, const std::vector<double>& weights,
+           int influences, const std::vector<double>& mats) {
+            py::gil_scoped_release release;
+            return skin_lbs(rest, bones, weights, influences, mats);
+        },
+        py::arg("rest"), py::arg("bones"), py::arg("weights"), py::arg("influences"), py::arg("mats"),
+        "Linear blend skinning: flat xyz rest vertices, `influences` bone indices and weights per vertex, a "
+        "row-major 3x4 matrix per bone. Returns flat posed xyz.");
     py::class_<LiquidSettings>(m, "LiquidSettings", "Liquid (FLIP) solver settings (see flip.hpp).")
         .def_readwrite("gravity", &LiquidSettings::gravity)
         .def_readwrite("flip_ratio", &LiquidSettings::flip_ratio)
