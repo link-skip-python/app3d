@@ -266,3 +266,40 @@ TEST_CASE("VDB: OpenVDB sample files", "[vdb][assets]") {
     }
     CHECK(vdb_grids((dir / "explosion.vdb").string()).size() == 3);
 }
+
+TEST_CASE("Splatted puffs: soft balls in world space, noise, the resolution cap", "[vdb]") {
+    // two puffs 0.5 m apart, radius 0.2, 5 cm voxels
+    const std::vector<double> puffs = {0.0, 0.0, 1.0, 0.2, 10.0, 0.5, 0.0, 1.0, 0.2, 10.0};
+    VdbVolume v = splat_puffs(puffs, 0.05, 0.0);
+    REQUIRE(v.values.size() == size_t(v.nx) * v.ny * v.nz);
+    const auto& m = v.index_to_world;
+    auto at = [&](double x, double y, double z) {   // nearest voxel to a world point
+        const int i = int(std::lround((x - m[3]) / m[0])), j = int(std::lround((y - m[7]) / m[5])),
+                  k = int(std::lround((z - m[11]) / m[10]));
+        REQUIRE((i >= 0 && i < v.nx && j >= 0 && j < v.ny && k >= 0 && k < v.nz));
+        return v.values[(size_t(k) * v.ny + j) * v.nx + i];
+    };
+    CHECK(m[0] == Approx(0.05));
+    CHECK(v.nx > v.ny);                                  // longer along x
+    CHECK(at(0.0, 0.0, 1.0) == Approx(10.0f).epsilon(0.05));
+    CHECK(at(0.5, 0.0, 1.0) == Approx(10.0f).epsilon(0.05));
+    CHECK(at(0.25, 0.0, 1.0) == 0.0f);                    // the gap between them is clear
+    CHECK(at(0.1, 0.0, 1.0) < at(0.05, 0.0, 1.0));        // falls off from the middle
+    CHECK(v.max_value == Approx(10.0f).epsilon(0.05));
+
+    VdbVolume n = splat_puffs(puffs, 0.05, 1.0, 7);       // noise changes values, not the block
+    CHECK(n.nx == v.nx);
+    CHECK(n.values != v.values);
+    CHECK(splat_puffs(puffs, 0.05, 1.0, 7).values == n.values);   // and is repeatable
+
+    VdbVolume c = splat_puffs({0, 0, 0, 5.0, 1.0}, 0.01, 0.0, 0, 32);   // 10 m across at 1 cm: capped
+    CHECK(std::max({c.nx, c.ny, c.nz}) <= 32);
+    CHECK(c.max_value > 0.5f);
+
+    // a puff far smaller than the voxels still lands in some, with its mass kept
+    VdbVolume s = splat_puffs({0, 0, 0, 0.1, 1.0, 3.0, 0, 0, 0.002, 1000.0}, 0.05, 0.0);
+    double mass = 0.0;
+    for (float x : s.values) mass += x;
+    const double big = 0.1 * 0.1 * 0.1 * 4.0 / 3.0 * 3.14159265 * 1.0 * 8.0 / 35.0;   // the large one's
+    CHECK(mass * 0.05 * 0.05 * 0.05 > big);
+}

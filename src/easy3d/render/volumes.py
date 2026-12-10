@@ -4,6 +4,10 @@ tracer's grid array.
 Materials refer to grids as ``"path/file.vdb#density"`` (no ``#``: the first float grid), set on a
 Principled Volume node as ``density_grid`` / ``emission_grid``. The grid's box is in its index space,
 which is the object space of the mesh the importer makes (the object's transform is the file's).
+
+Procedural grids (``put``: dust and smoke from sim/gunfx.py) are blocks made in memory, referred to
+as ``"proc:<name>@<version>"``; each ``put`` of a name makes a new version, and uploading a version
+frees the slot of the one before.
 """
 
 import os
@@ -17,6 +21,24 @@ MAX_RESOLUTION = 256      # per axis on the GPU (R16F: 32 MB at most per grid)
 _grids = {}               # (abs path, mtime, grid name) -> Grid
 _free = []
 _next = 0
+_procedural = {}          # name -> (version, data dict in core.read_vdb's form)
+PROC = "proc:"
+
+
+def put(name, data):
+    """Store a procedural grid (core.splat_puffs / read_vdb form); returns its reference."""
+    version = _procedural.get(name, (0, None))[0] + 1
+    _procedural[name] = (version, data)
+    return f"{PROC}{name}@{version}"
+
+
+def procedural(ref):
+    """The data of a procedural reference, or None (unknown, or replaced by a newer version)."""
+    name, _, ver = ref[len(PROC):].rpartition("@")
+    entry = _procedural.get(name)
+    if entry is None or str(entry[0]) != ver:
+        return None
+    return entry[1]
 
 
 class Grid:
@@ -74,7 +96,8 @@ def read(ref, max_resolution=MAX_RESOLUTION):
 def slot(ref, like=None):
     """Grid for a reference, uploaded on first use; None when it cannot be loaded or there is no
     path-tracing GPU. `like` (a Grid): resample onto its block, so both share one box."""
-    global _next
+    if ref.startswith(PROC):
+        return _proc_slot(ref)
     f, g = split(ref)
     full = resolve(f)
     if not full or not os.path.isfile(full):
@@ -90,13 +113,8 @@ def slot(ref, like=None):
     except (RuntimeError, ValueError) as exc:
         log.warn(f"Volume grid {ref}: {exc}")
         return None
-    if _free:
-        s = _free.pop()
-    elif _next < vp.max_grids:
-        s = _next
-        _next += 1
-    else:
-        log.warn(f"Volume grid {ref}: all {vp.max_grids} grid slots are in use")
+    s = _take_slot(vp, ref)
+    if s is None:
         return None
     vp.set_volume_grid(s, data["nx"], data["ny"], data["nz"], data["values"])
     grid = Grid(s, data)
@@ -106,10 +124,45 @@ def slot(ref, like=None):
     return grid
 
 
+def _take_slot(vp, ref):
+    global _next
+    if _free:
+        return _free.pop()
+    if _next < vp.max_grids:
+        _next += 1
+        return _next - 1
+    log.warn(f"Volume grid {ref}: all {vp.max_grids} grid slots are in use")
+    return None
+
+
+def _proc_slot(ref):
+    key = (ref, 0, "", None)
+    if key in _grids:
+        return _grids[key]
+    data = procedural(ref)
+    vp = device.get()
+    if data is None or vp is None or not device.ray_tracing():
+        return None
+    name = ref[len(PROC):].rpartition("@")[0]
+    for old in [k for k in _grids if k[0].startswith(f"{PROC}{name}@")]:   # older versions of it
+        vp.remove_volume_grid(_grids[old].slot)
+        _free.append(_grids.pop(old).slot)
+    s = _take_slot(vp, ref)
+    if s is None:
+        return None
+    vp.set_volume_grid(s, data["nx"], data["ny"], data["nz"], data["values"])
+    grid = Grid(s, data)
+    _grids[key] = grid
+    return grid
+
+
 def release_unused(used_refs):
     """Free the slots of grids no material refers to any more."""
     keep = set()
     for ref in used_refs:
+        if ref.startswith(PROC):
+            keep.add((ref, ""))
+            continue
         f, g = split(ref)
         full = resolve(f)
         if full:
@@ -128,4 +181,4 @@ def forget():
     global _next
     _grids.clear()
     _free.clear()
-    _next = 0
+    _next = 0   # procedural data stays: it uploads again on next use

@@ -103,7 +103,7 @@ class GpuRenderer:
         ctx, scene = viewport.ctx, viewport.ctx.scene
         items, live, self._objects = [], set(), []
         for obj in scene.objects:
-            if not obj.visible:
+            if not obj.visible or obj.props.get("render_only"):   # e.g. gunshot dust: a volume's box
                 continue
             mesh = obj.data
             raw = obj is scene.active and ctx.mode in ("EDIT", "VERTEX_PAINT", "WEIGHT_PAINT", "TEXTURE_PAINT")

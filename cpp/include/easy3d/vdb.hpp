@@ -39,6 +39,14 @@ VdbVolume read_vdb(const std::string& path, const std::string& grid = "", int ma
 // the density grid's block, so one box serves both on the GPU).
 VdbVolume read_vdb_like(const std::string& path, const std::string& grid, const VdbVolume& like);
 
+// Procedural volume (dust, smoke): puffs = x, y, z, radius, density per puff, each a soft ball
+// (density at its middle, smoothly 0 at its radius), multiplied by fractal value noise of feature
+// size `noise_scale` metres (noise 0 = smooth balls, 1 = billowy), in a dense block of `voxel`-metre
+// voxels around them (coarser if an axis would exceed max_resolution). index_to_world maps voxels
+// (index_min = 0) to world space.
+VdbVolume splat_puffs(const std::vector<double>& puffs, double voxel, double noise = 0.5, uint32_t seed = 0,
+                      int max_resolution = 96, double noise_scale = 0.05);
+
 // Exposed for tests.
 std::vector<uint8_t> blosc_decompress(const uint8_t* src, size_t size);
 size_t lz4_decompress_block(const uint8_t* src, size_t src_size, uint8_t* dst, size_t dst_size);

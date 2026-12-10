@@ -85,6 +85,9 @@ along its +X at `fire_frame` (`rounds`, `fire_rate`, `spread_deg`, `muzzle_veloc
 and slow down, push rigid bodies, shatter fractured walls, stop in other meshes and ricochet off
 shallow surfaces. Bullets are far too fast to see at real speed: `scene.physics_set time_scale=0.001`
 puts the whole physics world in slow motion. `ballistics.impacts` lists every hit.
+Guns come with effects: a muzzle flash with its light, sparks, debris, dust and smoke, and bullet
+holes. Change or switch them off with `ballistics.effects` (e.g. `muzzle_flash=false`,
+`debris_color=[...]`). Dust and smoke are volumes, so they show in renders, not in Solid shading.
 
 ## Things to know
 - Tools whose description says **NOT IMPLEMENTED YET** are placeholders. They only log a message.

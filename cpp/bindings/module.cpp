@@ -506,6 +506,32 @@ PYBIND11_MODULE(_core, m) {
         },
         py::arg("path"), "Grids of an OpenVDB file: [{name, type, readable}].");
     m.def(
+        "splat_puffs",
+        [](const std::vector<double>& puffs, double voxel, double noise, uint32_t seed, int max_resolution,
+           double noise_scale) {
+            VdbVolume v;
+            {
+                py::gil_scoped_release release;
+                v = splat_puffs(puffs, voxel, noise, seed, max_resolution, noise_scale);
+            }
+            py::dict d;
+            d["name"] = v.name;
+            d["nx"] = v.nx;
+            d["ny"] = v.ny;
+            d["nz"] = v.nz;
+            d["index_min"] = py::make_tuple(v.index_min[0], v.index_min[1], v.index_min[2]);
+            d["index_max"] = py::make_tuple(v.index_max[0], v.index_max[1], v.index_max[2]);
+            d["step"] = v.step;
+            d["index_to_world"] = std::vector<double>(v.index_to_world.begin(), v.index_to_world.end());
+            d["max_value"] = v.max_value;
+            d["values"] = py::bytes(reinterpret_cast<const char*>(v.values.data()), v.values.size() * sizeof(float));
+            return d;
+        },
+        py::arg("puffs"), py::arg("voxel"), py::arg("noise") = 0.5, py::arg("seed") = 0,
+        py::arg("max_resolution") = 96, py::arg("noise_scale") = 0.05,
+        "Soft puffs (flat x, y, z, radius, density per puff) splatted into a dense block with fractal noise, in "
+        "read_vdb's form: {name, nx, ny, nz, index_min, index_max, step, index_to_world, max_value, values}.");
+    m.def(
         "read_vdb",
         [](const std::string& path, const std::string& grid, int max_resolution, const py::object& like) {
             VdbVolume v, box;

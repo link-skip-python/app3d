@@ -128,6 +128,8 @@ class Gunfire:
 
     def __init__(self, scene, guns, body_objects):
         self.rounds, self.impacts = [], []
+        self.shots = []      # per fired round: gun, round, time, muzzle position, direction (effects)
+        self.hits = []       # per impact: what the effects need (sim/gunfx.py), parallel to impacts
         self.body_objects = body_objects          # body index -> object (rigid bodies and scenery)
         self.dynamic = set()                      # body indices that respond to impulses
         fps = max(1, int(scene.fps))
@@ -171,12 +173,14 @@ class Gunfire:
         rnd.vel = tuple(c * speed for c in d)
         rnd.dir = tuple(d)
         rnd.state = FLYING
+        self.shots.append({"gun": rnd.gun, "round": rnd.index, "time": rnd.t_fire, "position": rnd.pos,
+                           "direction": rnd.dir})
 
     def advance(self, world, scene, t, dt):
         """Fly every round from physics time t to t + dt (before the world steps over that time)."""
         self._t_end = t + dt
         for rnd in self.rounds:
-            if rnd.state == UNFIRED and rnd.t_fire < t + dt:
+            if rnd.state == UNFIRED and rnd.t_fire <= t + dt + 1e-12:
                 self._fire(rnd, scene)
                 self._fly(rnd, world, max(0.0, t + dt - max(rnd.t_fire, t)))
             elif rnd.state == FLYING:
@@ -233,10 +237,23 @@ class Gunfire:
         else:
             new_v = None
             transfer = tuple(rnd.mass * c * push for c in v)
+        local = None
+        if body in self.dynamic:   # where on the body (its own space), for holes that ride along
+            tr = world.transforms()
+            bp, bq = tuple(tr[7 * body:7 * body + 3]), tuple(tr[7 * body + 3:7 * body + 7])
+            iq = _inv(bq)
+            local = (_rot(iq, tuple(a - b for a, b in zip(pos, bp))), _rot(iq, n), _rot(iq, d))
+        down = world.raycast(tuple(a + 0.005 * b for a, b in zip(pos, n)), (0.0, 0.0, -1.0), 100.0)
+        self.hits.append({
+            "time": self._now, "gun": rnd.gun, "round": rnd.index, "hit": rnd.hits, "object": obj,
+            "position": pos, "normal": n, "incoming": d, "outgoing": _norm(new_v) if ricochet else None,
+            "speed": speed, "energy": 0.5 * rnd.mass * speed * speed, "ricochet": ricochet, "local": local,
+            "floor": float(down["position"][2]) if down is not None else pos[2] - 100.0,
+        })
         if body in self.dynamic and push > 0:
             world.add_impulse(body, transfer, pos)
         self.impacts.append({
-            "frame": round(self.frame_at(self._now), 4), "gun": rnd.gun.name, "round": rnd.index,
+            "frame": round(self.frame_at(self._now), 4), "time": round(self._now, 7), "gun": rnd.gun.name, "round": rnd.index,
             "object": obj.name if obj is not None else None, "position": tuple(round(c, 5) for c in pos),
             "normal": tuple(round(c, 5) for c in n), "speed": round(speed, 2),
             "energy": round(0.5 * rnd.mass * speed * speed, 2), "ricochet": ricochet,

@@ -146,8 +146,10 @@ def op_physics_set(ctx, gravity=None, time_scale=None):
                         caliber_mm=NUMBER, projectile_mass_g=NUMBER, spread_deg=NUMBER,
                         impulse_scale=described(NUMBER, "x the bullet's momentum on what it hits (1 = real)"),
                         ricochet_angle=described(NUMBER, "degrees; flatter hits glance off"),
-                        muzzle_offset=described(VEC3, "muzzle in the object's space; default: front of the mesh")))
-def op_gun_add(ctx, object=None, aim_at=None, **settings):
+                        muzzle_offset=described(VEC3, "muzzle in the object's space; default: front of the mesh"),
+                        effects=described(BOOL, "add the muzzle flash and impact effects (default true; see "
+                                                "ballistics.effects)")))
+def op_gun_add(ctx, object=None, aim_at=None, effects=True, **settings):
     from . import ballistics
     from ..core.mathutils import Vec3
     from ..core.scene import Object
@@ -188,11 +190,69 @@ def op_gun_add(ctx, object=None, aim_at=None, **settings):
         o.props.update(bullet_of=gun.name, round=i)
         o.visible = False
         ctx.scene.link(o, select=False)
+    fx = _add_effects(ctx, gun) if effects else {}
     rigid.world(ctx.scene).invalidate()
     events.emit("scene")
-    return {"gun": gun.name, "rotation": list(gun.rotation), "rounds": rounds,
+    return {"gun": gun.name, "rotation": list(gun.rotation), "rounds": rounds, "effects": sorted(o.name for o in fx.values()),
             "bullets": [o.name for o in sorted(ballistics.bullets_of(ctx.scene, gun).values(), key=lambda b: b.name)],
             "settings": {k: v for k, v in sim.settings.items()}}
+
+
+def _add_effects(ctx, gun, muzzle_flash=True, impacts=True, flash=None, impact=None):
+    from . import gunfx
+    if muzzle_flash:
+        sim = base.add_simulation(gun, "muzzle_flash")
+        sim.settings.update({k: v for k, v in (flash or {}).items() if v is not None})
+    if impacts:
+        sim = base.add_simulation(gun, "impact_effects")
+        sim.settings.update({k: v for k, v in (impact or {}).items() if v is not None})
+    return gunfx.make_objects(ctx.scene, gun)
+
+
+@operator("ballistics.effects", "Gun Effects",
+          "Give a gun (ballistics.add) its effects, or change them: a muzzle flash (emissive petals, a point light, "
+          "powder sparks, smoke) and, where its rounds hit, sparks (more on ricochets), debris chips that fall to the "
+          "floor, dust puffs and bullet holes (scrapes for ricochets) that ride along on rigid bodies. They follow "
+          "physics time, so they play in slow motion too. Makes <gun>_flash, _flash_light, _sparks, _debris, _dust, "
+          "_smoke and _holes (dust and smoke are volumes: they show in the path tracer, not in Solid shading).",
+          params=schema(object=OBJ, muzzle_flash=BOOL, impacts=BOOL,
+                        flash_intensity=described(NUMBER, "brightness (default 50): the light gets 200 W per unit"),
+                        flash_color=VEC3, smoke_amount=NUMBER,
+                        muzzle_sparks=INTEGER, impact_sparks=INTEGER, debris_count=INTEGER,
+                        debris_color=VEC3, dust_amount=NUMBER, bullet_holes=BOOL))
+def op_gun_effects(ctx, object=None, muzzle_flash=True, impacts=True, flash_intensity=None, flash_color=None,
+                   smoke_amount=None, muzzle_sparks=None, impact_sparks=None, debris_count=None, debris_color=None,
+                   dust_amount=None, bullet_holes=None):
+    gun = ctx.scene.active if object is None else next((o for o in ctx.scene.objects if o.name == object), None)
+    if gun is None or "ballistics" not in gun.simulations:
+        raise ValueError(f"{object or 'The active object'} is not a gun (use ballistics.add first)")
+    col = (lambda c: tuple(float(x) for x in c[:3]) if c is not None else None)
+    fx = _add_effects(ctx, gun, muzzle_flash, impacts,
+                      flash=dict(flash_intensity=flash_intensity, flash_color=col(flash_color),
+                                 smoke_amount=smoke_amount, spark_count=muzzle_sparks),
+                      impact=dict(spark_count=impact_sparks, debris_count=debris_count, debris_color=col(debris_color),
+                                  dust_amount=dust_amount, bullet_holes=bullet_holes))
+    from . import gunfx
+    for role in [r for r in gunfx.ROLES if r in fx]:   # switched off: remove those objects
+        if role in ("flash", "flash_light", "smoke"):
+            off = not muzzle_flash
+        else:
+            off = not impacts
+        if off:
+            ctx.scene.unlink(fx.pop(role))
+    if not muzzle_flash:
+        base.remove_simulation(gun, "muzzle_flash")
+    if not impacts:
+        base.remove_simulation(gun, "impact_effects")
+    gunfx.sync_materials(fx, gun.simulations.get("muzzle_flash") and gun.simulations["muzzle_flash"].settings,
+                         gun.simulations.get("impact_effects") and gun.simulations["impact_effects"].settings)
+    w = rigid.world(ctx.scene)
+    if w.gunfire is not None:
+        gunfx.place(ctx.scene, w.gunfire, ctx.scene.frame_current)
+    events.emit("scene")
+    return {"gun": gun.name, "effects": sorted(o.name for o in fx.values()),
+            "muzzle_flash": dict(gun.simulations["muzzle_flash"].settings) if muzzle_flash else None,
+            "impact_effects": dict(gun.simulations["impact_effects"].settings) if impacts else None}
 
 
 @operator("ballistics.impacts", "List Impacts",

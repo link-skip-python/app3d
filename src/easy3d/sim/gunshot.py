@@ -2,7 +2,8 @@
 
     Ballistics  -> trajectory + impact events (frame, position, normal, energy): sim/ballistics.py
     Fracture    -> pre-fracture with rigidbody.fracture (sim/fracture.py); rounds wake the pieces
-    MuzzleFlash -> TODO: flash light + a Fire+Smoke flow for N frames
+    MuzzleFlash   -> flash petals, a point light, powder sparks and smoke at the muzzle: sim/gunfx.py
+    ImpactEffects -> sparks, debris, dust and bullet holes at every hit: sim/gunfx.py
     TODO: impact events trigger the Sound maker (audio.synth.SfxSynth.from_sim_event)
 """
 
@@ -59,16 +60,49 @@ class Fracture(Simulation):
     ]
 
 
+class _GunEffect(Simulation):
+    """Effects are evaluated from the gun's rounds as the rigid world steps: baking bakes that world."""
+    native_solver = "PhysicsWorld"
+
+    def bake(self, scene):
+        from . import rigid
+        if rigid.available():
+            rigid.world(scene).bake(scene)
+
+    def free_bake(self):
+        self.cache.clear()
+        self.baked = False
+
+
 @register
-class MuzzleFlash(Simulation):
+class MuzzleFlash(_GunEffect):
     idname = "muzzle_flash"
     label = "Muzzle Flash / Smoke"
     category = "Gunshot"
-    description = "Flash light, fire burst and smoke puff at the barrel."
+    description = "Flash petals and light, burning powder sparks and a smoke puff at the muzzle of a gun."
     settings_schema = [
-        ("duration_frames", 2),
-        ("flash_intensity", 50.0),
+        ("duration_frames", 2),         # at least this many frames ...
+        ("flash_ms", 1.5),              # ... or this long in physics time (slow motion)
+        ("flash_intensity", 50.0),      # the light gets 200 W per unit, the petals glow 0.06 per unit
         ("flash_color", (1.0, 0.75, 0.35)),
         ("smoke_amount", 0.5),
         ("spark_count", 30),
+    ]
+
+
+@register
+class ImpactEffects(_GunEffect):
+    idname = "impact_effects"
+    label = "Impact Effects"
+    category = "Gunshot"
+    description = "Where a gun's rounds hit: sparks (more on ricochets), debris chips, dust puffs, bullet holes."
+    settings_schema = [
+        ("spark_count", 24),
+        ("debris_count", 12),
+        ("debris_size", 0.8),           # x calibre
+        ("debris_color", (0.42, 0.40, 0.37)),
+        ("dust_amount", 0.5),
+        ("dust_color", (0.78, 0.74, 0.68)),
+        ("dust_density", 250.0),        # per metre at a fresh puff's middle; it thins as it spreads
+        ("bullet_holes", True),
     ]

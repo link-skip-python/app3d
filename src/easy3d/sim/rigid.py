@@ -92,9 +92,10 @@ def rigid_objects(scene):
 def scenery(scene, rigid, guns):
     """Visible meshes that are neither rigid bodies, guns nor bullets: ray-only targets for bullets."""
     from .ballistics import is_bullet
+    from .gunfx import is_fx
     skip = set(rigid) | set(guns)
     return [o for o in scene.objects if isinstance(o.data, Mesh) and o.data.faces and o.visible
-            and o not in skip and not is_bullet(o)]
+            and o not in skip and not is_bullet(o) and not is_fx(o)]
 
 
 def active(scene):
@@ -302,6 +303,9 @@ class RigidWorld:
             self.euler[o] = tuple(rot)
             self.applied[o] = _transform(o)
         self._place_bullets(scene, lo, hi, t)
+        if self.gunfire is not None:
+            from . import gunfx
+            gunfx.place(scene, self.gunfire, f)
         self.prev_frame = frame
 
     def _place_bullets(self, scene, lo, hi, t):
