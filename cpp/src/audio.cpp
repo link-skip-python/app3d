@@ -548,7 +548,8 @@ std::vector<float> render_graph(const std::vector<GraphNode>& nodes, double dura
             double ic1 = 0.0, ic2 = 0.0;
             for (std::size_t i = 0; i < n; ++i) {
                 const double fc = std::clamp(inp(1, i, 1000.0), 10.0, rate * 0.45);
-                const double k = 2.0 - 1.96 * std::clamp(inp(2, i, 0.2), 0.0, 1.0);
+                // damping 2 (no resonance) .. 2e-4 (Q 5000: a struck bell rings for seconds)
+                const double k = std::max(2e-4, 2.0 * (1.0 - std::clamp(inp(2, i, 0.2), 0.0, 1.0)));
                 const double g = std::tan(kPi * fc * inv_rate);
                 const double a1 = 1.0 / (1.0 + g * (g + k)), a2 = g * a1, a3 = g * a2;
                 const double v0 = inp(0, i, 0.0);
