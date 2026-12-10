@@ -21,21 +21,6 @@ class Ragdoll(Simulation):
 
 
 @register
-class MuscleSkin(Simulation):
-    idname = "muscle"
-    label = "Muscle / Skin"
-    category = "Human"
-    description = "Soft-tissue muscle bulge, jiggle and skin sliding."
-    settings_schema = [
-        ("muscle_stiffness", 0.6),
-        ("jiggle", 0.2),
-        ("skin_sliding", 0.5),
-        ("fat_layer", 0.3),
-        ("collisions", True),
-    ]
-
-
-@register
 class Crowd(Simulation):
     idname = "crowd"
     label = "Crowd"

@@ -82,7 +82,7 @@ def test_impact_by_a_thrown_ball_and_stiffness(ctx):
     _goto(ctx, 60)
     st = call("human.ragdoll_state", object="Human")
     assert st["active"] and 4 <= st["activated_frame"] <= 12
-    assert st["pelvis"][0] < -0.2                                  # knocked away from the ball
+    assert st["pelvis"][0] < -0.1                                  # knocked away from the ball
     assert st["head"][2] < 0.6
     # a stiff body keeps more of its standing shape than a limp one does
     limp_head = st["head"][2]

@@ -255,3 +255,30 @@ def op_ragdoll_remove(ctx, object=None):
     obj._ragdoll_pose = None
     events.emit("simulation")
     return {"object": obj.name}
+
+
+# -- muscle / skin -----------------------------------------------------------------------------------
+@operator("human.muscle", "Muscle / Skin",
+          "Give a human soft tissue (or change it): jiggle (0..1+, how far the belly, chest, glutes, thighs and "
+          "upper arms swing when the body starts, stops, lands or is hit), fat_layer (0..1, how much of the "
+          "body is soft), muscle_stiffness (0..1, quicker smaller wobbles), damping (0..1, how soon they settle) "
+          "and bulge (0..1, biceps and calves swelling as elbows and knees bend). remove=true takes it away. "
+          "Joints always keep their volume when bent.",
+          params=schema(object=HUMAN, jiggle=NUMBER, fat_layer=NUMBER, muscle_stiffness=NUMBER, damping=NUMBER,
+                        bulge=NUMBER, remove=BOOL))
+def op_muscle(ctx, object=None, jiggle=None, fat_layer=None, muscle_stiffness=None, damping=None, bulge=None,
+              remove=False):
+    from . import base
+    obj = human(ctx, object)
+    if remove:
+        obj.simulations.pop("muscle", None)
+        obj._jiggle = None
+        events.emit("simulation")
+        return {"object": obj.name, "removed": True}
+    st = base.add_simulation(obj, "muscle").settings
+    for key, value in (("jiggle", jiggle), ("fat_layer", fat_layer), ("muscle_stiffness", muscle_stiffness),
+                       ("damping", damping), ("bulge", bulge)):
+        if value is not None:
+            st[key] = max(0.0, min(3.0 if key == "jiggle" else 1.0, float(value)))
+    events.emit("simulation")
+    return {"object": obj.name, "settings": dict(st)}

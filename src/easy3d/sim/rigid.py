@@ -466,6 +466,15 @@ class RigidWorld:
                     tr[k + 3:k + 7] = slerp(tuple(ta[k + 3:k + 7]), tuple(tb[k + 3:k + 7]), t)
             o._ragdoll_pose = rd.bone_pose(tr, lo + t)
 
+    def ragdoll_pose_at(self, obj, frame):
+        """Object-space (R, t) per bone of a human's ragdoll at a cached frame where it drives the
+        body, else None."""
+        cached = self.ragdoll_cache.get(int(frame))
+        if cached is None or not cached[1].get(obj):
+            return None
+        rd = next((r for r in self.ragdolls if r.obj is obj), None)
+        return None if rd is None else rd.bone_pose(cached[0], int(frame))
+
     def ragdoll_state(self, obj):
         """(active now, frame it activated) of a human's ragdoll, or None when it has none."""
         rd = next((r for r in self.ragdolls if r.obj is obj), None)

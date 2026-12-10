@@ -607,6 +607,18 @@ PYBIND11_MODULE(_core, m) {
         py::arg("rest"), py::arg("bones"), py::arg("weights"), py::arg("influences"), py::arg("mats"),
         "Linear blend skinning: flat xyz rest vertices, `influences` bone indices and weights per vertex, a "
         "row-major 3x4 matrix per bone. Returns flat posed xyz.");
+    m.def(
+        "preserve_volume",
+        [](std::vector<double> posed, const std::vector<int>& pair, const std::vector<double>& amount,
+           const std::vector<double>& pivot, const std::vector<int>& pivot_bone, const std::vector<double>& axis,
+           const std::vector<double>& mats, double strength) {
+            py::gil_scoped_release release;
+            preserve_volume(posed, Correctives{pair, amount, pivot, pivot_bone, axis}, mats, strength);
+            return posed;
+        },
+        py::arg("posed"), py::arg("pair"), py::arg("amount"), py::arg("pivot"), py::arg("pivot_bone"), py::arg("axis"),
+        py::arg("mats"), py::arg("strength") = 1.0,
+        "Joint correctives on skinned vertices (see human.hpp): returns the corrected flat xyz.");
     py::class_<LiquidSettings>(m, "LiquidSettings", "Liquid (FLIP) solver settings (see flip.hpp).")
         .def_readwrite("gravity", &LiquidSettings::gravity)
         .def_readwrite("flip_ratio", &LiquidSettings::flip_ratio)

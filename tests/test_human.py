@@ -234,3 +234,64 @@ def test_set_body(scene):
     top = max(v.z for v in models.display_parts(h)[0].mesh.verts)
     assert top == pytest.approx(1.6, abs=0.02)
     assert math.isclose(h.props["build"], 1.2)
+
+
+# -- correctives, jiggle, bulge -------------------------------------------------------------------------
+def _radius_near(obj, bone, corrective):
+    """Mean distance of the vertices blended across a joint from the bent limb's axis."""
+    r = humanoid.rig_of(obj)
+    R, t = humanoid.bone_transforms(obj)
+    sp = r.parts[0]
+    posed = humanoid.skin(sp, R, t, corrective)
+    pair, amount, _, pivot_bone, _ = sp.correctives
+    b = humanoid.INDEX[bone]
+    j = humanoid.joints(obj)[bone][0]
+    pick = [i for i in range(sp.count) if pivot_bone[i] == b and amount[i] > 0.8]
+    assert pick
+    return sum(math.dist(posed[3 * i:3 * i + 3], j) for i in pick) / len(pick)
+
+
+def test_correctives_keep_bent_joints_thick():
+    o = Object("H", "HUMAN")
+    straight = _radius_near(o, "shin.L", 0.7)
+    o.props["pose"] = {"thigh.L": [-90, 0, 0], "shin.L": [120, 0, 0]}
+    pinched, kept = _radius_near(o, "shin.L", 0.0), _radius_near(o, "shin.L", 0.7)
+    assert pinched < 0.9 * straight          # plain blending collapses the knee
+    assert kept > pinched * 1.1              # the corrective puts most of it back
+
+
+def test_jiggle_and_bulge(scene):
+    if not __import__("easy3d.sim.rigid", fromlist=["available"]).available():
+        pytest.skip("no native core")
+    scene.frame_start, scene.frame_end = 1, 60
+    call("object.add", kind="PLANE", name="Ground")
+    call("object.transform_set", scale=[10, 10, 1])
+    h = _new_human(scene, "Jelly")
+    h.location = type(h.location)(0, 0, 0.4)
+    call("human.ragdoll", object="Jelly", activate_on="FRAME", activate_frame=5, stiffness=0.2)
+    call("human.muscle", object="Jelly", jiggle=1.0)
+    call("scene.frame_set", frame=2)
+    call("scene.frame_set", frame=1)
+    assert max(abs(c) for v in h._jiggle.values() for c in v) == 0.0     # still at the first frame
+    peak = 0.0
+    for f in range(5, 40):
+        call("scene.frame_set", frame=f)
+        peak = max(peak, max(sum(c * c for c in v) ** 0.5 for v in h._jiggle.values()))
+    assert 0.005 < peak <= 0.05 * 1.001                                   # swung on the fall and landing
+    moved = [tuple(v) for v in models.display_parts(h)[0].mesh.verts]
+    call("human.muscle", object="Jelly", jiggle=0.0, bulge=0.0)
+    call("scene.frame_set", frame=38)
+    call("scene.frame_set", frame=39)
+    still = [tuple(v) for v in models.display_parts(h)[0].mesh.verts]
+    assert max(math.dist(a, b) for a, b in zip(moved, still)) > 1e-3
+    call("human.muscle", object="Jelly", remove=True)
+    assert "muscle" not in h.simulations
+    # bulge: a bent elbow swells the biceps outward
+    o = Object("B", "HUMAN")
+    from easy3d.sim import base
+    base.add_simulation(o, "muscle").settings.update(jiggle=0.0, bulge=1.0)
+    o.props["pose"] = {"forearm.L": [-120, 0, 0]}
+    bulged = [tuple(v) for v in models.display_parts(o)[0].mesh.verts]
+    o.simulations["muscle"].settings["bulge"] = 0.0
+    flat = [tuple(v) for v in models.display_parts(o)[0].mesh.verts]
+    assert 0.003 < max(math.dist(a, b) for a, b in zip(bulged, flat)) < 0.03

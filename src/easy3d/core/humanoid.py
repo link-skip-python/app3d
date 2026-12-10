@@ -57,6 +57,9 @@ _CHAIN = {"spine", "chest", "neck", "head", "forearm.L", "forearm.R", "hand.L", 
 _BAND = {"spine": 0.06, "chest": 0.07, "neck": 0.035, "head": 0.035, "upper_arm": 0.06, "forearm": 0.05,
          "hand": 0.03, "thigh": 0.08, "shin": 0.065, "foot": 0.04}
 INFLUENCES = 3
+# Functions (obj, part index, SkinPart, posed flat xyz, R, t) that change the skinned vertices in
+# place before they are shown (sim/muscle.py: jiggle and bulges).
+SKIN_HOOKS = []
 
 
 def _band(name):
@@ -247,6 +250,44 @@ class SkinPart:
         self.faces = faces
         self.bones = bones
         self.weights = weights
+        self.correctives = None   # set by _correctives
+
+
+def _correctives(r, sp):
+    """Per vertex: the parent / child pair it blends between, how far into the blend it is, the
+    joint (child's rest head, moved by the child) and the child's rest direction."""
+    pair, amount, pivot, pivot_bone, axis = [], [], [], [], []
+    for i in range(sp.count):
+        infl = {}
+        for k in range(INFLUENCES):
+            w = sp.weights[INFLUENCES * i + k]
+            if w > 0:
+                b = sp.bones[INFLUENCES * i + k]
+                infl[b] = infl.get(b, 0.0) + w
+        best = sorted(infl.items(), key=lambda kv: -kv[1])[:2]
+        a = b = -1
+        amt = 0.0
+        if len(best) == 2:
+            (x, wx), (y, wy) = best
+            if PARENT[y] == x:
+                a, b = x, y
+            elif PARENT[x] == y:
+                a, b = y, x
+            if a >= 0:
+                amt = min(1.0, 4.0 * wx * wy / max((wx + wy) ** 2, 1e-12))
+        if a < 0:
+            pair += [-1, -1]
+            amount.append(0.0)
+            pivot += [0.0, 0.0, 0.0]
+            pivot_bone.append(-1)
+            axis += [0.0, 0.0, 1.0]
+            continue
+        pair += [a, b]
+        amount.append(amt)
+        pivot += list(r.head[b])
+        pivot_bone.append(b)
+        axis += list(r.direction(b))
+    return pair, amount, pivot, pivot_bone, axis
 
 
 def _skin_parts(r):
@@ -260,7 +301,7 @@ def _skin_parts(r):
 
     def limb(a, b, r0, r1, owner):
         xf, ln = mk.along(a, b)
-        body.append((mk.capsule(r0, ln, 16, 5, r2=r1), xf, owner))
+        body.append((_limb_shape(r0, r1, ln), xf, owner))
 
     torso = mk.lathe([(0.0, 0.0), (0.150, 0.0), (0.160, 0.05), (0.165, 0.08), (0.158, 0.14), (0.150, 0.20),
                       (0.140, 0.25), (0.135, 0.28), (0.145, 0.33), (0.165, 0.40), (0.182, 0.45), (0.190, 0.48),
@@ -295,8 +336,28 @@ def _skin_parts(r):
             owners += [owner] * (len(b.verts) - before)
         verts = [tuple(v) for v in b.verts]
         bones, weights = _weights(r, verts, owners)
-        out.append(SkinPart(name, look, verts, b.faces, bones, weights, 60.0))
+        sp = SkinPart(name, look, verts, b.faces, bones, weights, 60.0)
+        sp.correctives = _correctives(r, sp)
+        out.append(sp)
     return out
+
+
+def _limb_shape(r0, r1, length, segments=18, cap=6, rings=10):
+    """A tapered capsule along +Z (hemisphere centres at 0 and length) with rings along its length,
+    so it bends smoothly at the joints and muscles can bulge mid-limb."""
+    prof = []
+    for i in range(cap + 1):   # bottom hemisphere, pole first
+        a = -math.pi / 2 + (math.pi / 2) * i / cap
+        prof.append((r0 * math.cos(a), r0 * math.sin(a)))
+    for j in range(1, rings):
+        u = j / rings
+        prof.append((r0 + (r1 - r0) * u, length * u))
+    for i in range(cap + 1):   # top hemisphere, pole last
+        a = (math.pi / 2) * i / cap
+        prof.append((r1 * math.cos(a), length + r1 * math.sin(a)))
+    prof[0] = (0.0, -r0)
+    prof[-1] = (0.0, length + r1)
+    return mk.lathe(prof, segments)
 
 
 def _smooth01(t):
@@ -426,12 +487,48 @@ def _mats(R, t):
     return out
 
 
-def skin(part, R, t):
-    """Posed flat xyz of a part's vertices (linear blend skinning, native when available)."""
+def skin(part, R, t, corrective=0.7):
+    """Posed flat xyz of a part's vertices: linear blend skinning, then joint correctives (bent
+    elbows and knees keep their thickness; native when available)."""
     from .native import core
     mats = _mats(R, t)
-    if core is not None and hasattr(core, "skin"):
-        return core.skin(part.rest, part.bones, part.weights, INFLUENCES, mats)
+    native = core is not None and hasattr(core, "skin")
+    out = core.skin(part.rest, part.bones, part.weights, INFLUENCES, mats) if native else _skin_py(part, mats)
+    if corrective > 0 and part.correctives is not None:
+        if native and hasattr(core, "preserve_volume"):
+            out = core.preserve_volume(out, *part.correctives, mats, corrective)
+        else:
+            _preserve_py(out, part.correctives, R, t, corrective)
+    return out
+
+
+def _preserve_py(posed, corr, R, t, strength):
+    pair, amount, pivot, pivot_bone, axis = corr
+    for i in range(len(amount)):
+        a, b = pair[2 * i], pair[2 * i + 1]
+        amt = amount[i] * strength
+        if a < 0 or amt <= 0:
+            continue
+        Ra, Rb = R[a], R[b]
+        tr = sum(Ra[r][k] * Rb[r][k] for r in range(3) for k in range(3))
+        cos_bend = max(-1.0, min(1.0, (tr - 1.0) * 0.5))
+        half = math.sqrt(max(0.0, (1.0 + cos_bend) * 0.5))
+        if half > 0.9999:
+            continue
+        grow = 1.0 + amt * (1.0 / max(half, 0.62) - 1.0)
+        p = pivot_bone[i]
+        pp = _add(mvec(R[p], pivot[3 * i:3 * i + 3]), t[p])
+        ax = axis[3 * i:3 * i + 3]
+        d = _norm(_add(mvec(Ra, ax), mvec(Rb, ax)))
+        if d == (0.0, 0.0, 0.0):
+            continue
+        off = (posed[3 * i] - pp[0], posed[3 * i + 1] - pp[1], posed[3 * i + 2] - pp[2])
+        along = _dot(off, d)
+        for k in range(3):
+            posed[3 * i + k] = pp[k] + along * d[k] + (off[k] - along * d[k]) * grow
+
+
+def _skin_py(part, mats):
     out = []
     rest, bones, weights = part.rest, part.bones, part.weights
     for i in range(part.count):
@@ -456,7 +553,10 @@ def display_parts(obj):
     from .scene import Mesh
     r = rig_of(obj)
     R, t = bone_transforms(obj)
-    key = tuple(round(c, 6) for c in _mats(R, t))
+    jig = getattr(obj, "_jiggle", None)
+    key = (tuple(round(c, 6) for c in _mats(R, t)),
+           tuple(sorted((b, tuple(round(c, 6) for c in o)) for b, o in jig.items())) if jig else None,
+           repr(obj.simulations["muscle"].settings) if "muscle" in obj.simulations else None)
     cache = getattr(obj, "_human_parts", None)
     if cache is not None and cache[0] is r and cache[1] == key:
         return cache[2]
@@ -468,8 +568,10 @@ def display_parts(obj):
             parts.append(Part(m, **sp.look))
     else:
         parts = cache[2]
-    for sp, part in zip(r.parts, parts):
+    for index, (sp, part) in enumerate(zip(r.parts, parts)):
         p = skin(sp, R, t)
+        for hook in SKIN_HOOKS:
+            hook(obj, index, sp, p, R, t)
         part.mesh.verts = [Vec3(p[i], p[i + 1], p[i + 2]) for i in range(0, len(p), 3)]
         part.mesh.touch()
     obj._human_parts = (r, key, parts)
