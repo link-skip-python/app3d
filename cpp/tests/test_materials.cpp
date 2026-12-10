@@ -126,12 +126,12 @@ TEST_CASE("materials: white subsurface scattering conserves energy", "[pathtrace
     it.object_id = 1;
     it.material = 0;
     const int W = 24, H = 24;
-    auto r = vp->path_trace(W, H, top_view(), Mat4::perspective(20, 1.0, 0.1, 100), {it}, {}, furnace(1024, 0.5),
-                            true, {skin});
+    auto r = vp->path_trace(W, H, top_view(), Mat4::perspective(20, 1.0, 0.1, 100), {it}, {}, furnace(256, 0.5),
+                            true, {skin});   // 25 pixels x 256: plenty, and light on lavapipe (CI)
     for (int c = 0; c < 3; ++c) CHECK(centre(r, W, H, c) == Approx(0.5).epsilon(0.08));
     // a dark subsurface colour absorbs
     for (int c = 0; c < 3; ++c) skin.closure[c] = 0.05f;
-    r = vp->path_trace(W, H, top_view(), Mat4::perspective(20, 1.0, 0.1, 100), {it}, {}, furnace(256, 0.5), true,
+    r = vp->path_trace(W, H, top_view(), Mat4::perspective(20, 1.0, 0.1, 100), {it}, {}, furnace(128, 0.5), true,
                        {skin});
     CHECK(centre(r, W, H) < 0.15);
 }

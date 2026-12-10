@@ -17,6 +17,11 @@ class FluidDomain(Simulation):
         ("use_adaptive_domain", False),
         ("viscosity", 1.0),
         ("cache_type", ("Replay", ["Replay", "Modular", "All"])),
+        # Liquid
+        ("flip_ratio", 0.95),           # 1 = lively splashes, lower = calmer, thicker-looking
+        ("mesh_subdivide", 1),          # surface detail: 2 = twice as fine (slower)
+        ("particle_radius", 0.5),       # surface: particle size in cells
+        ("mesh_smoothing", 3),          # surface: smoothing passes (0 = raw, bumpy)
         # Gas
         ("vorticity", 0.25),            # small swirls
         ("buoyancy_heat", 1.5),         # hot gas rises
@@ -34,16 +39,18 @@ class FluidDomain(Simulation):
     ]
 
     def bake(self, scene):
-        from . import smoke
-        if self.settings.get("domain_type") != "Gas" or not smoke.available():
+        from . import liquid, smoke
+        module = smoke if self.settings.get("domain_type") == "Gas" else liquid
+        if not module.available():
             return super().bake(scene)
-        smoke.bake(scene)
+        module.bake(scene)
 
     def free_bake(self):
-        from . import smoke
-        cache = smoke._caches.get(self.obj)
-        if cache is not None:
-            cache.invalidate()
+        from . import liquid, smoke
+        for module in (smoke, liquid):
+            cache = module._caches.get(self.obj)
+            if cache is not None:
+                cache.invalidate()
         super().free_bake()
 
 
@@ -54,7 +61,7 @@ class FluidFlow(Simulation):
     category = "Fluids"
     description = "Emits or absorbs liquid / smoke / fire."
     settings_schema = [
-        ("flow_type", ("Smoke", ["Smoke", "Fire", "Fire + Smoke", "Liquid"])),
+        ("flow_type", ("Smoke", ["Smoke", "Fire", "Fire + Smoke", "Liquid"])),   # Liquid: sim/liquid.py
         ("flow_behavior", ("Inflow", ["Geometry", "Inflow", "Outflow"])),
         ("smoke_color", (0.7, 0.7, 0.7)),
         ("temperature", 1.0),           # heat it emits (fire: at least the ignition heat)

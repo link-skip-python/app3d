@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "easy3d/denoise.hpp"
+#include "easy3d/flip.hpp"
 #include "easy3d/geometry.hpp"
 #include "easy3d/ktx2.hpp"
 #include "easy3d/vdb.hpp"
@@ -545,6 +546,51 @@ PYBIND11_MODULE(_core, m) {
             return out;
         },
         py::arg("path"), "Grids of an OpenVDB file: [{name, type, readable}].");
+    py::class_<LiquidSettings>(m, "LiquidSettings", "Liquid (FLIP) solver settings (see flip.hpp).")
+        .def_readwrite("gravity", &LiquidSettings::gravity)
+        .def_readwrite("flip_ratio", &LiquidSettings::flip_ratio)
+        .def_readwrite("particles_per_cell", &LiquidSettings::particles_per_cell)
+        .def_readwrite("pressure_iterations", &LiquidSettings::pressure_iterations)
+        .def_readwrite("pressure_tolerance", &LiquidSettings::pressure_tolerance)
+        .def_readwrite("max_cfl", &LiquidSettings::max_cfl);
+    py::class_<FlipSim>(m, "FlipSim",
+                        "Liquid on a uniform grid (sim/liquid.py): FLIP particles, obstacles, inflow / outflow, a "
+                        "level-set surface mesh. Multithreaded.")
+        .def(py::init<int, int, int, double, std::array<double, 3>>(), py::arg("nx"), py::arg("ny"), py::arg("nz"),
+             py::arg("voxel"), py::arg("origin"))
+        .def_property_readonly("settings", [](FlipSim& f) -> LiquidSettings& { return f.settings; },
+                               py::return_value_policy::reference_internal)
+        .def("add_liquid", &FlipSim::add_liquid, py::arg("verts"), py::arg("tris"),
+             py::arg("velocity") = std::array<double, 3>{0, 0, 0}, "Fill a closed world-space mesh with liquid now.")
+        .def("set_emitter", &FlipSim::set_emitter, py::arg("id"), py::arg("verts"), py::arg("tris"),
+             py::arg("velocity") = std::array<double, 3>{0, 0, 0}, py::arg("outflow") = false)
+        .def("clear_emitter", &FlipSim::clear_emitter, py::arg("id"))
+        .def("set_obstacle", &FlipSim::set_obstacle, py::arg("id"), py::arg("verts"), py::arg("tris"),
+             py::arg("velocity") = std::array<double, 3>{0, 0, 0})
+        .def("clear_obstacle", &FlipSim::clear_obstacle, py::arg("id"))
+        .def("step", [](FlipSim& f, double dt) {
+            py::gil_scoped_release release;
+            return f.step(dt);
+        }, py::arg("dt"))
+        .def("mesh", [](const FlipSim& f, int subdivide, double radius, int smooth) {
+            LiquidMesh mesh;
+            {
+                py::gil_scoped_release release;
+                mesh = f.mesh(subdivide, radius, smooth);
+            }
+            return py::make_tuple(mesh.verts, mesh.tris);
+        }, py::arg("subdivide") = 1, py::arg("radius") = 0.5, py::arg("smooth") = 3,
+             "The surface: (flat world xyz, triangle indices).")
+        .def_property_readonly("particle_count", &FlipSim::particle_count)
+        .def("particles", [](const FlipSim& f) {
+            const auto p = f.particles();
+            return py::bytes(reinterpret_cast<const char*>(p.data()), p.size() * sizeof(float));
+        }, "World xyz per particle (float32 bytes).")
+        .def("max_speed", &FlipSim::max_speed)
+        .def("mean_position", &FlipSim::mean_position)
+        .def("volume", &FlipSim::volume)
+        .def_property_readonly("shape", [](const FlipSim& f) { return py::make_tuple(f.nx(), f.ny(), f.nz()); })
+        .def_property_readonly("voxel", &FlipSim::voxel);
     py::class_<GasSettings>(m, "GasSettings", "Smoke / fire solver settings (see smoke.hpp).")
         .def_readwrite("gravity", &GasSettings::gravity)
         .def_readwrite("smoke_buoyancy", &GasSettings::smoke_buoyancy)

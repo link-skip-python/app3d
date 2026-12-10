@@ -102,6 +102,14 @@ on meshes inside it (`behavior` INFLOW, OUTFLOW or GEOMETRY, `velocity` to blow)
 there is and how high); the smoke and flames render in the path tracer (`render.write`, or the
 viewport's Rendered shading); the viewport draws the domain as a dashed box.
 
+## Liquids
+`liquid.domain_add` on a box makes it a tank (`resolution`, default 64; `mesh_subdivide=2` for a finer
+surface). Inside it, `liquid.add behavior=GEOMETRY` on a mesh fills its volume with water at the
+first frame (the mesh hides), `INFLOW` keeps pouring from it (`velocity=[x, y, z]` aims the stream),
+`OUTFLOW` drains. `smoke.obstacle_add` makes things the water flows around and rests on (keyframe
+them to stir it). `scene.frame_set` to a later frame runs it; `liquid.stats` says where the water is;
+the surface is a mesh with a water material, visible in the viewport and in renders.
+
 ## Guns and bullets
 `object.add kind=GUN` (or RIFLE, or any mesh) then `ballistics.add aim_at=[x, y, z]` makes it fire
 along its +X at `fire_frame` (`rounds`, `fire_rate`, `spread_deg`, `muzzle_velocity`). Rounds drop

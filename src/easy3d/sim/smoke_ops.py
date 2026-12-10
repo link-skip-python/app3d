@@ -146,3 +146,81 @@ def op_stats(ctx, object=None):
             out[name]["mean_height"] = t[11] + cz * t[10]
     out["resolution"] = [c.cache[f][2]["nx"], c.cache[f][2]["ny"], c.cache[f][2]["nz"]]
     return out
+
+
+# -- liquids ------------------------------------------------------------------------------------------
+LIQUID_BEHAVIORS = {"GEOMETRY": "Geometry", "INFLOW": "Inflow", "OUTFLOW": "Outflow"}
+
+
+@operator("liquid.domain_add", "Add Liquid Domain",
+          "Make a mesh the tank liquid is simulated in (its world bounding box; solid walls; resolution = cells "
+          "along the longest side, default 64). It is drawn as its bounds; the water surface is a mesh that "
+          "updates every frame.",
+          params=schema(object=OBJ, resolution=INTEGER,
+                        flip_ratio=described(NUMBER, "0..1: 1 splashy (default 0.95), lower calmer"),
+                        mesh_subdivide=described(INTEGER, "surface detail 1..3 (default 1)")))
+def op_liquid_domain_add(ctx, object=None, resolution=None, flip_ratio=None, mesh_subdivide=None):
+    obj = _object(ctx, object)
+    sim = base.add_simulation(obj, "fluid_domain")
+    st = sim.settings
+    st["domain_type"] = "Liquid"
+    if resolution is not None:
+        st["resolution"] = max(8, min(400, int(resolution)))
+    if flip_ratio is not None:
+        st["flip_ratio"] = max(0.0, min(1.0, float(flip_ratio)))
+    if mesh_subdivide is not None:
+        st["mesh_subdivide"] = max(1, min(3, int(mesh_subdivide)))
+    obj.props["display"] = "BOUNDS"
+    events.emit("simulation")
+    return {"object": obj.name, "settings": dict(st)}
+
+
+@operator("liquid.add", "Add Liquid",
+          "Make a mesh inside a liquid domain a source of liquid: GEOMETRY fills its volume at the first frame "
+          "(a dam, water in a glass; the mesh is hidden), INFLOW keeps pouring from it (velocity aims it), "
+          "OUTFLOW drains liquid that reaches it. It follows its keyframes. Obstacles: smoke.obstacle_add.",
+          params=schema(object=OBJ, behavior=enum(*LIQUID_BEHAVIORS),
+                        velocity=described(VEC3, "m/s the liquid starts with / pours at")))
+def op_liquid_add(ctx, object=None, behavior="GEOMETRY", velocity=None):
+    obj = _object(ctx, object)
+    if str(behavior).upper() not in LIQUID_BEHAVIORS:
+        raise ValueError(f"Unknown behavior {behavior}: {', '.join(LIQUID_BEHAVIORS)}")
+    sim = base.add_simulation(obj, "fluid_flow")
+    st = sim.settings
+    st["flow_type"] = "Liquid"
+    st["flow_behavior"] = LIQUID_BEHAVIORS[str(behavior).upper()]
+    if velocity is not None:
+        st["velocity"] = tuple(float(c) for c in velocity)
+    if st["flow_behavior"] == "Geometry":
+        obj.visible = False   # the liquid takes its place
+    events.emit("simulation")
+    return {"object": obj.name, "settings": dict(st)}
+
+
+@operator("liquid.bake", "Bake Liquid", "Simulate every liquid domain to the last frame now (playing also bakes).")
+def op_liquid_bake(ctx):
+    from . import liquid
+    if not liquid.available():
+        raise RuntimeError("Liquids need the native core (easy3d._core)")
+    if not liquid.domains(ctx.scene):
+        raise ValueError("No liquid domain in the scene (liquid.domain_add)")
+    return {"frames_simulated": liquid.bake(ctx.scene), "frames": [ctx.scene.frame_start, ctx.scene.frame_end]}
+
+
+@operator("liquid.stats", "Liquid Statistics",
+          "Where the liquid is at the current frame: particle count, surface size and bounds (to check a "
+          "simulation without rendering).", params=schema(object=described(STRING, "Domain; default: the first")))
+def op_liquid_stats(ctx, object=None):
+    from . import liquid
+    doms = liquid.domains(ctx.scene)
+    dom = next((d for d in doms if d.name == object), None) if object else (doms[0] if doms else None)
+    if dom is None:
+        raise ValueError("No such liquid domain")
+    c = liquid.cache_of(dom)
+    f = c.ensure(ctx.scene, ctx.scene.frame_current)
+    verts, faces = c.surface(f)
+    out = {"domain": dom.name, "frame": f, "particles": c.cache[f][2], "surface_triangles": len(faces),
+           "center": list(c.cache[f][3])}
+    if verts:
+        out["bounds"] = [[min(v[a] for v in verts) for a in range(3)], [max(v[a] for v in verts) for a in range(3)]]
+    return out

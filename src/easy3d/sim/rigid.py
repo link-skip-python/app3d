@@ -94,10 +94,11 @@ def scenery(scene, rigid, guns):
     from .ballistics import is_bullet
     from .cloth import cloth_objects
     from .gunfx import is_fx
+    from .liquid import is_liquid
     from .smoke import is_gas
     skip = set(rigid) | set(guns) | set(cloth_objects(scene))
     return [o for o in scene.objects if isinstance(o.data, Mesh) and o.data.faces and o.visible
-            and o not in skip and not is_bullet(o) and not is_fx(o) and not is_gas(o)
+            and o not in skip and not is_bullet(o) and not is_fx(o) and not is_gas(o) and not is_liquid(o)
             and o.props.get("display") != "BOUNDS"]
 
 

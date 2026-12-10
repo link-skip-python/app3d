@@ -1,93 +1,17 @@
 // Smoke and fire gas solver (see smoke.hpp).
 #include "easy3d/smoke.hpp"
 
+#include "thread_pool.hpp"
+
 #include <algorithm>
-#include <atomic>
 #include <cmath>
-#include <condition_variable>
-#include <functional>
 #include <map>
-#include <mutex>
 #include <stdexcept>
 #include <string>
-#include <thread>
 
 namespace easy3d {
 
 namespace {
-
-// A few worker threads kept for the life of a simulation: parallel_for splits [0, n) into chunks.
-class Pool {
-public:
-    Pool() {
-        const int count = std::max(0, std::min(15, static_cast<int>(std::thread::hardware_concurrency()) - 1));
-        for (int i = 0; i < count; ++i) workers_.emplace_back([this] { run(); });
-    }
-    ~Pool() {
-        {
-            std::lock_guard<std::mutex> lock(m_);
-            quit_ = true;
-        }
-        wake_.notify_all();
-        for (std::thread& t : workers_) t.join();
-    }
-
-    void parallel_for(int n, const std::function<void(int, int)>& fn) {
-        if (n <= 0) return;
-        if (workers_.empty() || n < 2) {
-            fn(0, n);
-            return;
-        }
-        const int parts = std::min(n, static_cast<int>(workers_.size()) + 1);
-        {
-            std::lock_guard<std::mutex> lock(m_);
-            fn_ = &fn;
-            n_ = n;
-            parts_ = parts;
-            next_.store(0);
-            pending_ = parts;
-            ++generation_;
-        }
-        wake_.notify_all();
-        work();
-        std::unique_lock<std::mutex> lock(m_);
-        done_.wait(lock, [this] { return pending_ == 0; });
-        fn_ = nullptr;
-    }
-
-private:
-    void work() {
-        for (;;) {
-            const int p = next_.fetch_add(1);
-            if (p >= parts_) return;
-            const int a = static_cast<int>(int64_t(n_) * p / parts_), b = static_cast<int>(int64_t(n_) * (p + 1) / parts_);
-            (*fn_)(a, b);
-            std::lock_guard<std::mutex> lock(m_);
-            if (--pending_ == 0) done_.notify_all();
-        }
-    }
-    void run() {
-        uint64_t seen = 0;
-        for (;;) {
-            {
-                std::unique_lock<std::mutex> lock(m_);
-                wake_.wait(lock, [&] { return quit_ || generation_ != seen; });
-                if (quit_) return;
-                seen = generation_;
-            }
-            work();
-        }
-    }
-
-    std::vector<std::thread> workers_;
-    std::mutex m_;
-    std::condition_variable wake_, done_;
-    const std::function<void(int, int)>* fn_ = nullptr;
-    int n_ = 0, parts_ = 0, pending_ = 0;
-    std::atomic<int> next_{0};
-    uint64_t generation_ = 0;
-    bool quit_ = false;
-};
 
 template <class T>
 T clampv(T v, T lo, T hi) {
@@ -143,8 +67,9 @@ std::vector<int> voxelize_mesh(const std::vector<double>& verts, const std::vect
                 for (int k = k0; k <= k1; ++k) mark[(size_t(k) * ny + j) * nx + i] = 1;
             }
         }
-    // The surface itself, sampled finer than a cell.
-    for (size_t t = 0; t + 2 < tris.size(); t += 3) {
+    // Nothing inside (an open or very thin mesh): the cells its surface passes through.
+    const bool filled = std::find(mark.begin(), mark.end(), uint8_t(1)) != mark.end();
+    for (size_t t = 0; !filled && t + 2 < tris.size(); t += 3) {
         const int a = tris[t], b = tris[t + 1], c = tris[t + 2];
         if (a < 0 || b < 0 || c < 0 || size_t(std::max({a, b, c})) >= nv) continue;
         const auto A = P(a), B = P(b), C = P(c);

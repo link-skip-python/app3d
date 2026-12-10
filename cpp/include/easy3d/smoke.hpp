@@ -45,8 +45,8 @@ public:
 
     GasSettings settings;
 
-    // Emitter `id` covers the cells inside a closed mesh (and around its surface, so planes and open
-    // meshes emit too). verts: world xyz flat; tris: indices. Inflow keeps its cells topped up with
+    // Emitter `id` covers the cells inside a closed mesh (or, for planes and open meshes, the cells
+    // their surface passes through). verts: world xyz flat; tris: indices. Inflow keeps its cells topped up with
     // density / heat / fuel and (if use_velocity) pushes the gas at `velocity`; outflow empties them.
     // Call again to move it (an animated emitter); clear_emitter to stop it.
     void set_emitter(int id, const std::vector<double>& verts, const std::vector<int>& tris, double density,
@@ -82,8 +82,9 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// Cells (x fastest, nx x ny x nz grid of `voxel` at `origin`) inside a closed mesh or within half a
-// cell of its surface. Exposed for tests.
+// Cells (x fastest, nx x ny x nz grid of `voxel` at `origin`) whose centres are inside a closed
+// mesh; when none are (open meshes, planes, things thinner than a cell), the cells its surface
+// passes through. Exposed for tests.
 std::vector<int> voxelize_mesh(const std::vector<double>& verts, const std::vector<int>& tris, int nx, int ny, int nz,
                                double voxel, const std::array<double, 3>& origin);
 
