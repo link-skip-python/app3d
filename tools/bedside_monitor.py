@@ -102,6 +102,10 @@ class Monitor:
         self.photo = None
         self.last_change = 0.0
         self.tick = 0
+        self.st, self.status_time, self.files = {}, None, []
+        self.bar_shown = 0.0       # animated progress (items done, fractional)
+        self.dirty_shown = 0.0     # animated uncommitted-files count
+        self.dirty, self.log = 0, ""
         self.code_time = os.path.getmtime(os.path.abspath(__file__))
         root.title("What Claude is doing")
         root.configure(bg=BG)
@@ -151,6 +155,13 @@ class Monitor:
         self.root.bind("<Configure>", lambda e: self.wrap())
         self.refresh()
         self.pulse()
+        self.animate()
+
+    def set(self, key, **kw):
+        """Configure a label only when something changed (the animation runs at 30 fps)."""
+        lbl = self.labels[key]
+        if any(str(lbl.cget(k)) != str(v) for k, v in kw.items()):
+            lbl.configure(**kw)
 
     def _label(self, parent, key, color, size, weight, **pack):
         lbl = tk.Label(parent, bg=parent.cget("bg"), fg=color, justify="left", anchor="w")
@@ -193,6 +204,8 @@ class Monitor:
         self.root.after(80, self.pulse)
 
     def draw_bar(self, plan, done):
+        """Segments per item: finished ones fill in smoothly (bar_shown eases toward the count) and
+        the one being worked on shimmers."""
         c = self.bar
         c.delete("all")
         w = max(100, c.winfo_width())
@@ -201,12 +214,52 @@ class Monitor:
         n = len(plan)
         gap = 6
         cell = (w - gap * (n - 1)) / n
+        count = len([p for p in plan if p in done])
+        cur = next((i for i, p in enumerate(plan) if p not in done), None)
         for i, item in enumerate(plan):
             x0 = i * (cell + gap)
-            finished = item in done
-            current = not finished and all(p in done for p in plan[:i])
-            fill = GOOD if finished else (ACCENT if current else "#26303a")
-            c.create_rectangle(x0, 4, x0 + cell, 22, fill=fill, outline="")
+            c.create_rectangle(x0, 4, x0 + cell, 22, fill="#26303a", outline="")
+            fill = max(0.0, min(1.0, self.bar_shown - i))
+            if fill > 0:
+                c.create_rectangle(x0, 4, x0 + cell * fill, 22, fill=GOOD, outline="")
+            if i == cur and self.bar_shown >= count - 0.01:
+                glow = 0.55 + 0.45 * math.sin(self.tick * 0.12)
+                r, g, b = 0xff, int(0x80 + 0x33 * glow), int(0x20 + 0x20 * glow)
+                c.create_rectangle(x0, 4, x0 + cell, 22, fill=f"#{r:02x}{g:02x}{b:02x}", outline="")
+                sweep = (self.tick * 6) % (cell + 80) - 40   # a light sweeping across it
+                c.create_rectangle(x0 + max(0, sweep), 4, x0 + min(cell, sweep + 40), 22, fill="#ffd38a", outline="")
+
+    def animate(self):
+        """30 fps: ease the bar and counters, tick every clock and 'ago' label each second."""
+        now = time.time()
+        st = self.st
+        plan, done = st.get("plan") or [], st.get("done") or []
+        target = len([p for p in plan if p in done])
+        self.bar_shown += (target - self.bar_shown) * 0.08
+        if abs(target - self.bar_shown) < 0.002:
+            self.bar_shown = float(target)
+        self.dirty_shown += (self.dirty - self.dirty_shown) * 0.15
+        if abs(self.dirty - self.dirty_shown) < 0.05:
+            self.dirty_shown = float(self.dirty)
+        self.draw_bar(plan, done)
+        phase = st.get("phase", "")
+        if plan:
+            phase += f"   {self.bar_shown:.0f} / {len(plan)} done   ({100 * self.bar_shown / len(plan):.0f}%)"
+        self.set("phase", text=phase)
+        self.set("clock", text=time.strftime("%H:%M:%S") + "   •   Easy3D")
+        since = st.get("step_since")
+        if self.status_time:
+            stale = now - self.status_time > 15 * 60
+            text = (f"on this step for {span(now - since)}   ·   updated {ago(now - self.status_time)}" if since
+                    else f"updated {ago(now - self.status_time)}")
+            self.set("since", text=text + ("   (thinking / building)" if stale else ""),
+                                           fg=WARN if stale else DIM)
+        it = st.get("image_time")
+        self.set("image_time", text=f"rendered {ago(now - it)}" if it and st.get("image") else "")
+        self.set("files", 
+            text="Files just changed\n" + "\n".join(f"{ago(now - t):>12}   {name}" for t, name in self.files))
+        self.set("git", text=f"Uncommitted files: {self.dirty_shown:.0f}\nLast commits:\n{self.log}")
+        self.root.after(33, self.animate)
 
     def show_image(self, path):
         if path == self.image_path:
@@ -238,34 +291,24 @@ class Monitor:
                 compile(open(os.path.abspath(__file__), encoding="utf-8").read(), __file__, "exec")
             except SyntaxError:
                 return   # half-written: try again next time
+            # a new process (os.execv does not quote paths with spaces on Windows), then go
+            subprocess.Popen([sys.executable, os.path.abspath(__file__)], cwd=ROOT,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             self.root.destroy()
-            os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)])
+            sys.exit(0)
 
     def refresh(self):
         self.reload_if_changed()
-        now = time.time()
-        self.labels["clock"].configure(text=time.strftime("%H:%M") + "   •   Easy3D")
         try:
             with open(STATUS, encoding="utf-8") as f:
                 st = json.load(f)
             changed = os.path.getmtime(STATUS)
         except (OSError, ValueError):
             st, changed = {}, None
+        self.st, self.status_time = st, changed
         plan, done = st.get("plan") or [], st.get("done") or []
-        phase = st.get("phase", "")
-        if plan:
-            phase += f"   {len([p for p in plan if p in done])} / {len(plan)} done"
-        self.labels["phase"].configure(text=phase)
-        self.draw_bar(plan, done)
         self.labels["task"].configure(text=st.get("task", "Waiting for Claude…"))
         self.labels["step"].configure(text=st.get("step", ""))
-        since = st.get("step_since")
-        if changed:
-            stale = now - changed > 15 * 60
-            text = f"on this step for {span(now - since)}   ·   updated {ago(now - changed)}" if since \
-                else f"updated {ago(now - changed)}"
-            self.labels["since"].configure(text=text + ("   (thinking / building)" if stale else ""),
-                                           fg=WARN if stale else DIM)
         if plan:
             rows = []
             for i, item in enumerate(plan):
@@ -279,21 +322,16 @@ class Monitor:
         self.labels["timeline"].configure(text="\n".join(
             f"{time.strftime('%H:%M', time.localtime(e['t']))}  {ICONS.get(e.get('kind'), '•')}  {e.get('text', '')}"
             for e in reversed(events)))
-        files = recent_files()
-        if files:
-            self.last_change = max(self.last_change, files[0][0])
-        self.labels["files"].configure(
-            text="Files just changed\n" + "\n".join(f"{ago(now - t):>12}   {name}" for t, name in files))
-        log = git("log", "-3", "--format=%cr  ·  %<(48,trunc)%s")
-        dirty = len([l for l in git("status", "--porcelain").splitlines() if l.strip()])
-        self.labels["git"].configure(text=f"Uncommitted files: {dirty}\nLast commits:\n{log}")
+        self.files = recent_files()
+        if self.files:
+            self.last_change = max(self.last_change, self.files[0][0])
+        self.log = git("log", "-3", "--format=%cr  ·  %<(48,trunc)%s")
+        self.dirty = len([l for l in git("status", "--porcelain").splitlines() if l.strip()])
         image = st.get("image")
         if image and os.path.exists(image):
             self.show_image(image)
             self.labels["caption"].configure(text=st.get("caption", ""))
-            it = st.get("image_time")
-            self.labels["image_time"].configure(text=f"rendered {ago(now - it)}" if it else "")
-        self.root.after(3000, self.refresh)
+        self.root.after(1500, self.refresh)
 
 
 if __name__ == "__main__":
