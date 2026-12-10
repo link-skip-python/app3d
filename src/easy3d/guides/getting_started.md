@@ -123,6 +123,25 @@ Guns come with effects: a muzzle flash with its light, sparks, debris, dust and 
 holes. Change or switch them off with `ballistics.effects` (e.g. `muzzle_flash=false`,
 `debris_color=[...]`). Dust and smoke are volumes, so they show in renders, not in Solid shading.
 
+## Humans
+`object.add kind=HUMAN` makes a rigged mannequin (faces -Y; `human.set height=1.7 build=1.1`).
+`human.bones` lists its 17 bones; `human.pose pose={"upper_arm.L": [0, 0, 60]} keyframe=true`
+rotates them (Euler degrees about the body's own axes, from the rest pose) and keys `pose.<bone>`.
+Motion capture: `human.mocap_search query="walk"` finds clips in the bundled library,
+`human.mocap_apply clip=... loop=true` plays one on the human (retargeted to its size),
+`human.mocap_bake` turns it into keys. Elbows and knees keep their volume when bent.
+- Ragdoll: humans start with one (`human.ragdoll activate_on=IMPACT|START|FRAME stiffness=0.3`).
+  It follows the animation until hit (a bullet or anything faster than 2 m/s), then falls and
+  collides; `human.ragdoll_state` says whether and when it went limp.
+- Soft tissue: `human.muscle jiggle=0.6 bulge=0.5` makes the belly, chest and thighs wobble and
+  the biceps and calves swell.
+- Walking: key a human's location (and rotation, to face the way it goes) and `human.walk
+  gait=WALK|JOG|RUN|SNEAK`: it strides at the pace it moves, without skating, and stands when it stops.
+- Crowds: `object.add kind=CROWD` makes an emitter with 24 agents; `crowd.set agent_count=40
+  spawn_radius=8 behavior=WANDER|GO_TO_GOAL|FLEE|FOLLOW_PATH goal=<object> path="A, B, C"
+  walk_speed=1.4 gait=WALK`. They avoid each other and walk round the meshes in their way.
+  `crowd.state` lists where each agent is, its speed and the closest any two come.
+
 ## Things to know
 - Tools whose description says **NOT IMPLEMENTED YET** are placeholders. They only log a message.
 - Destructive tools (delete, bake all, open file) **ask the user** in the app first and may be

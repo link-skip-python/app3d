@@ -469,7 +469,27 @@ def bone_transforms(obj, frame=None):
                 m_root = tuple(c * weight for c in m_root)
             local = [mmul(quat_matrix(q), l) for q, l in zip(m_quats, local)]
             root = m_root
+    else:
+        g = gait_at(obj, getattr(obj, "_frame", None) if frame is None else frame)
+        if g is not None:
+            g_pose, root = g
+            for name, e in g_pose.items():
+                i = INDEX[name]
+                local[i] = mmul(euler_matrix(*e), local[i])
     return forward(r, local, root)
+
+
+# Procedural gaits (sim/crowd.py: crowd agents and the Locomotion simulation): functions
+# (obj, frame) -> ({bone: euler degrees}, root offset) or None, tried in order.
+GAIT_SOURCES = []
+
+
+def gait_at(obj, frame):
+    for source in GAIT_SOURCES:
+        g = source(obj, frame)
+        if g is not None:
+            return g
+    return None
 
 
 def joints(obj, frame=None):

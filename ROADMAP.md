@@ -255,6 +255,14 @@ effects · GPU XPBD cloth · GPU FLIP · GPU smoke/fire → OpenVDB · muzzle fl
 ### Phase 7: Humans
 Parametric human + auto-rig · Jolt ragdoll blend · jiggle/correctives · RVO crowds.
 
+- [x] Parametric human (`core/humanoid.py`): height and build drive a 17-bone skeleton and a skinned mannequin built from lathed limbs; weights blend at every joint, and linear blend skinning runs natively (`core.skin`). Pose channels (`pose.<bone>`, Euler degrees about the body's axes) are keyable; `human.set / pose / pose_reset / bones`
+- [x] Motion capture (`core/mocap.py`): CMU ASF/AMC clips from the bundled library or a file, retargeted onto any body (rest-direction alignment per bone, root path scaled by leg length, feet fitted to the ground, resampled to the scene rate); start, speed, loop with root carry-over, blend weight. `human.mocap_search / apply / clear / bake`
+- [x] Ragdolls on Jolt (`sim/ragdoll.py`): 14 convex-hull segments joined by hinges and swing-twist cones with human limits; kinematic while following the animation, dynamic from Start, a frame or an impact (bullets or anything faster than 2 m/s); motors pull toward the animated pose by `joint_stiffness`; they land on scenery through a ragdoll-only collision layer. `human.ragdoll / ragdoll_state / ragdoll_remove`
+- [x] Joint correctives and soft tissue: bent elbows, knees, shoulders and hips keep their volume (`core.preserve_volume`); the Muscle / Skin simulation (`sim/muscle.py`) adds spring jiggle on belly, chest, glutes, thighs and upper arms (following the ragdoll too) and biceps / calf bulges. `human.muscle`
+- [x] Crowds (`sim/crowd.py`, `core.Crowd` in `cpp/src/human.cpp`): ORCA reciprocal avoidance with obstacle half-planes, a little per-agent jitter and a keep-right lean that break symmetric jams, and visibility-graph routing round the meshes in the way. A Crowd emitter owns its HUMAN agents (varied height, build and pace) with Wander / Go To Goal / Flee / Follow Path behaviours, smooth turning and cached frames. `crowd.set / state / clear`
+- [x] Procedural walk (`core/gait.py`): walk / jog / run / sneak cycles whose phase follows the distance covered (no foot skating), with arm swing, pelvis bob and sway; drives crowd agents and humans with keyed motion (`human.walk`, the Locomotion simulation)
+- [ ] Foot IK on uneven ground; crowd agents reacting to hits (ragdoll per agent); instanced agents for very large crowds
+
 ### Phase 8: Animation, film and sound
 F-curves + Graph Editor · camera tools · video editor · FFmpeg output · miniaudio · DSP sound graph ·
 auto-placed sim sounds · spatial audio + reverb zones.

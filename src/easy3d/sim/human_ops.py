@@ -1,6 +1,8 @@
 """Human operators for agents and the UI: body shape, poses, motion capture (core/humanoid.py,
 core/mocap.py). Ragdoll, muscle and crowd operators live with their simulations."""
 
+import math
+
 from ..core import anim, events, humanoid, mocap
 from ..core.operators import BOOL, INTEGER, NUMBER, STRING, VEC3, described, enum, operator, schema
 
@@ -280,5 +282,126 @@ def op_muscle(ctx, object=None, jiggle=None, fat_layer=None, muscle_stiffness=No
                        ("damping", damping), ("bulge", bulge)):
         if value is not None:
             st[key] = max(0.0, min(3.0 if key == "jiggle" else 1.0, float(value)))
+    events.emit("simulation")
+    return {"object": obj.name, "settings": dict(st)}
+
+
+# -- crowds and procedural walking -------------------------------------------------------------------
+BEHAVIORS = {"WANDER": "Wander", "GO_TO_GOAL": "Go To Goal", "GOAL": "Go To Goal", "FLEE": "Flee",
+             "FOLLOW_PATH": "Follow Path", "PATH": "Follow Path"}
+GAITS = {"WALK": "Walk", "JOG": "Jog", "RUN": "Run", "SNEAK": "Sneak"}
+
+
+def _crowd(ctx, name=None):
+    obj = ctx.scene.active if name is None else next((o for o in ctx.scene.objects if o.name == name), None)
+    if obj is None:
+        raise ValueError(f"No object named {name}" if name else "No active object")
+    if "crowd" not in obj.simulations:
+        if obj.type == "HUMAN" and obj.props.get("crowd"):
+            return _crowd(ctx, obj.props["crowd"])
+        raise ValueError(f"{obj.name} is not a crowd emitter (object.add kind=CROWD)")
+    return obj
+
+
+def _choice(table, value, what):
+    key = str(value).upper().replace(" ", "_")
+    if key not in table:
+        raise ValueError(f"{what}: {', '.join(sorted(set(table.values())))}")
+    return table[key]
+
+
+@operator("crowd.set", "Crowd",
+          "Set up a crowd emitter (object.add kind=CROWD) and make its agents: agent_count humans spawned within "
+          "spawn_radius metres of it, walking at walk_speed m/s (each a little faster or slower: "
+          "speed_variation) and keeping avoidance_radius metres from each other and from obstacles (the "
+          "scene's meshes standing in the way). behavior WANDER (roam), GO_TO_GOAL (walk to the goal object "
+          "and gather round it), FLEE (run from the goal object, or the emitter) or FOLLOW_PATH (walk path: "
+          "object names separated by commas, in order, looping). gait WALK, JOG, RUN or SNEAK. seed varies "
+          "the spawn spots, bodies and choices. scene.frame_set plays it; agents walk with a procedural gait.",
+          params=schema(object=described(STRING, "Crowd emitter; default: the active object"),
+                        agent_count=INTEGER, spawn_radius=NUMBER, walk_speed=NUMBER, speed_variation=NUMBER,
+                        avoidance_radius=NUMBER, behavior=enum("WANDER", "GO_TO_GOAL", "FLEE", "FOLLOW_PATH"),
+                        goal=STRING, path=STRING, gait=enum(*GAITS), height_variation=NUMBER, seed=INTEGER))
+def op_crowd_set(ctx, object=None, agent_count=None, spawn_radius=None, walk_speed=None, speed_variation=None,
+                 avoidance_radius=None, behavior=None, goal=None, path=None, gait=None, height_variation=None,
+                 seed=None):
+    from . import crowd as C
+    obj = _crowd(ctx, object)
+    st = obj.simulations["crowd"].settings
+    if agent_count is not None:
+        st["agent_count"] = max(0, min(500, int(agent_count)))
+    for key, value, lo, hi in (("spawn_radius", spawn_radius, 0.5, 500.0), ("walk_speed", walk_speed, 0.0, 12.0),
+                               ("speed_variation", speed_variation, 0.0, 1.0),
+                               ("avoidance_radius", avoidance_radius, 0.1, 3.0),
+                               ("height_variation", height_variation, 0.0, 0.3)):
+        if value is not None:
+            st[key] = max(lo, min(hi, float(value)))
+    if behavior is not None:
+        st["behavior"] = _choice(BEHAVIORS, behavior, "behavior")
+    if gait is not None:
+        st["gait"] = _choice(GAITS, gait, "gait")
+    for key, value in (("goal", goal), ("path", path)):
+        if value is not None:
+            st[key] = str(value)
+    if seed is not None:
+        st["seed"] = int(seed)
+    made = C.populate(ctx.scene, obj)
+    events.emit("simulation")
+    return {"object": obj.name, "agents": [o.name for o in made], "settings": dict(st)}
+
+
+@operator("crowd.state", "Crowd State",
+          "Where a crowd's agents are at the current frame: name, world xy, heading (degrees about Z; 0 faces "
+          "-Y) and speed (m/s); plus the closest any two agents come right now.",
+          params=schema(object=described(STRING, "Crowd emitter (or one of its agents); default: the active object")))
+def op_crowd_state(ctx, object=None):
+    from . import crowd as C
+    obj = _crowd(ctx, object)
+    r = C.run(ctx.scene, obj)
+    if r is None:
+        return {"object": obj.name, "agents": []}
+    states = r.at(ctx.scene.frame_current)
+    names = [ref().name if ref() else None for ref in r.members]
+    closest = min((math.dist(a[:2], b[:2]) for k, a in enumerate(states) for b in states[k + 1:]), default=None)
+    return {"object": obj.name, "frame": ctx.scene.frame_current,
+            "agents": [{"name": n, "xy": [round(s[0], 3), round(s[1], 3)], "heading": round(s[2], 1),
+                        "speed": round(s[3], 3)} for n, s in zip(names, states)],
+            "closest": round(closest, 3) if closest is not None else None,
+            "obstacles": len(r.polys)}
+
+
+@operator("crowd.clear", "Remove Crowd Agents", "Delete a crowd's agents (the emitter stays; crowd.set makes them again).",
+          params=schema(object=described(STRING, "Crowd emitter; default: the active object")), destructive=True)
+def op_crowd_clear(ctx, object=None):
+    from . import crowd as C
+    obj = _crowd(ctx, object)
+    gone = C.agents(ctx.scene, obj)
+    for o in gone:
+        ctx.scene.unlink(o)
+    C._CACHE.pop(id(obj), None)
+    events.emit("simulation")
+    return {"object": obj.name, "removed": [o.name for o in gone]}
+
+
+@operator("human.walk", "Procedural Walk",
+          "Make a human walk along its keyed location: a walk, jog, run or sneak cycle (gait) whose pace follows "
+          "how fast it moves, with feet that do not skate; it stands when it stops. stride_length in metres (0 = "
+          "from its height), arm_swing 0..2. Key the location (and rotation, to face the way it walks) with "
+          "anim.keyframe_insert. remove=true stops it.",
+          params=schema(object=HUMAN, gait=enum(*GAITS), stride_length=NUMBER, arm_swing=NUMBER, remove=BOOL))
+def op_walk(ctx, object=None, gait=None, stride_length=None, arm_swing=None, remove=False):
+    from . import base
+    obj = human(ctx, object)
+    if remove:
+        obj.simulations.pop("locomotion", None)
+        events.emit("simulation")
+        return {"object": obj.name, "removed": True}
+    st = base.add_simulation(obj, "locomotion").settings
+    if gait is not None:
+        st["gait"] = _choice(GAITS, gait, "gait")
+    if stride_length is not None:
+        st["stride_length"] = max(0.0, min(3.0, float(stride_length)))
+    if arm_swing is not None:
+        st["arm_swing"] = max(0.0, min(2.0, float(arm_swing)))
     events.emit("simulation")
     return {"object": obj.name, "settings": dict(st)}

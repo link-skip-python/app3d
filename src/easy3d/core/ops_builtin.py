@@ -158,6 +158,10 @@ def add(ctx, kind="CUBE", name=None, location=None, subdivisions=None, size=None
         elif obj.type in ("LIGHT", "CAMERA"):
             obj.location.z += 4.0
     scene.link(obj)
+    if kind == "CROWD":
+        from ..sim import crowd as _crowd
+        _crowd.populate(scene, obj)
+        scene.select(obj)
     log.info(f"Added {obj.name}")
     return obj
 

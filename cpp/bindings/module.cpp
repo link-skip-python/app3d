@@ -619,6 +619,26 @@ PYBIND11_MODULE(_core, m) {
         py::arg("posed"), py::arg("pair"), py::arg("amount"), py::arg("pivot"), py::arg("pivot_bone"), py::arg("axis"),
         py::arg("mats"), py::arg("strength") = 1.0,
         "Joint correctives on skinned vertices (see human.hpp): returns the corrected flat xyz.");
+    py::class_<Crowd>(m, "Crowd",
+                      "Crowd avoidance on the ground plane (ORCA): agents take the velocity nearest their preferred "
+                      "one that avoids each other and polygon obstacles (sim/crowd.py).")
+        .def(py::init<>())
+        .def_readwrite("time_horizon", &Crowd::time_horizon)
+        .def_readwrite("obstacle_horizon", &Crowd::obstacle_horizon)
+        .def_readwrite("neighbor_dist", &Crowd::neighbor_dist)
+        .def_readwrite("max_neighbors", &Crowd::max_neighbors)
+        .def_readwrite("keep_right", &Crowd::keep_right)
+        .def("add_agent", &Crowd::add_agent, py::arg("x"), py::arg("y"), py::arg("radius"), py::arg("max_speed"))
+        .def_property_readonly("agent_count", &Crowd::agent_count)
+        .def("set_preferred", &Crowd::set_preferred, py::arg("agent"), py::arg("vx"), py::arg("vy"))
+        .def("set_position", &Crowd::set_position, py::arg("agent"), py::arg("x"), py::arg("y"))
+        .def("set_max_speed", &Crowd::set_max_speed, py::arg("agent"), py::arg("max_speed"))
+        .def("add_obstacle", &Crowd::add_obstacle, py::arg("xy"), "A closed polygon: x, y pairs.")
+        .def("step", &Crowd::step, py::arg("dt"), py::call_guard<py::gil_scoped_release>())
+        .def("plan", &Crowd::plan, py::arg("x0"), py::arg("y0"), py::arg("x1"), py::arg("y1"), py::arg("clearance"),
+             "Waypoints (x, y flat, goal last) around the obstacles keeping `clearance`.")
+        .def("positions", &Crowd::positions)
+        .def("velocities", &Crowd::velocities);
     py::class_<LiquidSettings>(m, "LiquidSettings", "Liquid (FLIP) solver settings (see flip.hpp).")
         .def_readwrite("gravity", &LiquidSettings::gravity)
         .def_readwrite("flip_ratio", &LiquidSettings::flip_ratio)
