@@ -103,6 +103,8 @@ def _fresh_scene(settings):
     for k, d in (settings.get("node_trees") or {}).items():
         scene.node_trees[k] = NodeTree.from_dict(d)
     scene.sound = dict(settings.get("sound") or {})
+    scene.markers = [dict(m) for m in settings.get("markers") or []]
+    scene.strips = [dict(s) for s in settings.get("strips") or []]
     tracks = settings.get("sequencer")
     if tracks is not None:
         scene.sequencer.tracks = [Track(**{**t, "clips": [Clip(**c) for c in t.get("clips", [])]}) for t in tracks]

@@ -42,6 +42,9 @@ Camera moves: `camera.track_to target=Hero` (keeps looking at it), `camera.shake
 (or WALK, RUN, VEHICLE, EARTHQUAKE, EXPLOSION with frame_start / frame_end), `camera.orbit
 target=Statue degrees=360`, `camera.dolly target=Hero distance_end=3 zoom=true` (dolly zoom),
 `camera.focus target=Hero fstop=1.8` (depth of field that follows it).
+Shots: `marker.add frame=40 camera=Close` cuts to that camera from frame 40 (`marker.list` shows the
+shots). `edit.title text="..." frame_start=10 position=LOWER_THIRD`, `edit.fade mode=IN` / `OUT`
+and `edit.image` draw over the rendered frames.
 
 ## Modifiers and Geometry Nodes
 Modifiers change what is rendered without touching the mesh:

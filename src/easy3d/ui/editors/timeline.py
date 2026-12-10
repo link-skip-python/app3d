@@ -63,6 +63,39 @@ class TimelineRuler(QWidget):
             p.setBrush(QColor("#f0b030" if active else "#c8c8c8"))
             p.drawPolygon(QPolygonF([QPointF(x, 38), QPointF(x + 6, 44), QPointF(x, 50), QPointF(x - 6, 44)]))
 
+        # strips (titles, fades, images: core/edit.py) along the bottom, markers / shots above them
+        colors = {"TITLE": "#4f9fd8", "FADE": "#777777", "IMAGE": "#9a6fd0"}
+        lanes = []      # last frame used per lane: overlapping strips stack upward
+        for st in getattr(s, "strips", []) or []:
+            lane = next((k for k, end in enumerate(lanes) if end < st["frame_start"]), len(lanes))
+            if lane == len(lanes):
+                lanes.append(st["frame_end"])
+            lanes[lane] = st["frame_end"]
+            x0, x1 = self._x_for(st["frame_start"]), self._x_for(st["frame_end"])
+            r = QRectF(x0, self.height() - 14 - 12 * lane, max(3, x1 - x0), 10)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(colors.get(st.get("type"), "#888")))
+            p.drawRoundedRect(r, 3, 3)
+            label = st.get("text") or (f"fade {st.get('mode', '').lower()}" if st.get("type") == "FADE" else "image")
+            p.setPen(QColor("white"))
+            small = QFont(font)
+            small.setPointSizeF(7)
+            p.setFont(small)
+            first = str(label).splitlines()[0] if str(label) else ""
+            p.drawText(r.adjusted(3, -2, -2, 2), Qt.AlignmentFlag.AlignVCenter, first)
+            p.setFont(font)
+        for m in getattr(s, "markers", []) or []:
+            x = self._x_for(m["frame"])
+            cam = bool(m.get("camera"))
+            p.setPen(QPen(QColor("#d9d9d9" if not cam else "#7fd0ff"), 1, Qt.PenStyle.DashLine))
+            p.drawLine(QPointF(x, 22), QPointF(x, self.height() - 16))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#7fd0ff" if cam else "#d9d9d9"))
+            p.drawPolygon(QPolygonF([QPointF(x, 30), QPointF(x + 5, 24), QPointF(x - 5, 24)]))
+            p.setPen(QColor("#7fd0ff" if cam else theme.TEXT_DIM))
+            p.drawText(QRectF(x + 6, 22, 140, 14), Qt.AlignmentFlag.AlignLeft,
+                       ("🎥 " if cam else "") + str(m.get("name", "")))
+
         # playhead
         x = self._x_for(s.frame_current)
         p.setPen(QPen(QColor(theme.ACCENT), 2))

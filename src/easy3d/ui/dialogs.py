@@ -199,6 +199,8 @@ class AnimationRenderWindow(QDialog):
         from ..render import output
         if result is None:
             raise RuntimeError("the render engine produced no image")
+        from ..core import edit
+        edit.finish(self.ctx.scene, self.frames[self.index], result)
         self._preview(result.rgba, result.width, result.height)
         path = self.paths[self.index]
         output.save(result, path, self.file_format)
@@ -276,6 +278,8 @@ class VideoRenderWindow(AnimationRenderWindow):
         from ..render import video
         if result is None:
             raise RuntimeError("the render engine produced no image")
+        from ..core import edit
+        edit.finish(self.ctx.scene, self.frames[self.index], result)
         self._preview(result.rgba, result.width, result.height)
         video.add_frame(self.writer, result.rgba, result.width, result.height)
         self.index += 1

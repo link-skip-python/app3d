@@ -135,6 +135,8 @@ class Scene:
         self.world = WorldSettings()
         self.sequencer = None           # audio.sequencer.Sequencer, set at startup
         self.sound = {}                 # scene sound settings (audio/scene_audio.py SETTINGS)
+        self.markers = []               # [{frame, name, camera}]: shots (core/edit.py)
+        self.strips = []                # titles, fades and images over the render (core/edit.py)
         self.node_trees = {}            # non-material trees: "GEOMETRY", "SOUND", ...
 
     # -- objects --------------------------------------------------------------

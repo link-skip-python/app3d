@@ -109,6 +109,21 @@ def iso_time(text):
         return None
 
 
+def today_stats():
+    """(commits, lines added, lines removed) since midnight."""
+    out = git("log", "--since=midnight", "--shortstat", "--format=format:@")
+    commits = out.count("@")
+    plus = minus = 0
+    for line in out.splitlines():
+        for part in line.split(","):
+            part = part.strip()
+            if "insertion" in part:
+                plus += int(part.split()[0])
+            elif "deletion" in part:
+                minus += int(part.split()[0])
+    return commits, plus, minus
+
+
 def git(*args):
     try:
         out = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, timeout=5,
@@ -131,6 +146,8 @@ class Monitor:
         self.dirty_shown = 0.0     # animated uncommitted-files count
         self.dirty, self.log = 0, ""
         self.ci = None             # latest CI run (ci_poll thread)
+        self.today = (0, 0, 0)     # commits, +lines, -lines today
+        self.today_shown = [0.0, 0.0, 0.0]
         self.code_time = os.path.getmtime(os.path.abspath(__file__))
         root.title("What Claude is doing")
         root.configure(bg=BG)
@@ -177,6 +194,7 @@ class Monitor:
         self._label(self.right, "image_time", DIM, 16, "normal", fill="x", padx=14)
         self._label(self.right, "files", DIM, 15, "normal", fill="x", padx=14, pady=(18, 0))
         self._label(self.right, "git", DIM, 15, "normal", fill="x", padx=14, pady=(10, 0))
+        self._label(self.right, "today", GOOD, 17, "bold", fill="x", padx=14, pady=(10, 0))
         self.apply_fonts()
         self.root.bind("<Configure>", lambda e: self.wrap())
         threading.Thread(target=ci_poll, args=(self,), daemon=True).start()
@@ -287,6 +305,12 @@ class Monitor:
             text="Files just changed\n" + "\n".join(f"{ago(now - t):>12}   {name}" for t, name in self.files))
         self.set("git", text=f"Uncommitted files: {self.dirty_shown:.0f}\nLast commits:\n{self.log}")
         self.show_ci(now)
+        for k in range(3):   # ease the day's counters toward their values
+            self.today_shown[k] += (self.today[k] - self.today_shown[k]) * 0.06
+            if abs(self.today[k] - self.today_shown[k]) < 0.5:
+                self.today_shown[k] = float(self.today[k])
+        c, a, r = self.today_shown
+        self.set("today", text=f"Today:  {c:.0f} commits   +{a:,.0f}  −{r:,.0f} lines")
         self.root.after(33, self.animate)
 
     def show_ci(self, now):
@@ -373,6 +397,9 @@ class Monitor:
             self.last_change = max(self.last_change, self.files[0][0])
         self.log = git("log", "-3", "--format=%cr  ·  %<(48,trunc)%s")
         self.dirty = len([l for l in git("status", "--porcelain").splitlines() if l.strip()])
+        self.refresh_n = getattr(self, "refresh_n", 0) + 1
+        if self.refresh_n % 20 == 1:     # every ~30 s
+            self.today = today_stats()
         image = st.get("image")
         if image and os.path.exists(image):
             self.show_image(image)

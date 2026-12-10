@@ -61,6 +61,8 @@ def _render(scene, width=None, height=None, samples=None, denoise=None):
         r.samples, r.use_denoising = saved
     if result is None:
         raise RuntimeError("the render engine produced no image")
+    from ..core import edit
+    edit.finish(scene, scene.frame_current, result)   # titles, fades and images over the picture
     return result, engine, w, h
 
 
