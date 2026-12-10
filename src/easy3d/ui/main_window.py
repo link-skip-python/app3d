@@ -28,7 +28,8 @@ from ..core.mathutils import Mat4
 from ..render import get_engine, pathtracer
 from . import file_ui, menus
 from .addon_api import AddonAPI
-from .dialogs import AnimationRenderWindow, OperatorSearch, PreferencesDialog, RenderWindow
+from .dialogs import AnimationRenderWindow, PreferencesDialog, RenderWindow
+from .search import install as install_search
 from .editors.asset_browser import AssetBrowser
 from .editors.info_log import InfoLog
 from .editors.node_editor import NodeEditor
@@ -115,6 +116,8 @@ class MainWindow(QMainWindow):
         self.setStatusBar(AppStatusBar(ctx))
         self._register_ui_operators()
         self._build_menubar()
+        self.top_search = install_search(self, ctx)
+        events.subscribe("show_help", self._show_help)
         self.viewport.setFocus()
 
         # -- files, undo, autosave ----------------------------------------------------------
@@ -281,10 +284,24 @@ class MainWindow(QMainWindow):
         return win
 
     def _search(self):
-        dlg = OperatorSearch(self)
-        dlg.move(self.mapToGlobal(self.rect().center()) - dlg.rect().center())
+        self.top_search.focus()
+
+    def _show_help(self, heading):
+        from PySide6.QtWidgets import QDialog, QTextBrowser, QVBoxLayout
+        from .search import help_sections
+        body = dict(help_sections()).get(heading)
+        if body is None:
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Help: {heading}")
+        dlg.resize(640, 460)
+        lay = QVBoxLayout(dlg)
+        tb = QTextBrowser()
+        tb.setOpenExternalLinks(True)
+        tb.setMarkdown("## " + heading + 2 * chr(10) + body)
+        lay.addWidget(tb)
         dlg.show()
-        dlg.edit.setFocus()
+        self._help_dialog = dlg
 
     def _fullscreen(self):
         self.showNormal() if self.isFullScreen() else self.showFullScreen()

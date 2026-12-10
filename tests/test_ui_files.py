@@ -396,3 +396,29 @@ def test_asset_browser(ctx, win):
     ab.view.grab()
     assert ab._proc is None                                # no preview rendering under tests
     ab.close()
+
+
+def test_top_bar_search(ctx, win):
+    from easy3d.ui import search
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    assert [(r.kind, r.title) for r in search.results(ctx, "cube")][0] == ("add", "Add Cube")
+    assert search.results(ctx, "undo")[0].title == "Undo"
+    assert search.results(ctx, "gold")[0].key == "mat_gold"
+    assert any(r.kind == "help" for r in search.results(ctx, "cloth"))
+    assert search.results(ctx, "   ") == []
+    box = win.top_search
+    win.show()
+    box.focus()
+    QTest.keyClicks(box, "add cube")
+    assert box.results and box.results[0].title == "Add Cube"
+    n = len(ctx.scene.objects)
+    QTest.keyClick(box, Qt.Key.Key_Return)
+    assert len(ctx.scene.objects) == n + 1 and ctx.scene.active.name.startswith("Cube")
+    assert box.text() == ""
+    # an editor result opens its tab
+    search.run(ctx, next(r for r in search.results(ctx, "graph editor") if r.kind == "editor"))
+    assert win.bottom.currentIndex() == win.editor_tabs["GRAPH"]
+    search.run(ctx, next(r for r in search.results(ctx, "help rigid") if r.kind == "help"))
+    assert win._help_dialog.windowTitle() == "Help: Rigid bodies"
+    win._help_dialog.close()
