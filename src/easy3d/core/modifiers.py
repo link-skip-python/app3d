@@ -45,6 +45,8 @@ def _copy(mesh):
     m.smooth_angle = mesh.smooth_angle
     if mesh.colors_valid():
         m.vertex_colors = list(mesh.vertex_colors)
+    fm = getattr(mesh, "face_material", None)
+    m.face_material = list(fm) if fm is not None and len(fm) == len(mesh.faces) else None
     return m
 
 
@@ -113,6 +115,8 @@ def evaluated(obj, scene=None, render=False):
     out = entry[1] if entry is not None else Mesh(name=obj.data.name)
     out.verts, out.faces, out.uvs = mesh.verts, mesh.faces, mesh.uvs
     out.vertex_colors = mesh.vertex_colors if mesh.colors_valid() else None
+    fm = getattr(mesh, "face_material", None)
+    out.face_material = fm if fm is not None and len(fm) == len(mesh.faces) else None
     out.smooth_angle = mesh.smooth_angle
     out.touch()
     _cache[(id(obj), render)] = (key, out)

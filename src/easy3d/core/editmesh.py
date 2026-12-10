@@ -158,7 +158,9 @@ def _carry_vertex_attrs(mesh, source, new_verts):
 def _set(mesh, verts, faces, uvs, sel_verts=None, sel_faces=None, compact=True):
     """Install new geometry: drops degenerate faces and duplicate faces, then unused vertices
     (renumbering the selection), and bumps the mesh version."""
-    keep_f, keep_uv, seen = [], [], set()
+    from .matslots import carry
+    slots = carry(mesh.faces, getattr(mesh, "face_material", None), faces, len(mesh.verts))
+    keep_f, keep_uv, keep_slot, seen = [], [], [], set()
     face_map = {}
     for i, f in enumerate(faces):
         f, uv = _clean_face(f, uvs[i] if uvs is not None else None)
@@ -171,6 +173,7 @@ def _set(mesh, verts, faces, uvs, sel_verts=None, sel_faces=None, compact=True):
         face_map[i] = len(keep_f)
         keep_f.append(f)
         keep_uv.append(uv)
+        keep_slot.append(slots[i] if slots is not None else 0)
     sel_faces = {face_map[i] for i in (sel_faces or ()) if i in face_map}
     source = list(range(len(verts)))
     if compact:
@@ -186,6 +189,7 @@ def _set(mesh, verts, faces, uvs, sel_verts=None, sel_faces=None, compact=True):
     mesh.verts = [_v(p) for p in verts]
     mesh.faces = keep_f
     mesh.uvs = [tuple(tuple(c) for c in uv) for uv in keep_uv] if uvs is not None else None
+    mesh.face_material = keep_slot if slots is not None else None
     mesh.selected_verts = sel_verts
     mesh.selected_faces = sel_faces
     mesh.touch()

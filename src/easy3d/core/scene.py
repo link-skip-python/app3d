@@ -18,6 +18,7 @@ class Mesh:
         self.selected_verts: set[int] = set()   # Edit Mode selection
         self.selected_faces: set[int] = set()   # Face select (explicit: see core/editmesh.py)
         self.vertex_colors = None       # Vertex Paint: (r, g, b, a) sRGB per vertex, or None
+        self.face_material = None       # material slot per face, or None: the active one (core/matslots.py)
         self.vertex_groups = {}         # Weight Paint: group name -> weight (0..1) per vertex
         self.active_group = None        # the group Weight Paint draws into
         self.version = 0                # bump with touch() after editing verts/faces (GPU re-upload)
@@ -42,6 +43,7 @@ class Mesh:
         m.smooth_angle = self.smooth_angle
         m.uvs = list(self.uvs) if self.uvs is not None else None
         m.vertex_colors = list(self.vertex_colors) if self.vertex_colors is not None else None
+        m.face_material = list(self.face_material) if self.face_material is not None else None
         m.vertex_groups = {k: list(v) for k, v in self.vertex_groups.items()}
         m.active_group = self.active_group
         return m

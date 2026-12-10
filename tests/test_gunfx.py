@@ -180,3 +180,21 @@ def test_dust_and_smoke_are_grid_volumes_around_their_puffs(ctx):
     ref = fx["dust"].materials[0].node_tree.nodes[-1].values.get("density_grid")
     call("scene.frame_set", frame=13)                  # a new grid each frame; the old one is gone
     assert volumes.procedural(ref) is None
+
+
+def test_a_round_through_a_plank_leaves_a_hole_on_each_side_and_spalls_out_the_back(ctx):
+    _scene(ctx)
+    call("object.add", kind="CUBE", name="Plank")
+    call("object.transform_set", location=[2.05, 0, 1], scale=[0.05, 1, 1])     # 10 cm, faces at 2.0 and 2.1
+    call("ballistics.material_set", object="Plank", material="Wood")
+    call("object.add", kind="CUBE", name="Gun")
+    call("object.transform_set", location=[0, 0, 1], scale=[0.1, 0.02, 0.02])
+    call("ballistics.add", fire_frame=2)
+    entry, out = call("ballistics.impacts")[:2]
+    assert out["exit"]
+    call("scene.frame_set", frame=int(math.ceil(out["frame"])) + 1)
+    fx = _fx(ctx)
+    xs = [v.x for v in fx["holes"].data.verts]
+    assert any(abs(x - 1.9996) < 1e-3 for x in xs) and any(abs(x - 2.1004) < 1e-3 for x in xs)
+    behind = [v for v in fx["debris"].data.verts if v.x > 2.11]
+    assert behind                                     # splinters thrown out of the back

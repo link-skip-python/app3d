@@ -25,7 +25,7 @@ import os
 
 from PySide6.QtGui import QColor, QImage
 
-from ...core import log, models, modifiers
+from ...core import log, matslots, models, modifiers
 from ...core.native import core
 from ...core.scene import Mesh
 from ...render import device, pathtracer
@@ -74,15 +74,15 @@ class GpuRenderer:
         device.collect_garbage(live)
 
     @staticmethod
-    def _mesh_material(viewport, obj):
-        mat = obj.material()
+    def _mesh_material(viewport, obj, mat=False):
+        mat = obj.material() if mat is False else mat
         if viewport.ctx.shading in ("MATERIAL", "RENDERED") and mat is not None:
             em = tuple(c * mat.emission_strength for c in mat.emission)
             return [mat.metallic, mat.roughness, *em]
         return [0.0, 0.5, 0.0, 0.0, 0.0]
 
     @staticmethod
-    def _base_color_texture(viewport, obj, mesh):
+    def _base_color_texture(viewport, obj, mesh, mat=False):
         """Texture slot of the image on the material's Base Color, shown in Material Preview (and in
         Solid while texture painting); None without one, without UVs or without a ray-tracing GPU."""
         ctx = viewport.ctx
@@ -93,7 +93,7 @@ class GpuRenderer:
         from ...render import device, textures
         if not device.ray_tracing() or not uvs.valid(mesh):
             return None
-        mat = obj.material()
+        mat = obj.material() if mat is False else mat
         node = texpaint._base_color_image(mat) if mat is not None else None
         if node is None:
             return None
@@ -114,13 +114,16 @@ class GpuRenderer:
             if isinstance(mesh, Mesh) and not raw:
                 mesh = modifiers.evaluated(obj, scene)   # Edit / paint modes show the mesh being edited
             if isinstance(mesh, Mesh) and mesh.faces:
-                color = tuple(viewport._object_color(obj))
-                if getattr(mesh, "show_weights", None) is not None or mesh.colors_valid():
-                    color = (1.0, 1.0, 1.0)   # the colour layer is the colour
-                tex = self._base_color_texture(viewport, obj, mesh)
-                if tex is not None:
-                    color = (1.0, 1.0, 1.0)   # the image is the colour
-                parts = [(mesh, color, self._mesh_material(viewport, obj), tex)]
+                parts = []
+                # one part per material slot the faces use (Edit / paint modes: the mesh being edited)
+                for mat, sub in ([(obj.material(), mesh)] if raw else matslots.parts(obj, mesh)):
+                    color = tuple(viewport._object_color(obj, mat))
+                    if getattr(mesh, "show_weights", None) is not None or sub.colors_valid():
+                        color = (1.0, 1.0, 1.0)   # the colour layer is the colour
+                    tex = self._base_color_texture(viewport, obj, sub, mat)
+                    if tex is not None:
+                        color = (1.0, 1.0, 1.0)   # the image is the colour
+                    parts.append((sub, color, self._mesh_material(viewport, obj, mat), tex))
             elif models.has_model(obj):
                 parts = [(p.mesh, p.color, [p.metallic, p.roughness, *p.emission], None)
                          for p in models.display_parts(obj)]

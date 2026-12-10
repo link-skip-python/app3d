@@ -20,6 +20,7 @@ Easy3D is a Blender-like 3D suite. You drive it through MCP tools. Each operator
 | Add things | `object_add` (kind = CUBE, UV_SPHERE, CAMERA, LIGHT_AREA, GUN, TARGET, HUMAN, ...) |
 | Move / rotate / scale | `object_transform_set` |
 | Colour, roughness, metal | `material_set` |
+| Several materials on one mesh | `material_new` per material, then `material_assign` (faces + slot) |
 | Physics and VFX | `sim_add`, `sim_set` (see the settings returned by `sim_add`) |
 | Ready-made setups | `list_presets`, then `preset_apply` |
 | Timing | `scene_frame_range_set`, `scene_frame_set` |
@@ -77,13 +78,16 @@ start (let a pile settle, then apply). `initial_velocity` throws an object.
 
 To make something shatter, `rigidbody.fracture` it (`pieces`, and `impact=[x, y, z]` with `spread`
 for small shards where it is hit): the pieces sleep until something hits them, e.g. a sphere added
-with `rigidbody.add` and `initial_velocity` aimed at the wall.
+with `rigidbody.add` and `initial_velocity` aimed at the wall. The cut faces get their own material (`interior_color` or
+`interior_material`; by default a rougher, darker copy of the object's).
 
 ## Guns and bullets
 `object.add kind=GUN` (or RIFLE, or any mesh) then `ballistics.add aim_at=[x, y, z]` makes it fire
 along its +X at `fire_frame` (`rounds`, `fire_rate`, `spread_deg`, `muzzle_velocity`). Rounds drop
 and slow down, push rigid bodies, shatter fractured walls, stop in other meshes and ricochet off
-shallow surfaces. Bullets are far too fast to see at real speed: `scene.physics_set time_scale=0.001`
+shallow surfaces. They go through what their energy allows: set what an object is made of with
+`ballistics.material_set` (Wood, Glass, Metal, Drywall...; otherwise guessed from its material,
+else Concrete). Bullets are far too fast to see at real speed: `scene.physics_set time_scale=0.001`
 puts the whole physics world in slow motion. `ballistics.impacts` lists every hit.
 Guns come with effects: a muzzle flash with its light, sparks, debris, dust and smoke, and bullet
 holes. Change or switch them off with `ballistics.effects` (e.g. `muzzle_flash=false`,

@@ -7,10 +7,17 @@ the bullet's mass) in short steps; each step is a ray cast through the Jolt worl
 so bullets hit rigid bodies where they are at that instant (and wake sleeping fracture pieces) and
 also hit every other visible mesh, which joins that world as ray-only scenery that bodies ignore.
 
-On a hit, a round either glances off (when it meets the surface flatter than ``ricochet_angle``,
-keeping 60 % of its speed) or stops and stays embedded, riding along if the body moves. Its momentum
-(times ``impulse_scale``, for drama) pushes the body at the hit point. Each hit is an impact event:
-frame, position, normal, speed, energy, object; effects and sounds read them.
+On a hit, a round either glances off (when it meets the surface flatter than ``ricochet_angle``
+times the material's knack for it, keeping 60 % of its speed), goes through, or stops and stays
+embedded, riding along if the body moves. Going through costs energy: the material's resistance
+(``MATERIALS``, a cinematic stand-in in MPa) times the round's frontal area per metre of material,
+measured from where it enters to where it would come out (an open surface such as a plane counts
+as a 2 mm sheet). A round that gets through flies on, slower and a little deflected. The material
+is the object's ``props["ballistic_material"]`` (``ballistics.material_set``) or a guess from its
+look (glass, metal, wood...), else concrete. The momentum the round loses (times
+``impulse_scale``, for drama) pushes the body at the hit point. Each hit is an impact event: frame,
+position, normal, speed, energy, object, material, ricochet / penetrated / exit (the far side of a
+penetration); effects and sounds read them.
 
 ``scene.time_scale`` slows the whole physics world: at 0.001 a 370 m/s pistol round crosses 1.5 cm
 per frame at 24 fps, so it can be watched leaving the barrel. Bullet objects (``<gun>_round_###``,
@@ -19,12 +26,26 @@ their round is fired.
 """
 
 import math
+import random
+import zlib
 
 from ..core import anim, modifiers
 from ..core.mathutils import Mat4, Vec3
 from ..core.scene import Mesh
 
 AIR_DENSITY = 1.225      # kg/m^3, sea level
+SHEET = 0.002            # m: an open surface (a single plane) is a sheet this thick
+# Effective resistance (MPa): a round can push through energy / (resistance x frontal area) metres.
+# 9 mm pistol (~430 J): ~2 cm of concrete, ~35 cm of wood, ~3 mm of steel; any glass pane, drywall.
+MATERIALS = {"Concrete": 300.0, "Brick": 200.0, "Wood": 20.0, "Drywall": 3.0, "Glass": 30.0, "Metal": 2000.0,
+             "Flesh": 30.0, "Soft": 1.0}
+RICOCHET = {"Metal": 1.5, "Concrete": 1.0, "Brick": 1.0, "Glass": 0.7, "Wood": 0.6, "Drywall": 0.0, "Flesh": 0.0,
+            "Soft": 0.0}   # x ricochet_angle: how readily rounds glance off it
+_GUESS = (("Glass", ("glass", "window", "pane")), ("Wood", ("wood", "plank", "timber", "oak", "pine", "plywood")),
+          ("Drywall", ("drywall", "plaster", "gypsum", "cardboard", "paper")), ("Brick", ("brick",)),
+          ("Metal", ("metal", "steel", "iron", "alumin", "chrome", "copper", "brass")),
+          ("Flesh", ("skin", "flesh", "body")), ("Soft", ("foam", "cloth", "fabric", "rubber")),
+          ("Concrete", ("concrete", "stone", "rock", "cement", "asphalt")))
 MAX_RANGE = 3000.0       # metres a round may fly before it is dropped
 UNFIRED, FLYING, STOPPED = 0, 1, 2
 
@@ -47,6 +68,29 @@ def bullets_of(scene, gun):
 
 def is_bullet(obj):
     return "bullet_of" in obj.props
+
+
+def ballistic_material(obj):
+    """What a round meets in an object (a MATERIALS key): its own setting, else a guess from its
+    material (name, transmission, metallic), else concrete."""
+    if obj is None:
+        return "Concrete"
+    m = obj.props.get("ballistic_material")
+    if m in MATERIALS:
+        return m
+    if obj.type == "HUMAN":
+        return "Flesh"
+    mat = obj.material() if hasattr(obj, "material") else None
+    if mat is not None:
+        name = mat.name.lower()
+        for kind, words in _GUESS:
+            if any(w in name for w in words):
+                return kind
+        if float(getattr(mat, "transmission", 0.0)) >= 0.5:
+            return "Glass"
+        if float(getattr(mat, "metallic", 0.0)) >= 0.5:
+            return "Metal"
+    return "Concrete"
 
 
 def muzzle_local(gun, scene=None):
@@ -104,19 +148,26 @@ def _inv(q):
     return (-q[0], -q[1], -q[2], q[3])
 
 
-class Round:
-    __slots__ = ("gun", "index", "t_fire", "mass", "k_drag", "gravity", "state", "pos", "vel", "dir",
-                 "travelled", "body", "local_pos", "local_dir", "hits")
+def _perp(d):
+    up = (0.0, 0.0, 1.0) if abs(d[2]) < 0.9 else (0.0, 1.0, 0.0)
+    u = _norm((d[1] * up[2] - d[2] * up[1], d[2] * up[0] - d[0] * up[2], d[0] * up[1] - d[1] * up[0]))
+    return u, (d[1] * u[2] - d[2] * u[1], d[2] * u[0] - d[0] * u[2], d[0] * u[1] - d[1] * u[0])
 
-    def __init__(self, gun, index, t_fire, mass, k_drag, gravity):
+
+class Round:
+    __slots__ = ("gun", "index", "t_fire", "mass", "k_drag", "gravity", "area", "state", "pos", "vel", "dir",
+                 "travelled", "body", "local_pos", "local_dir", "hits", "ricochets")
+
+    def __init__(self, gun, index, t_fire, mass, k_drag, gravity, area=6.4e-5):
         self.gun, self.index, self.t_fire = gun, index, t_fire
-        self.mass, self.k_drag, self.gravity = mass, k_drag, gravity
+        self.mass, self.k_drag, self.gravity, self.area = mass, k_drag, gravity, area
         self.state = UNFIRED
         self.pos = self.vel = self.dir = (0.0, 0.0, 0.0)
         self.travelled = 0.0
         self.body = -1
         self.local_pos = self.local_dir = None
         self.hits = 0
+        self.ricochets = 0
 
     def accel(self, v):
         s = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
@@ -146,7 +197,8 @@ class Gunfire:
             first = self.sim_time(float(st.get("fire_frame", 10)))
             every = 60.0 / max(1e-3, float(st.get("fire_rate", 600.0)))
             for i in range(max(1, int(st.get("rounds", 1)))):
-                self.rounds.append(Round(gun, i, first + i * every, mass, k, g))
+                self.rounds.append(Round(gun, i, first + i * every, mass, k, g, math.pi * r * r))
+        self.materials = {b: ballistic_material(o) for b, o in body_objects.items()}
 
     def sim_time(self, frame):
         """Physics seconds since the first frame at a (fractional) frame."""
@@ -226,8 +278,11 @@ class Gunfire:
             n, cos_in = tuple(-c for c in n), -cos_in
         grazing = math.degrees(math.asin(max(-1.0, min(1.0, cos_in))))
         obj = self.body_objects.get(body)
-        ricochet = grazing < float(st.get("ricochet_angle", 12.0)) and rnd.hits < 3
+        material = self.materials.get(body, "Concrete")
+        ricochet = (grazing < float(st.get("ricochet_angle", 12.0)) * RICOCHET.get(material, 1.0)
+                    and rnd.ricochets < 3)
         push = float(st.get("impulse_scale", 1.0))
+        through = None
         if ricochet:
             dv = 2.0 * cos_in
             out = tuple((c + dv * m) for c, m in zip(d, n))
@@ -235,8 +290,11 @@ class Gunfire:
             new_v = tuple(c * new_speed for c in _norm(out))
             transfer = tuple(rnd.mass * (a - b) * push for a, b in zip(v, new_v))
         else:
+            if st.get("penetration", True):
+                through = self._penetrate(rnd, world, body, pos, d, speed, material)
             new_v = None
-            transfer = tuple(rnd.mass * c * push for c in v)
+            kept = through[2] if through is not None else 0.0
+            transfer = tuple(rnd.mass * c * (1.0 - kept / speed if speed > 0 else 1.0) * push for c in v)
         local = None
         if body in self.dynamic:   # where on the body (its own space), for holes that ride along
             tr = world.transforms()
@@ -244,24 +302,32 @@ class Gunfire:
             iq = _inv(bq)
             local = (_rot(iq, tuple(a - b for a, b in zip(pos, bp))), _rot(iq, n), _rot(iq, d))
         down = world.raycast(tuple(a + 0.005 * b for a, b in zip(pos, n)), (0.0, 0.0, -1.0), 100.0)
-        self.hits.append({
-            "time": self._now, "gun": rnd.gun, "round": rnd.index, "hit": rnd.hits, "object": obj,
-            "position": pos, "normal": n, "incoming": d, "outgoing": _norm(new_v) if ricochet else None,
-            "speed": speed, "energy": 0.5 * rnd.mass * speed * speed, "ricochet": ricochet, "local": local,
-            "floor": float(down["position"][2]) if down is not None else pos[2] - 100.0,
-        })
+        self._event(rnd, obj, material, pos, n, d, _norm(new_v) if ricochet else None, speed, ricochet,
+                    through is not None, False, local, down)
         if body in self.dynamic and push > 0:
             world.add_impulse(body, transfer, pos)
-        self.impacts.append({
-            "frame": round(self.frame_at(self._now), 4), "time": round(self._now, 7), "gun": rnd.gun.name, "round": rnd.index,
-            "object": obj.name if obj is not None else None, "position": tuple(round(c, 5) for c in pos),
-            "normal": tuple(round(c, 5) for c in n), "speed": round(speed, 2),
-            "energy": round(0.5 * rnd.mass * speed * speed, 2), "ricochet": ricochet,
-        })
-        rnd.hits += 1
         if ricochet:
+            rnd.ricochets += 1
             rnd.pos = tuple(a + 1e-4 * b for a, b in zip(pos, n))
             rnd.vel, rnd.dir = new_v, _norm(new_v)
+            return
+        if through is not None:   # out the far side, slower and a little off line
+            exit_pos, exit_n, speed2, thickness = through
+            rng = random.Random(zlib.crc32(repr((rnd.gun.name, rnd.index, rnd.hits)).encode()))
+            u, w = _perp(d)
+            dev = math.radians(4.0) * (1.0 - speed2 / speed if speed > 0 else 1.0)
+            a = rng.random() * math.tau
+            out = _norm(tuple(c + dev * (math.cos(a) * x + math.sin(a) * y) for c, x, y in zip(d, u, w)))
+            elocal = None
+            if local is not None:
+                tr = world.transforms()
+                bp, bq = tuple(tr[7 * body:7 * body + 3]), tuple(tr[7 * body + 3:7 * body + 7])
+                iq = _inv(bq)
+                elocal = (_rot(iq, tuple(a - b for a, b in zip(exit_pos, bp))), _rot(iq, exit_n), _rot(iq, out))
+            edown = world.raycast(tuple(a + 0.005 * b for a, b in zip(exit_pos, exit_n)), (0.0, 0.0, -1.0), 100.0)
+            self._event(rnd, obj, material, exit_pos, exit_n, out, None, speed2, False, False, True, elocal, edown)
+            rnd.pos = tuple(a + 1e-4 * b for a, b in zip(exit_pos, out))
+            rnd.vel, rnd.dir = tuple(c * speed2 for c in out), out
             return
         rnd.state, rnd.body, rnd.pos = STOPPED, body, pos
         if body in self.dynamic:   # ride along with the body
@@ -271,6 +337,45 @@ class Gunfire:
             rnd.local_pos = _rot(iq, tuple(a - b for a, b in zip(pos, bp)))
             rnd.local_dir = _rot(iq, d)
         rnd.dir = d
+
+    def _penetrate(self, rnd, world, body, pos, d, speed, material):
+        """(exit position, exit normal, speed after, thickness) if the round gets through, else None."""
+        resist = MATERIALS.get(material, MATERIALS["Concrete"]) * 1e6
+        energy = 0.5 * rnd.mass * speed * speed
+        reach = energy / (resist * rnd.area)   # metres of this material the round can push through
+        if reach < 1e-4:
+            return None
+        start = tuple(a + 1e-5 * b for a, b in zip(pos, d))
+        back = world.raycast(start, d, 1e4, body)
+        if back is None:   # an open surface: a thin sheet
+            thickness, exit_pos, exit_n = SHEET, tuple(a + SHEET * b for a, b in zip(pos, d)), d
+        else:
+            thickness = float(back["t"]) + 1e-5
+            exit_pos = tuple(back["position"])
+            exit_n = _norm(tuple(back["normal"]))
+            if sum(a * b for a, b in zip(exit_n, d)) < 0:
+                exit_n = tuple(-c for c in exit_n)   # out of the far face
+        if thickness >= reach:
+            return None
+        left = energy - resist * rnd.area * thickness
+        return exit_pos, exit_n, math.sqrt(2.0 * left / rnd.mass), thickness
+
+    def _event(self, rnd, obj, material, pos, n, d, out, speed, ricochet, penetrated, exit, local, down):
+        energy = 0.5 * rnd.mass * speed * speed
+        self.hits.append({
+            "time": self._now, "gun": rnd.gun, "round": rnd.index, "hit": rnd.hits, "object": obj,
+            "material": material, "position": pos, "normal": n, "incoming": d, "outgoing": out,
+            "speed": speed, "energy": energy, "ricochet": ricochet, "penetrated": penetrated, "exit": exit,
+            "local": local, "floor": float(down["position"][2]) if down is not None else pos[2] - 100.0,
+        })
+        self.impacts.append({
+            "frame": round(self.frame_at(self._now), 4), "time": round(self._now, 7), "gun": rnd.gun.name,
+            "round": rnd.index, "object": obj.name if obj is not None else None, "material": material,
+            "position": tuple(round(c, 5) for c in pos), "normal": tuple(round(c, 5) for c in n),
+            "speed": round(speed, 2), "energy": round(energy, 2), "ricochet": ricochet,
+            "penetrated": penetrated, "exit": exit,
+        })
+        rnd.hits += 1
 
     _now = 0.0
     _t_end = 0.0

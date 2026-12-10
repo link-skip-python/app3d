@@ -69,8 +69,10 @@ public:
     void add_impulse(int body, const Vec3& impulse, const Vec3& point);
     void set_gravity(const Vec3& g);
 
-    // Closest body hit by a ray from origin along dir (any length) up to max_t.
-    RayHit raycast(const Vec3& origin, const Vec3& dir, double max_t) const;
+    // Closest body hit by a ray from origin along dir (any length) up to max_t. With only_body >= 0,
+    // that body alone, seen from inside too (back faces count, convex shapes are hollow): a ray from
+    // just past where a bullet entered finds where it would come out.
+    RayHit raycast(const Vec3& origin, const Vec3& dir, double max_t, int only_body = -1) const;
 
 private:
     struct Impl;

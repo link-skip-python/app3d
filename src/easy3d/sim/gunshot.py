@@ -30,6 +30,7 @@ class Ballistics(Simulation):
         ("spread_deg", 0.0),            # cone for rounds after the first
         ("ricochet_angle", 12.0),       # glances off surfaces met flatter than this (degrees)
         ("impulse_scale", 1.0),         # bullet momentum x this pushes what it hits (cinematic > 1)
+        ("penetration", True),          # rounds go through what their energy allows (ballistics.MATERIALS)
     ]
 
     def bake(self, scene):

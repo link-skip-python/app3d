@@ -282,6 +282,56 @@ def material_new(ctx, object=None, name="Material", base_color=(0.8, 0.8, 0.8)):
     return mat
 
 
+@operator("material.assign", "Assign Material",
+          "Put faces in a material slot (Edit Mode's Assign): `faces` (indices) or the selected faces, into `slot` "
+          "or the active one. The first assignment puts every other face in slot 0, so an object can have several "
+          "materials (e.g. a red body and black trim).",
+          params=schema(object=OBJ_NAME, slot=INTEGER, faces=described({"type": "array", "items": {"type": "integer"}},
+                                                                        "face indices; default: the selected faces")))
+def material_assign(ctx, object=None, slot=None, faces=None):
+    obj = _resolve(ctx, object)
+    mesh = obj.data
+    if not isinstance(mesh, Mesh):
+        raise ValueError(f"{obj.name} is not a mesh")
+    slot = obj.active_material if slot is None else int(slot)
+    if not 0 <= slot < max(1, len(obj.materials)):
+        raise ValueError(f"{obj.name} has {len(obj.materials)} material slots")
+    chosen = sorted(mesh.selected_faces) if faces is None else [int(i) for i in faces]
+    if any(not 0 <= i < len(mesh.faces) for i in chosen):
+        raise ValueError(f"face indices go up to {len(mesh.faces) - 1}")
+    from . import matslots
+    if not matslots.valid(mesh):
+        mesh.face_material = [0] * len(mesh.faces)
+    for i in chosen:
+        mesh.face_material[i] = slot
+    mesh.touch()
+    events.emit("material")
+    return {"object": obj.name, "slot": slot, "faces": len(chosen),
+            "slots_used": sorted(set(mesh.face_material))}
+
+
+@operator("material.slot_remove", "Remove Material Slot",
+          "Remove a material slot (default: the active one); its faces go to slot 0, later slots move up.",
+          params=schema(object=OBJ_NAME, slot=INTEGER))
+def material_slot_remove(ctx, object=None, slot=None):
+    obj = _resolve(ctx, object)
+    if not obj.materials:
+        raise ValueError(f"{obj.name} has no material slots")
+    slot = obj.active_material if slot is None else int(slot)
+    if not 0 <= slot < len(obj.materials):
+        raise ValueError(f"{obj.name} has {len(obj.materials)} material slots")
+    obj.materials.pop(slot)
+    obj.active_material = max(0, min(obj.active_material - (1 if obj.active_material >= slot else 0),
+                                     len(obj.materials) - 1))
+    mesh = obj.data
+    from . import matslots
+    if isinstance(mesh, Mesh) and matslots.valid(mesh):
+        mesh.face_material = [0 if s == slot else (s - 1 if s > slot else s) for s in mesh.face_material]
+        mesh.touch()
+    events.emit("material")
+    return {"object": obj.name, "slots": [m.name for m in obj.materials]}
+
+
 @operator("material.set", "Set Material Values",
           "Change the active material of an object (creates one if missing).",
           params=schema(object=OBJ_NAME, base_color=described(VEC3, "RGB 0..1"),

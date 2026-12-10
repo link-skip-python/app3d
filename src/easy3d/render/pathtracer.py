@@ -19,7 +19,7 @@ import math
 import os
 import time
 
-from ..core import log, models, modifiers
+from ..core import log, matslots, models, modifiers
 from ..core.mathutils import Mat4, Vec3
 from ..core.native import core
 from ..core.scene import Mesh
@@ -58,9 +58,10 @@ def job_running():
 # =============================================================================
 # Scene -> renderer
 # =============================================================================
-def material_values(obj):
-    """(base colour sRGB, [metallic, roughness, emit r, g, b, alpha]) of a mesh object."""
-    mat = obj.material()
+def material_values(obj, mat=False):
+    """(base colour sRGB, [metallic, roughness, emit r, g, b, alpha]) of a mesh object (or of `mat`,
+    one of its slots)."""
+    mat = obj.material() if mat is False else mat
     if mat is None:
         return (0.8, 0.8, 0.8), [0.0, 0.5, 0.0, 0.0, 0.0, 1.0]
     em = [c * mat.emission_strength for c in mat.emission]
@@ -114,25 +115,23 @@ def scene_items(scene, materials=None, render=False):
             mesh = modifiers.evaluated(obj, scene, render)   # the modifier stack's result
             if not mesh.faces:
                 continue
-            color, material = material_values(obj)
-            parts = [(mesh, color, material)]
+            parts = [(sub, *material_values(obj, mat), mat) for mat, sub in matslots.parts(obj, mesh)]
         elif models.has_model(obj):
-            parts = [(p.mesh, p.color, [p.metallic, p.roughness, *p.emission, 1.0])
+            parts = [(p.mesh, p.color, [p.metallic, p.roughness, *p.emission, 1.0], None)
                      for p in models.display_parts(obj)]
         else:
             continue
         model = list(obj.matrix_world().m)
-        mat_index = None
-        mat = obj.material() if isinstance(obj.data, Mesh) else None
-        if materials is not None and mat is not None:
-            comp = compiled_material(mat, obj.data)
-            if comp.program or comp.closure:
-                key = id(comp)
-                if key not in index:
-                    index[key] = len(materials)
-                    materials.append(comp)
-                mat_index = index[key]
-        for mesh, color, material in parts:
+        for mesh, color, material, mat in parts:
+            mat_index = None
+            if materials is not None and mat is not None:
+                comp = compiled_material(mat, obj.data)
+                if comp.program or comp.closure:
+                    key = id(comp)
+                    if key not in index:
+                        index[key] = len(materials)
+                        materials.append(comp)
+                    mat_index = index[key]
             items.append((device.mesh_key(mesh), model, tuple(color), 0, 0, material, mat_index))
     return items
 

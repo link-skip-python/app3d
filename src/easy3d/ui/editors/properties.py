@@ -665,6 +665,11 @@ class PropertiesEditor(QWidget):
         rem.clicked.connect(lambda: self._remove_slot(obj))
         row.addWidget(new)
         row.addWidget(rem)
+        if self.ctx.mode == "EDIT":
+            assign = QPushButton("Assign")
+            assign.setToolTip("Put the selected faces in this material slot")
+            assign.clicked.connect(lambda: operators.call("material.assign", object=obj.name))
+            row.addWidget(assign)
         lay.addLayout(row)
         mat = obj.material()
         if mat is None:
@@ -751,9 +756,7 @@ class PropertiesEditor(QWidget):
 
     def _remove_slot(self, obj):
         if obj.materials:
-            obj.materials.pop(obj.active_material)
-            obj.active_material = max(0, obj.active_material - 1)
-            events.emit("material")
+            operators.call("material.slot_remove", object=obj.name)
 
     # -- Texture ---------------------------------------------------------------------------
     def _page_texture(self, lay):

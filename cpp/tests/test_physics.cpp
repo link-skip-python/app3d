@@ -155,3 +155,36 @@ TEST_CASE("physics: ray-only scenery is hit by rays but not by bodies", "[physic
     CHECK(hit.position.z == Approx(0).margin(1e-3));
     CHECK(hit.normal.z == Approx(1).margin(1e-3));
 }
+
+TEST_CASE("physics: a ray cast against one body only measures its thickness", "[physics]") {
+    PhysicsWorld w(Vec3(0, 0, 0));
+    BodyDesc front;   // a 0.2 m thick wall in front of a 1 m block
+    front.shape = BodyShape::Box;
+    front.motion = BodyMotion::Static;
+    front.verts = {};
+    for (int i = 0; i < 8; ++i) {
+        front.verts.push_back(i & 1 ? 0.1 : -0.1);
+        front.verts.push_back(i & 2 ? 2.0 : -2.0);
+        front.verts.push_back(i & 4 ? 2.0 : -2.0);
+    }
+    front.position = {1.1, 0, 0};
+    const int wall = w.add_body(front);
+    BodyDesc back;
+    back.shape = BodyShape::Box;
+    back.motion = BodyMotion::Static;
+    back.verts = cube(0.5);
+    back.position = {2.0, 0, 0};
+    const int block = w.add_body(back);
+    // from just inside the wall's front face (x = 1.0): any body -> it counts as solid, hit at once
+    RayHit any = w.raycast(Vec3(1.001, 0, 0), Vec3(1, 0, 0), 5.0);
+    CHECK(any.body == wall);
+    CHECK(any.t == Approx(0).margin(1e-6));
+    RayHit exit = w.raycast(Vec3(1.001, 0, 0), Vec3(1, 0, 0), 5.0, wall);   // that body only: its far side
+    CHECK(exit.body == wall);
+    CHECK(exit.position.x == Approx(1.2).margin(1e-4));
+    CHECK(exit.t == Approx(0.199).margin(1e-4));
+    RayHit past = w.raycast(Vec3(1.3, 0, 0), Vec3(1, 0, 0), 5.0, wall);     // beyond it: nothing (the block is ignored)
+    CHECK(past.body == -1);
+    CHECK(w.raycast(Vec3(1.3, 0, 0), Vec3(1, 0, 0), 5.0).body == block);
+    CHECK_THROWS(w.raycast(Vec3(0, 0, 0), Vec3(1, 0, 0), 1.0, 99));
+}

@@ -8,6 +8,7 @@
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Collision/CastResult.h>
+#include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
@@ -275,14 +276,38 @@ void PhysicsWorld::add_impulse(int body, const Vec3& impulse, const Vec3& point)
 
 void PhysicsWorld::set_gravity(const Vec3& g) { impl_->system.SetGravity(jv(g)); }
 
-RayHit PhysicsWorld::raycast(const Vec3& origin, const Vec3& dir, double max_t) const {
+namespace {
+class OnlyBody final : public JPH::BodyFilter {
+public:
+    explicit OnlyBody(JPH::BodyID id) : id_(id) {}
+    bool ShouldCollide(const JPH::BodyID& id) const override { return id == id_; }
+    bool ShouldCollideLocked(const JPH::Body& body) const override { return body.GetID() == id_; }
+
+private:
+    JPH::BodyID id_;
+};
+}  // namespace
+
+RayHit PhysicsWorld::raycast(const Vec3& origin, const Vec3& dir, double max_t, int only_body) const {
     RayHit out;
     const double len = dir.length();
     if (len <= 0 || max_t <= 0) return out;
     const Vec3 d = dir * (1.0 / len);
     JPH::RRayCast ray{jr(origin), jv(d * max_t)};
     JPH::RayCastResult hit;
-    if (!impl_->system.GetNarrowPhaseQuery().CastRay(ray, hit)) return out;
+    if (only_body >= 0) {
+        if (only_body >= int(impl_->bodies.size())) throw std::out_of_range("raycast: no such body");
+        OnlyBody filter(impl_->id(only_body));
+        JPH::RayCastSettings settings;
+        settings.SetBackFaceMode(JPH::EBackFaceMode::CollideWithBackFaces);
+        settings.mTreatConvexAsSolid = false;
+        JPH::ClosestHitCollisionCollector<JPH::CastRayCollector> closest;
+        impl_->system.GetNarrowPhaseQuery().CastRay(ray, settings, closest, {}, {}, filter);
+        if (!closest.HadHit()) return out;
+        hit = closest.mHit;
+    } else if (!impl_->system.GetNarrowPhaseQuery().CastRay(ray, hit)) {
+        return out;
+    }
     auto it = impl_->index_of.find(hit.mBodyID.GetIndexAndSequenceNumber());
     out.body = it == impl_->index_of.end() ? -1 : it->second;
     out.t = hit.mFraction * max_t;

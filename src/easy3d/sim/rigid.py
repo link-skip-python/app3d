@@ -134,7 +134,7 @@ class RigidWorld:
             sim = o.simulations["rigid_body"]
             parts.append((id(o), self.rest.get(o), tuple(sorted((k, repr(v)) for k, v in sim.settings.items())),
                           o.data.version, len(o.data.verts), tuple(o.scale), anim.is_animated(o)))
-        from .ballistics import emitters
+        from .ballistics import ballistic_material, emitters
         guns = emitters(scene)
         for o in guns:   # a gun's aim (keys included), its settings and its shape (the muzzle)
             sim = o.simulations["ballistics"]
@@ -143,7 +143,9 @@ class RigidWorld:
                           getattr(o.data, "version", None), repr(o.props.get("gun_model"))))
         if guns:
             for o in scenery(scene, objs, guns):
-                parts.append((id(o), _transform(o), tuple(o.scale), o.data.version, len(o.data.verts)))
+                parts.append((id(o), _transform(o), tuple(o.scale), o.data.version, len(o.data.verts),
+                              ballistic_material(o)))
+            parts += [(id(o), ballistic_material(o)) for o in objs]
         return (tuple(parts), tuple(scene.gravity), scene.fps, scene.frame_start,
                 float(getattr(scene, "time_scale", 1.0)))
 

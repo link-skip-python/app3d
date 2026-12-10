@@ -98,16 +98,27 @@ def op_apply(ctx, objects=None):
           "(spread = how far, metres); otherwise pieces are even. Returns the piece names.",
           params=schema(object=OBJ, pieces=described(INTEGER, "about how many (2..500, default 20)"),
                         seed=INTEGER, impact=VEC3, spread=NUMBER, rigid=BOOL,
-                        hide_original=BOOL))
-def op_fracture(ctx, object=None, pieces=20, seed=0, impact=None, spread=None, rigid=True, hide_original=True):
+                        hide_original=BOOL,
+                        interior_color=described(VEC3, "sRGB of the cut faces; default: a rougher, darker copy "
+                                                       "of the object's material"),
+                        interior_material=described(STRING, "name of an existing material for the cut faces")))
+def op_fracture(ctx, object=None, pieces=20, seed=0, impact=None, spread=None, rigid=True, hide_original=True,
+                interior_color=None, interior_material=None):
     from . import fracture
     obj = _object(ctx, object)
+    interior = interior_color
+    if interior_material:
+        from ..materials.material import _materials
+        interior = next((m for m in _materials if m.name == interior_material), None)
+        if interior is None:
+            raise ValueError(f"No material named {interior_material}")
     made = fracture.fracture(ctx.scene, obj, count=pieces, seed=seed, impact=impact, spread=spread,
-                             rigid=rigid, hide_original=hide_original)
+                             rigid=rigid, hide_original=hide_original, interior=interior)
     if rigid:
         _rigid_world_reset(ctx)
     events.emit("scene")
-    return {"pieces": [o.name for o in made], "original": obj.name}
+    return {"pieces": [o.name for o in made], "original": obj.name,
+            "interior_material": made[0].materials[-1].name if made else None}
 
 
 def _rigid_world_reset(ctx):
@@ -255,9 +266,32 @@ def op_gun_effects(ctx, object=None, muzzle_flash=True, impacts=True, flash_inte
             "impact_effects": dict(gun.simulations["impact_effects"].settings) if impacts else None}
 
 
+@operator("ballistics.material_set", "Set Ballistic Material",
+          "What rounds meet in an object, which decides how far they get through it, how readily they glance off and "
+          "its impact effects: Concrete, Brick, Wood, Drywall, Glass, Metal, Flesh or Soft (a 9 mm round gets through "
+          "~2 cm of concrete, ~35 cm of wood, ~3 mm of steel, any pane of glass). Without one it is guessed from the "
+          "object's material (glass, metal, wood... in the name, transmission, metallic), else Concrete. "
+          "material='Auto' goes back to guessing.",
+          params=schema(object=OBJ, material=enum("Auto", "Concrete", "Brick", "Wood", "Drywall", "Glass", "Metal",
+                                                  "Flesh", "Soft")))
+def op_ballistic_material(ctx, object=None, material="Auto"):
+    from . import ballistics
+    obj = _object(ctx, object)
+    if material == "Auto":
+        obj.props.pop("ballistic_material", None)
+    elif material in ballistics.MATERIALS:
+        obj.props["ballistic_material"] = material
+    else:
+        raise ValueError(f"Unknown material {material!r}: {', '.join(['Auto', *ballistics.MATERIALS])}")
+    events.emit("simulation")
+    return {"object": obj.name, "material": ballistics.ballistic_material(obj),
+            "guessed": "ballistic_material" not in obj.props}
+
+
 @operator("ballistics.impacts", "List Impacts",
-          "Simulate to the last frame (or to `frame`) and list every bullet hit: frame, gun, round, object, position, "
-          "normal, speed (m/s), energy (J), ricochet.", params=schema(frame=INTEGER))
+          "Simulate to the last frame (or to `frame`) and list every bullet hit: frame, gun, round, object, material, "
+          "position, normal, speed (m/s), energy (J), ricochet, penetrated (went through), exit (where it came out).",
+          params=schema(frame=INTEGER))
 def op_impacts(ctx, frame=None):
     if not rigid.available():
         raise RuntimeError("Ballistics needs the native core (easy3d._core)")

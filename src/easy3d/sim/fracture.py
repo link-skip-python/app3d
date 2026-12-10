@@ -4,7 +4,8 @@ The native core cuts the cells (``core.voronoi_fracture``: convex cells from bis
 intersected with the solid by Manifold). Seeds are spread through the solid, evenly or crowded
 around an impact point so the pieces are small where it is hit and large further away. Each piece
 becomes its own object with its origin at its centre; with ``rigid=True`` they become sleeping
-Active rigid bodies that wake when something hits them.
+Active rigid bodies that wake when something hits them. The faces the cut makes use a second
+material slot: the interior material (``interior_material``), shared by all the pieces.
 """
 
 import math
@@ -132,8 +133,31 @@ def _piece_mesh(cell, name, with_uvs):
     return mesh, centre, vol, interior
 
 
-def fracture(scene, obj, count=20, seed=0, impact=None, spread=None, rigid=True, hide_original=True):
-    """Split `obj` into about `count` pieces (new objects, returned). See the module docstring."""
+def interior_material(obj, color=None):
+    """The material of the faces a fracture cuts: a rougher, slightly darker copy of the object's own
+    (glass stays glass), or `color` (sRGB) over that."""
+    from ..materials.material import new_material
+    outer = obj.material()
+    inside = new_material(f"{outer.name if outer is not None else obj.name} Inside")
+    if outer is not None:
+        name = inside.name
+        inside.load_dict(outer.to_dict())
+        inside.name = name
+        inside.base_color = tuple(c * 0.82 for c in outer.base_color[:3])
+        inside.roughness = max(0.8, float(outer.roughness)) if outer.transmission < 0.5 else outer.roughness
+        inside.emission_strength = 0.0
+    else:
+        inside.base_color, inside.roughness = (0.6, 0.6, 0.6), 0.85
+    if color is not None:
+        inside.base_color = tuple(float(c) for c in color[:3])
+    return inside
+
+
+def fracture(scene, obj, count=20, seed=0, impact=None, spread=None, rigid=True, hide_original=True,
+             interior=None):
+    """Split `obj` into about `count` pieces (new objects, returned). See the module docstring.
+    `interior`: the material of the cut faces (a Material, an sRGB colour, or None: made from the
+    object's own); the pieces carry it in a second material slot."""
     if not available():
         raise RuntimeError("Fracture needs the native core (easy3d._core)")
     if not isinstance(obj.data, Mesh) or not obj.data.faces:
@@ -167,15 +191,27 @@ def fracture(scene, obj, count=20, seed=0, impact=None, spread=None, rigid=True,
     built = [b for b in (_piece_mesh(c, f"{obj.name}_cell", uvs is not None) for c in cells if c is not None) if b]
     total = sum(b[2] for b in built) or 1.0
     mass = float(base["mass"]) if "mass" in base else DENSITY * total   # whole object, split by volume
+    from ..materials.material import Material
+    inside = interior if isinstance(interior, Material) else interior_material(obj, interior)
+    outer_mats = list(obj.materials)
+    if not outer_mats:
+        outer = Material(f"{obj.name} Surface", (0.8, 0.8, 0.8))
+        outer_mats = [outer]
+    outer_slot = min(max(0, obj.active_material), len(outer_mats) - 1)
     pieces = []
     for i, (piece, centre, vol, interior) in enumerate(built):
         piece.smooth_angle = mesh.smooth_angle
         o = Object(f"{obj.name}_cell_{i + 1:03d}", "MESH", piece)
         o.location = centre
-        o.materials = list(obj.materials)
+        o.materials = outer_mats + [inside]
+        o.active_material = outer_slot
+        cut = set(interior)
+        piece.face_material = [len(outer_mats) if f in cut else outer_slot for f in range(len(piece.faces))]
         o.props = dict(obj.props)
         o.props["fracture_interior_faces"] = sorted(interior)
         o.props["fractured_from"] = obj.name
+        if "ballistic_material" in obj.props:
+            o.props["ballistic_material"] = obj.props["ballistic_material"]
         scene.link(o, select=False)
         if rigid:
             from . import base as simbase

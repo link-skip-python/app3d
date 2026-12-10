@@ -151,3 +151,77 @@ def test_builtin_pistol_fires_from_its_bore(ctx):
     assert bullet.location[1] == pytest.approx(0, abs=1e-6)
     assert bullet.location[2] == pytest.approx(1.096, abs=2e-3)     # on the bore axis
     assert 0.165 < bullet.location[0] < 0.2                         # just out of the barrel
+
+
+# -- penetration -------------------------------------------------------------------------------------
+def _slab(name, x, thickness, material=None, rigid_body=False):
+    """A 2 m square slab facing the gun, its front face at x."""
+    call("object.add", kind="CUBE", name=name)
+    call("object.transform_set", location=[x + thickness / 2, 0, 1], scale=[thickness / 2, 1, 1])
+    if material:
+        call("ballistics.material_set", object=name, material=material)
+    if rigid_body:
+        call("rigidbody.add", object=name, type="Active", mass=5.0)
+
+
+def test_a_round_goes_through_a_plank_and_hits_the_wall_behind(ctx):
+    _scene(ctx)
+    _slab("Plank", 3.0, 0.1, "Wood")
+    _slab("Wall", 8.0, 0.3)
+    _gun(fire_frame=2)
+    hits = call("ballistics.impacts")
+    entry, out, wall = hits
+    assert (entry["object"], entry["material"], entry["penetrated"], entry["exit"]) == ("Plank", "Wood", True, False)
+    assert (out["object"], out["exit"]) == ("Plank", True)
+    assert out["position"][0] == pytest.approx(3.1, abs=1e-3) and out["normal"][0] > 0.99
+    # 10 cm of wood at 20 MPa x 63.6 mm^2 costs 127 J of ~400
+    assert entry["energy"] - out["energy"] == pytest.approx(20e6 * math.pi * 0.0045 ** 2 * 0.1, rel=0.02)
+    assert (wall["object"], wall["material"], wall["penetrated"]) == ("Wall", "Concrete", False)
+    assert wall["speed"] < out["speed"]
+
+
+def test_concrete_and_thick_steel_stop_a_pistol_round_but_thin_steel_does_not(ctx):
+    for material, thickness, through in (("Concrete", 0.05, False), ("Metal", 0.01, False), ("Metal", 0.002, True)):
+        _scene(ctx)
+        _slab("Target", 3.0, thickness, material)
+        _gun(fire_frame=2)
+        hits = call("ballistics.impacts")
+        assert hits[0]["penetrated"] is through, (material, thickness)
+        assert len(hits) == (2 if through else 1)
+
+
+def test_an_open_surface_is_a_thin_sheet_and_materials_are_guessed(ctx):
+    from easy3d.materials.material import Material
+    _scene(ctx)
+    call("object.add", kind="PLANE", name="Pane")
+    call("object.transform_set", location=[3, 0, 1], rotation=[0, 90, 0], scale=[2, 2, 2])
+    pane = next(o for o in ctx.scene.objects if o.name == "Pane")
+    glass = Material("Clear")
+    glass.transmission = 1.0
+    pane.materials = [glass]
+    assert call("ballistics.material_set", object="Pane", material="Auto") == \
+        {"object": "Pane", "material": "Glass", "guessed": True}
+    _gun(fire_frame=2)
+    entry, out = call("ballistics.impacts")
+    assert entry["material"] == "Glass" and entry["penetrated"] and out["exit"]
+    assert out["position"][0] - entry["position"][0] == pytest.approx(ballistics.SHEET, abs=1e-4)
+    assert out["speed"] > 0.97 * entry["speed"]    # a pane hardly slows it
+    call("ballistics.material_set", object="Pane", material="Metal")   # a 2 mm steel sheet: just
+    (hit, out) = call("ballistics.impacts")
+    assert hit["material"] == "Metal" and out["speed"] < 0.8 * hit["speed"]   # 254 J of 545
+    _obj(ctx, "Cube").simulations["ballistics"].settings["penetration"] = False
+    (only,) = call("ballistics.impacts")
+    assert not only["penetrated"]
+
+
+def test_a_round_through_a_body_pushes_it_less_than_one_that_stops(ctx):
+    pushed = {}
+    for material in ("Soft", "Concrete"):
+        _scene(ctx, end=20)
+        _slab("Box", 3.0, 0.2, material, rigid_body=True)
+        _gun(fire_frame=2, impulse_scale=50)
+        hits = call("ballistics.impacts")
+        assert hits[0]["penetrated"] is (material == "Soft")
+        call("scene.frame_set", frame=20)
+        pushed[material] = _obj(ctx, "Box").location.x - 3.1
+    assert 0 < pushed["Soft"] < 0.2 * pushed["Concrete"]

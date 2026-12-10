@@ -419,8 +419,8 @@ PYBIND11_MODULE(_core, m) {
                  w.add_impulse(b, v3(j), v3(p));
              }, py::arg("body"), py::arg("impulse"), py::arg("point"))
         .def("set_gravity", [v3](PhysicsWorld& w, const std::array<double, 3>& g) { w.set_gravity(v3(g)); }, py::arg("gravity"))
-        .def("raycast", [v3](const PhysicsWorld& w, const std::array<double, 3>& o, const std::array<double, 3>& d, double max_t) -> py::object {
-                 RayHit h = w.raycast(v3(o), v3(d), max_t);
+        .def("raycast", [v3](const PhysicsWorld& w, const std::array<double, 3>& o, const std::array<double, 3>& d, double max_t, int body) -> py::object {
+                 RayHit h = w.raycast(v3(o), v3(d), max_t, body);
                  if (h.body < 0) return py::none();
                  py::dict r;
                  r["body"] = h.body;
@@ -428,8 +428,9 @@ PYBIND11_MODULE(_core, m) {
                  r["position"] = py::make_tuple(h.position.x, h.position.y, h.position.z);
                  r["normal"] = py::make_tuple(h.normal.x, h.normal.y, h.normal.z);
                  return r;
-             }, py::arg("origin"), py::arg("direction"), py::arg("max_distance") = 1e4,
-             "Closest body along the ray: {body, t, position, normal} or None.");
+             }, py::arg("origin"), py::arg("direction"), py::arg("max_distance") = 1e4, py::arg("body") = -1,
+             "Closest body along the ray: {body, t, position, normal} or None; body >= 0: that body only, seen "
+             "from inside too (back faces count, convex shapes are hollow), e.g. where a bullet would come out.");
 
     py::class_<SculptMesh>(m, "SculptMesh")
         .def(py::init([to_poly](const std::vector<std::array<double, 3>>& verts, const std::vector<std::vector<int>>& faces) {

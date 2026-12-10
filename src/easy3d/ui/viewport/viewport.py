@@ -307,11 +307,12 @@ class Viewport(QWidget):
                     p.setPen(QPen(color, width))
                     p.drawLine(seg[0], seg[1])
 
-    def _object_color(self, obj):
-        if self.ctx.shading in ("MATERIAL", "RENDERED") and obj.material() is not None:
+    def _object_color(self, obj, mat=False):
+        mat = obj.material() if mat is False else mat
+        if self.ctx.shading in ("MATERIAL", "RENDERED") and mat is not None:
             from ...materials.compiler import preview_color
             from ...render.textures import average_color
-            return preview_color(obj.material(), average_color)
+            return preview_color(mat, average_color)
         if obj.props.get("ground"):
             return (0.5, 0.5, 0.52)
         return (0.78, 0.78, 0.78)

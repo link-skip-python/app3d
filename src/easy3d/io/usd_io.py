@@ -223,6 +223,7 @@ def write(path, scene, objects=None, native=True):
                 [Sdf.Path(mat_paths[id(m)]) for m in o.materials])
             active = o.material() or o.materials[0]
             UsdShade.MaterialBindingAPI.Apply(prim).Bind(UsdShade.Material.Get(stage, mat_paths[id(active)]))
+            _bind_slots(o, prim, stage, mat_paths, UsdGeom, UsdShade)
 
     root, ext = os.path.splitext(path)
     tmp = f"{root}.saving{ext or '.usdc'}"
@@ -378,11 +379,36 @@ def _gf_to_mat4(gm):
     return Mat4([gm[c][r] for r in range(4) for c in range(4)])
 
 
+def _bind_slots(o, prim, stage, mat_paths, UsdGeom, UsdShade):
+    """Faces in several material slots: a materialBind GeomSubset per slot, so other USD tools
+    see them (Easy3D reads the easy3d_material primvar back)."""
+    from ..core import matslots
+    mesh = o.data
+    if not isinstance(mesh, Mesh) or not matslots.valid(mesh) or len(set(mesh.face_material)) < 2:
+        return
+    g = UsdGeom.Mesh(prim)
+    if not g:
+        return
+    for s in sorted(set(mesh.face_material)):
+        mat = matslots.slot_material(o, s)
+        if mat is None or id(mat) not in mat_paths:
+            continue
+        faces = [i for i, k in enumerate(mesh.face_material) if k == s]
+        sub = UsdGeom.Subset.CreateGeomSubset(g, f"slot{s}", UsdGeom.Tokens.face, faces,
+                                              UsdShade.Tokens.materialBind)
+        UsdShade.MaterialBindingAPI.Apply(sub.GetPrim()).Bind(UsdShade.Material.Get(stage, mat_paths[id(mat)]))
+
+
 def _write_layers(g, mesh, UsdGeom, Sdf, Vt, Gf):
-    """UVs (primvar st, face-varying), vertex colours (displayColor / displayOpacity, vertex) and
-    vertex groups (primvars easy3d_group_<i>, vertex; names in easy3d:vertexGroups)."""
+    """UVs (primvar st, face-varying), vertex colours (displayColor / displayOpacity, vertex),
+    vertex groups (primvars easy3d_group_<i>, vertex; names in easy3d:vertexGroups) and material
+    slots per face (primvar easy3d_material, uniform)."""
+    from ..core import matslots
     from ..core import uvs as uvmod
     pv = UsdGeom.PrimvarsAPI(g)
+    if matslots.valid(mesh):
+        pv.CreatePrimvar("easy3d_material", Sdf.ValueTypeNames.IntArray, UsdGeom.Tokens.uniform).Set(
+            Vt.IntArray([int(s) for s in mesh.face_material]))
     if uvmod.valid(mesh):
         st = pv.CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.faceVarying)
         st.Set(Vt.Vec2fArray([Gf.Vec2f(float(u), float(v)) for c in mesh.uvs for u, v in c]))
@@ -422,6 +448,11 @@ def _read_layers(g, prim, mesh, UsdGeom):
             if alpha is None or len(alpha) != len(cols):
                 alpha = [1.0] * len(cols)
             mesh.vertex_colors = [(float(c[0]), float(c[1]), float(c[2]), float(a)) for c, a in zip(cols, alpha)]
+    slots = pv.GetPrimvar("easy3d_material")
+    if slots and slots.HasValue():
+        vals = slots.Get()
+        if vals is not None and len(vals) == len(mesh.faces):
+            mesh.face_material = [int(s) for s in vals]
     names = _attr(prim, "easy3d:vertexGroups")
     for i, k in enumerate(names or []):
         p = pv.GetPrimvar(f"easy3d_group_{i}")

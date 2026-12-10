@@ -29,6 +29,10 @@ import zlib
 from ..core.mathutils import Vec3
 from ..core.scene import Mesh
 
+# Per ballistic material (sim/ballistics.py MATERIALS): sparks, debris, dust multipliers.
+LOOK = {"Concrete": (0.6, 1.0, 1.0), "Brick": (0.5, 1.2, 1.2), "Wood": (0.05, 1.3, 0.3), "Drywall": (0.0, 0.7, 1.6),
+        "Glass": (0.3, 1.6, 0.1), "Metal": (1.6, 0.15, 0.1), "Flesh": (0.0, 0.0, 0.0), "Soft": (0.0, 0.2, 0.4)}
+EXIT = (0.3, 1.4, 0.8)   # where a round comes out: spall more than sparks
 FLASH_GLOW = 0.06   # petal emission per unit of flash_intensity (the light gets 200 W per unit)
 ROLES = ("flash", "flash_light", "sparks", "debris", "dust", "smoke", "holes")
 
@@ -333,21 +337,27 @@ def place(scene, gunfire, frame):
             age = t - hit["time"]
             rng = _rng(gun.name, hit["round"], hit["hit"])
             e = max(0.2, min(3.0, math.sqrt(hit["energy"] / 500.0)))
+            look = LOOK.get(hit.get("material"), LOOK["Concrete"])
+            if hit.get("exit"):
+                look = tuple(a * b for a, b in zip(look, EXIT))
             n = hit["normal"]
             out = hit["outgoing"]
-            if out is None:   # sparks fly back off the surface, between the reflection and the normal
+            if hit.get("exit"):   # out of the far side: on along the round's line
+                out = n
+            elif out is None:   # sparks fly back off the surface, between the reflection and the normal
                 i = hit["incoming"]
                 out = _norm(_add(_scale(_add(i, n, -2.0 * _dot(i, n)), 0.5), n, 0.5))
-            count = int(fx.get("spark_count", 24)) * (2 if hit["ricochet"] else 1)
+            count = int(fx.get("spark_count", 24)) * (2 if hit["ricochet"] else 1) * look[0]
             _sparks(builders["sparks"], rng, hit["position"], out, math.radians(40 if hit["ricochet"] else 55),
                     max(0, round(count * e)), 6.0 + 14.0 * e, 0.35, age, g, hit["floor"], frame_dt,
                     max(0.0003, caliber * 0.05))
             if not hit["ricochet"]:
-                _debris(builders["debris"], rng, hit, max(0, round(int(fx.get("debris_count", 12)) * e)),
+                _debris(builders["debris"], rng, hit, max(0, round(int(fx.get("debris_count", 12)) * e * look[1])),
                         max(0.002, caliber * float(fx.get("debris_size", 0.8))), age, g)
             dust = float(fx.get("dust_amount", 0.5))
-            if dust > 0:
-                _puffs(puffs, rng, _add(hit["position"], n, caliber), n, math.radians(50), max(1, round(8 * dust * e)),
+            if dust > 0 and look[2] > 0:
+                _puffs(puffs, rng, _add(hit["position"], n, caliber), n, math.radians(50),
+                       max(1, round(8 * dust * e * look[2])),
                        caliber * 2.5, 3.0, age, 1.6, float(fx.get("dust_density", 250.0)))
             if fx.get("bullet_holes", True):
                 pos, nn = hit["position"], n
