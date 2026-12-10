@@ -176,6 +176,10 @@ class MainWindow(QMainWindow):
                            lambda ctx: self.render_animation(), shortcut="Ctrl F12", undo=False,
                            description="Render every frame to the output folder in a window, keeping the app "
                                        "responsive (agents: render.render_animation).")
+        operators.register("render.video_window", "Render Video",
+                           lambda ctx: self.render_video(), shortcut="Ctrl Shift F12", undo=False,
+                           description="Render the frame range into one video file (.mp4 / .avi ...) with the "
+                                       "scene's sound, in a window (agents: render.video).")
         operators.register("wm.preferences", "Preferences", lambda ctx: PreferencesDialog(ctx, self.addon_api, self).exec(),
                            shortcut="Ctrl ,")
         operators.register("wm.search", "Search Operators", lambda ctx: self._search(), shortcut="F3")
@@ -249,6 +253,25 @@ class MainWindow(QMainWindow):
                 return
             plan = render_ops.animation_plan(self.ctx, overwrite=True)
         win = AnimationRenderWindow(self.ctx, *plan, parent=self)
+        self._render_windows.append(win)
+        win.show()
+        return win
+
+    def render_video(self):
+        from PySide6.QtWidgets import QFileDialog
+        from ..render import video
+        from .dialogs import VideoRenderWindow
+        kinds = "MP4 video (*.mp4);;AVI video (*.avi);;WebM video (*.webm);;QuickTime (*.mov)" if video.ffmpeg()             else "AVI video (*.avi)"
+        path, _ = QFileDialog.getSaveFileName(self, "Render Video", "render.mp4" if video.ffmpeg() else "render.avi",
+                                              kinds)
+        if not path:
+            return None
+        s = self.ctx.scene
+        try:
+            win = VideoRenderWindow(self.ctx, list(range(s.frame_start, s.frame_end + 1)), path, parent=self)
+        except (ValueError, RuntimeError, OSError) as exc:
+            log.error(f"Render Video: {exc}")
+            return None
         self._render_windows.append(win)
         win.show()
         return win
@@ -355,6 +378,7 @@ class MainWindow(QMainWindow):
         m = self.menus["Render"] = mb.addMenu("Render")
         sa(m, "render.render")
         sa(m, "render.animation_window")
+        sa(m, "render.video_window")
         menus.op_action(m, "render.view_render")
         m.addSeparator()
         m.addAction("Render Settings...").triggered.connect(lambda: log.info("See Properties ▸ Render tab"))

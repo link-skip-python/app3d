@@ -289,3 +289,25 @@ def test_render_animation_window_keeps_the_app_responsive(ctx, win, tmp_path):
     assert sorted(f for f in os.listdir(tmp_path) if f.endswith(".png")) == [f"{i:04d}.png" for i in range(1, 6)]
     assert ctx.scene.frame_current == 2
     w.close()
+
+
+def test_render_video_window_writes_a_video_with_sound(ctx, win, tmp_path):
+    """Render ▸ Render Video: the same non-blocking window, writing one AVI with the soundtrack."""
+    import time
+    from easy3d.render import video
+    from easy3d.ui.dialogs import VideoRenderWindow
+    r = ctx.scene.render
+    r.engine = "RASTER"
+    r.resolution_x, r.resolution_y, r.resolution_percent = 64, 36, 100
+    ctx.scene.frame_start, ctx.scene.frame_end = 1, 6
+    operators.call("sound.speaker", sound="Footstep", frame=2, location=[1, 0, 0])
+    path = str(tmp_path / "clip.avi")
+    w = VideoRenderWindow(ctx, list(range(1, 7)), path, parent=win)
+    w.show()
+    deadline = time.perf_counter() + 60
+    while w.running and time.perf_counter() < deadline:
+        QApplication.processEvents()
+    assert not w.running
+    info = video.read_avi(path)
+    assert info["frames"] == 6 and info["width"] == 64 and info["audio_bytes"] == int(6 / 24 * 48000) * 4
+    w.close()

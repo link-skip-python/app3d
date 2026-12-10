@@ -151,6 +151,8 @@ sound, heard from the camera: late and quiet when far (343 m/s), panned, with re
 `sound.presets`, or a WAV file); `sound.reverb_zone size=[10, 10, 4] room=0.9 wet=0.6` makes a
 hall whose sounds ring; `sound.set` changes the scene's reverb, volume, listener or switches the
 automatic sounds off. `sound.synth_export preset=Gunshot filepath=shot.wav` saves one effect.
+`render.video filepath=shot.mp4` renders the frame range into one video with the soundtrack
+(.avi always works; .mp4 / .webm need FFmpeg).
 
 ## Things to know
 - Tools whose description says **NOT IMPLEMENTED YET** are placeholders. They only log a message.

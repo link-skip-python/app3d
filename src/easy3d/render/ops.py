@@ -132,6 +132,54 @@ def render_animation(ctx, filepath=None, file_format=None, frame_start=None, fra
             "seconds": round(time.perf_counter() - started, 2)}
 
 
+@operator("render.video", "Render Video",
+          "Render the frame range from the camera into one video file with the scene's soundtrack (gunshots, "
+          "impacts, collisions, footsteps, speakers; sound=false leaves it silent). .avi works everywhere "
+          "(Motion-JPEG + PCM, no FFmpeg needed); .mp4 / .mov / .mkv (H.264 + AAC) and .webm (VP9 + Opus) need "
+          "FFmpeg installed. quality 1..100. Will not replace a file unless overwrite is true.",
+          params=schema(["filepath"], filepath=described(STRING, "Output .avi / .mp4 / .mov / .mkv / .webm"),
+                        frame_start=INTEGER, frame_end=INTEGER, samples=INTEGER, width=INTEGER, height=INTEGER,
+                        denoise=BOOLEAN, sound=BOOLEAN, quality=INTEGER, overwrite=BOOLEAN),
+          undo=False)
+def render_video(ctx, filepath, frame_start=None, frame_end=None, samples=None, width=None, height=None,
+                 denoise=None, sound=True, quality=90, overwrite=False):
+    from . import video
+    scene = ctx.scene
+    path = os.path.abspath(filepath)
+    if os.path.splitext(path)[1].lower() not in video.CONTAINERS:
+        raise ValueError(f"Video files: {', '.join(video.CONTAINERS)}")
+    if os.path.exists(path) and not overwrite:
+        raise ValueError(f"{path} exists; pass overwrite=true to replace it")
+    first = int(scene.frame_start if frame_start is None else frame_start)
+    last = int(scene.frame_end if frame_end is None else frame_end)
+    if last < first:
+        raise ValueError(f"frame_end {last} is before frame_start {first}")
+    w, h = render_size(scene, width, height)
+    audio, rate = None, 48000
+    if sound:
+        from ..audio import scene_audio
+        if scene_audio.available():
+            pcm, rate = scene_audio.render_pcm(scene)
+            a = int((first - scene.frame_start) / scene.fps * rate) * 4   # the soundtrack starts at frame_start
+            audio = pcm[max(0, a):max(0, a) + int((last - first + 1) / scene.fps * rate) * 4]
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    was = scene.frame_current
+    started = time.perf_counter()
+    writer = video.open_writer(path, w, h, scene.fps, audio, rate, quality)
+    try:
+        for n, f in enumerate(range(first, last + 1)):
+            scene.set_frame(f)
+            result, _, rw, rh = _render(scene, w, h, samples, denoise)
+            video.add_frame(writer, result.rgba, rw, rh, quality)
+            log.info(f"render.video: frame {f} ({n + 1}/{last - first + 1})")
+    finally:
+        writer.close()
+        scene.set_frame(was)
+    return {"filepath": path, "frames": last - first + 1, "width": w, "height": h, "fps": scene.fps,
+            "sound": audio is not None, "bytes": os.path.getsize(path),
+            "seconds": round(time.perf_counter() - started, 2)}
+
+
 def animation_plan(ctx, filepath=None, file_format=None, frame_start=None, frame_end=None, frame_step=1,
                    overwrite=False):
     """(frames, output paths, file format) of an animation render; checks the range and existing files

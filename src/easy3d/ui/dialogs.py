@@ -249,6 +249,48 @@ class AnimationRenderWindow(QDialog):
             self.job = None
             self._end(f"Stopped after {self.index} of {len(self.frames)} frames")
 
+
+class VideoRenderWindow(AnimationRenderWindow):
+    """The animation render window writing one video file with the scene's soundtrack
+    (render/video.py) instead of numbered images."""
+
+    def __init__(self, ctx, frames, path, parent=None):
+        super().__init__(ctx, frames, [path] * len(frames), None, parent)
+        from ..render import video
+        self.setWindowTitle(f"{APP_NAME} Render Video")
+        self.video_path = path
+        scene = ctx.scene
+        audio, rate = None, 48000
+        try:
+            from ..audio import scene_audio
+            if scene_audio.available():
+                pcm, rate = scene_audio.render_pcm(scene)
+                a = int((frames[0] - scene.frame_start) / scene.fps * rate) * 4
+                audio = pcm[a:a + int(len(frames) / scene.fps * rate) * 4]
+        except (RuntimeError, ValueError, OSError) as exc:
+            log.warn(f"Render Video: no sound ({exc})")
+        w, h = self.size
+        self.writer = video.open_writer(path, w, h, scene.fps, audio, rate)
+
+    def _save(self, result):
+        from ..render import video
+        if result is None:
+            raise RuntimeError("the render engine produced no image")
+        self._preview(result.rgba, result.width, result.height)
+        video.add_frame(self.writer, result.rgba, result.width, result.height)
+        self.index += 1
+
+    def _end(self, text):
+        if self.writer is not None:
+            try:
+                self.writer.close()
+            except (RuntimeError, OSError) as exc:
+                text = f"Failed: {exc}"
+            self.writer = None
+        if text.startswith("Rendered"):
+            text = f"Rendered {len(self.frames)} frames to {self.video_path}"
+        super()._end(text)
+
     def closeEvent(self, ev):
         self._stop()
         super().closeEvent(ev)

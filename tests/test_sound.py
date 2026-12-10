@@ -131,3 +131,47 @@ def test_crowd_footsteps(ctx):
     steps = [e for e in st["events"] if e["kind"] == "footstep"]
     # ~1.4 m/s with 0.7 m steps: about two steps a second each
     assert 4 * 2 * 1.5 < len(steps) < 4 * 2 * 3.5, len(steps)
+
+
+def test_avi_writer_with_sound(tmp_path):
+    from easy3d.render import video
+    w, h, fps, rate = 32, 24, 24, 48000
+    audio = bytes(4 * rate)          # one second of stereo silence
+    path = str(tmp_path / "clip.avi")
+    wr = video.AviWriter(path, w, h, fps, audio, rate)
+    for k in range(24):
+        rgba = bytes([k * 10 % 256, 80, 200, 255]) * (w * h)
+        wr.add_frame(video.jpeg(rgba, w, h))
+    wr.close()
+    info = video.read_avi(path)
+    assert (info["frames"], info["total"], info["width"], info["height"], info["fps"]) == (24, 24, w, h, fps)
+    assert info["audio_bytes"] == len(audio) and info["rate"] == rate and info["streams"] == 2
+    assert info["jpeg"][:2] == b"\xff\xd8"
+    assert info["index"] == 24 + 24
+    if video.ffmpeg():               # FFmpeg reads it back: both streams, the right length
+        import subprocess
+        out = subprocess.run([video.ffmpeg(), "-v", "error", "-i", path, "-f", "null", "-"], capture_output=True,
+                             text=True)
+        assert out.returncode == 0 and not out.stderr.strip(), out.stderr
+
+
+
+
+def test_render_video_with_soundtrack(ctx, tmp_path):
+    from easy3d.render import video
+    _scene(ctx, 6)
+    ctx.scene.render.engine = "RASTER"
+    call("object.add", kind="CUBE", name="Box")
+    call("sound.speaker", sound="Gunshot", frame=2, location=[2, 0, 0])
+    try:
+        out = call("render.video", filepath=str(tmp_path / "shot.avi"), width=40, height=30, samples=1)
+    except RuntimeError as exc:      # no GPU for the raster engine here
+        pytest.skip(str(exc))
+    assert out["frames"] == 6 and out["sound"]
+    info = video.read_avi(out["filepath"])
+    assert info["frames"] == 6 and info["audio_bytes"] == int(6 / 24 * 48000) * 4
+    with pytest.raises(ValueError):
+        call("render.video", filepath=str(tmp_path / "shot.avi"))
+    if video.ffmpeg():
+        mp4 = call("render.video", filepath=str(tmp_path / "shot.mp4"), width=40, height=30, samples=1)
+        assert mp4["bytes"] > 1000

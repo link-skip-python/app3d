@@ -265,10 +265,14 @@ class PropertiesEditor(QWidget):
         btns = QHBoxLayout()
         b1 = QPushButton("◫  Render Image  (F12)")
         b1.clicked.connect(lambda: operators.call("render.render"))
-        b2 = QPushButton("Render Animation  •")
+        b2 = QPushButton("Render Animation")
         b2.clicked.connect(lambda: operators.call("render.animation_window"))
+        b3 = QPushButton("🎞  Render Video")
+        b3.setToolTip("One video file with the scene's sound (.mp4 needs FFmpeg; .avi always works)")
+        b3.clicked.connect(lambda: operators.call("render.video_window"))
         btns.addWidget(b1)
         btns.addWidget(b2)
+        btns.addWidget(b3)
         lay.addLayout(btns)
 
     # -- Output ------------------------------------------------------------------

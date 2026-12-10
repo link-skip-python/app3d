@@ -271,7 +271,8 @@ auto-placed sim sounds · spatial audio + reverb zones.
 - [x] Spatial mixer: sounds heard from the camera's animated path, delayed by distance at 343 m/s (Doppler falls out), inverse-distance falloff, air absorption, panning; Freeverb reverb buses for the scene and for reverb zones (`sound.reverb_zone`); WAV import (8/16/24/32-bit, float, any rate, cubic resampling); normalised 16-bit mixdown (`sound.mixdown`)
 - [x] Auto-placed simulation sounds (`audio/scene_audio.py`): gunshots, bullet impacts by material and ricochets, rigid body and ragdoll collisions (contact speed; pitch by size), footsteps of crowds and walking humans (heel strikes from the gait phase); speakers and sequencer clips. `sound.events / set / speaker / synth_export / presets`
 - [x] Playback in the app (Qt Multimedia): the soundtrack plays along with the timeline from the playhead; the Sound Maker plays the scene or one effect. (Qt's audio output instead of miniaudio: no new dependency)
-- [ ] Video files with sound; Graph Editor; camera tools; video editor; DSP sound graph
+- [x] Video files with the soundtrack (`render/video.py`): Motion-JPEG + PCM AVI written in-house (no dependencies), or MP4 / MOV / MKV (H.264 + AAC) and WebM (VP9 + Opus) piped through FFmpeg when installed (encoders probed, so old builds work). `render.video` for agents; Render ▸ Render Video (Ctrl Shift F12) renders in the non-blocking window
+- [ ] Graph Editor; camera tools; video editor; DSP sound graph
 
 ### Phase 9: Ease of use
 Simple/Pro toggle · ~300 presets + guides · asset browser · top-bar search · interactive tutorial ·
