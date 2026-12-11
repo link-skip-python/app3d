@@ -14,7 +14,7 @@ from ..core import events, log, operators
 from ..core.operators import enum, schema
 
 MODES = ("SIMPLE", "PRO")
-SIMPLE_EDITORS = {"TIMELINE", "ASSETS", "HUMAN", "POSE", "HANDS", "CHECK", "SOUND"}
+SIMPLE_EDITORS = {"TIMELINE", "ASSETS", "HUMAN", "POSE", "HANDS", "SHOT", "CHECK", "SOUND"}
 SIMPLE_PAGES = {"render", "world", "object", "modifiers", "physics", "material"}
 
 

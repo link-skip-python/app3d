@@ -743,3 +743,20 @@ def test_scene_check_editor_lists_problems_and_puts_things_down(ctx, win):
     floaty = next(o for o in ctx.scene.objects if o.name == "Floaty")
     assert abs(floaty.location.z - 1.0) < 1e-3
     assert not any(i["object"] == "Floaty" for i in sc.issues)
+
+
+def test_shot_editor_frames_the_subject(ctx, win):
+    se = next(win.bottom.widget(i).editor for i in range(win.bottom.count())
+              if type(win.bottom.widget(i).editor).__name__ == "ShotEditor")
+    operators.call("object.add", kind="HUMAN", name="Bob")
+    events.emit("scene")
+    pump()
+    se.subject.setCurrentText("Bob")
+    se._pick_shot("CLOSE_UP")
+    cam = next(o for o in ctx.scene.objects if o.type == "CAMERA")
+    near = cam.location.copy()
+    se._pick_shot("WIDE")
+    assert (cam.location - near).length() > 3
+    assert "Wide" in se.report.text()
+    se._pick_lens(85)
+    assert cam.props["lens"] == 85

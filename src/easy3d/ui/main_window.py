@@ -37,6 +37,7 @@ from .editors.human_editor import HumanEditor
 from .editors.hand_editor import HandEditor
 from .editors.pose_editor import PoseEditor
 from .editors.scene_check_editor import SceneCheckEditor
+from .editors.shot_editor import ShotEditor
 from .editors.info_log import InfoLog
 from .editors.node_editor import NodeEditor
 from .editors.outliner import Outliner
@@ -100,6 +101,7 @@ class MainWindow(QMainWindow):
             "HUMAN": self.bottom.addTab(_fit(HumanEditor(ctx)), "☺  Human Editor"),
             "POSE": self.bottom.addTab(_fit(PoseEditor(ctx)), "🕺  Pose Editor"),
             "HANDS": self.bottom.addTab(_fit(HandEditor(ctx)), "✋  Hand Editor"),
+            "SHOT": self.bottom.addTab(_fit(ShotEditor(ctx)), "🎬  Shot Editor"),
             "CHECK": self.bottom.addTab(_fit(SceneCheckEditor(ctx)), "🔍  Scene Check"),
             "GRAPH": self.bottom.addTab(_fit(GraphEditor(ctx)), "∿  Graph Editor"),
             "NODES": self.bottom.addTab(_fit(self.node_editor), "⬡  Node Editor"),
