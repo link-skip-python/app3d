@@ -302,6 +302,12 @@ def build(shape):
     body.bones, body.weights = src.bones, src.weights
     body.head = [H._add(H.mvec(mats[i], src.head[i]), trans[i]) for i in range(len(H.BONES))]
     body.tail = [H._add(H.mvec(mats[i], src.tail[i]), trans[i]) for i in range(len(H.BONES))]
+    if src.fingers:
+        from ..core import hands
+        hb = {s: H.INDEX[f"hand.{s}"] for s in src.fingers}
+        body.fingers = hands.transform_joints(src.fingers, {s: mats[b] for s, b in hb.items()},
+                                              {s: trans[b] for s, b in hb.items()})
+        body.finger_code, body.finger_depth = src.finger_code, src.finger_depth
     body.sex = src.sex
     body.source = src.name
     body.age = src.age

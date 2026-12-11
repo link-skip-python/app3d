@@ -216,6 +216,8 @@ class Rig:
 
             self.head = [sc(p) for p in body.head]
             self.tail = [sc(p) for p in body.tail]
+            self.finger_joints = {side: {f: [sc(p) for p in pts] for f, pts in joints.items()}
+                                  for side, joints in (getattr(body, "fingers", None) or {}).items()}
             self.parts = _body_parts(self, body, sc)
             return
 
@@ -224,6 +226,7 @@ class Rig:
 
         self.head = [sc(b[2]) for b in _REST]
         self.tail = [sc(b[3]) for b in _REST]
+        self.finger_joints = {}
         self.parts = _skin_parts(self)
 
     def direction(self, i):
@@ -285,6 +288,8 @@ class SkinPart:
         self.correctives = None   # set by _correctives
         self.uvs = None           # per face corner UVs (a real body's)
         self.source = None        # a real body's vertex index per vertex (facial shapes use it)
+        self.finger_code = None   # per vertex: side * 5 + finger, or -1 (core/hands.py)
+        self.finger_depth = None  # per vertex: how far along its finger (joint k at k)
 
 
 def _correctives(r, sp):
@@ -326,6 +331,7 @@ def _correctives(r, sp):
 
 def _skin_parts(r):
     """Mannequin shapes for each bone (the look of models.human), weighted to the rig."""
+    from . import hands
     k, w = r.k, r.w
 
     def P(x, y, z):
@@ -351,8 +357,10 @@ def _skin_parts(r):
         limb(sh, el, 0.050 * k, 0.042 * k, f"upper_arm.{s}")
         limb(el, wr, 0.041 * k, 0.032 * k, f"forearm.{s}")
         joints.append((mk.sphere(0.058 * k, 16, 10), mk.xform(t=sh), f"upper_arm.{s}"))
-        body.append((mk.capsule(0.030, 0.10, 12, 4), mk.xform(t=P(0.305 * x, -0.02, 0.87), r=(180, 0, 0),
-                                                                s=(1.0 * k, 0.55 * k, k)), f"hand.{s}"))
+        r.finger_joints[s] = hands.mannequin_joints(x, P)
+        for shape, xf, finger, depth in hands.mannequin_shapes(x, P, k, mk):
+            tag = (hands.SIDES.index(s) * 5 + hands.FINGERS.index(finger), depth) if finger else None
+            body.append((shape, xf, f"hand.{s}", tag))
         hip, kn, an = P(0.095 * x, 0, 0.90), P(0.105 * x, -0.01, 0.49), P(0.11 * x, 0.01, 0.085)
         limb(hip, kn, 0.075 * k, 0.055 * k, f"thigh.{s}")
         limb(kn, an, 0.053 * k, 0.038 * k, f"shin.{s}")
@@ -363,14 +371,20 @@ def _skin_parts(r):
     out = []
     for name, shapes, look in (("Body", body, SKIN), ("Joints", joints, JOINT)):
         b = mk.Builder()
-        owners = []
-        for shape, xf, owner in shapes:
+        owners, codes, depths = [], [], []
+        for shape, xf, owner, *tag in shapes:
             before = len(b.verts)
             b.add(shape, xf)
-            owners += [owner] * (len(b.verts) - before)
+            n = len(b.verts) - before
+            owners += [owner] * n
+            tag = tag[0] if tag else None
+            codes += [tag[0] if tag else -1] * n
+            depths += [tag[1] if tag else 0.0] * n
         verts = [tuple(v) for v in b.verts]
         bones, weights = _weights(r, verts, owners)
         sp = SkinPart(name, look, verts, b.faces, bones, weights, 60.0)
+        if any(c >= 0 for c in codes):
+            sp.finger_code, sp.finger_depth = codes, depths
         sp.correctives = _correctives(r, sp)
         out.append(sp)
     return out
@@ -380,6 +394,7 @@ def _body_parts(r, body, sc):
     """One SkinPart per material slot of a real body (humans/body.py), scaled by `sc`."""
     from ..humans import materials
     out = []
+    fcode, fdepth = getattr(body, "finger_code", None), getattr(body, "finger_depth", None)
     for slot_index, slot in enumerate(body.slots):
         look = materials.look(body, slot)
         if look is None:
@@ -406,6 +421,10 @@ def _body_parts(r, body, sc):
         sp = SkinPart(slot["name"], look, verts, faces, bones, weights, 75.0)
         sp.uvs = uvs if len(uvs) == len(faces) else None
         sp.source = source
+        if fcode and len(fcode) == len(body.verts):
+            codes = [fcode[v] for v in source]
+            if any(c >= 0 for c in codes):
+                sp.finger_code, sp.finger_depth = codes, [fdepth[v] for v in source]
         sp.correctives = _correctives(r, sp)
         out.append(sp)
     return out
@@ -698,3 +717,4 @@ def _register():
 
 
 _register()
+from . import hands as _hands  # noqa: E402,F401  (registers the finger skin hook)

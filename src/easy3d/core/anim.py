@@ -53,6 +53,8 @@ def get_value(obj, path):
         return list(_pose_value(obj, path[5:]))
     if path.startswith("face."):
         return [_face_value(obj, path[5:])]
+    if path.startswith("hand."):
+        return [_hand_value(obj, path)]
     if path.startswith("props."):
         key = path[6:]
         if key not in obj.props:
@@ -62,7 +64,7 @@ def get_value(obj, path):
             raise ValueError(f"{obj.name}.{key} is not a number or a colour; it cannot be animated")
         return [float(x) for x in v] if isinstance(v, (tuple, list, Vec3)) else [float(v)]
     raise ValueError(f"Unknown channel {path!r}: location, rotation, scale, visible, props.<name>, "
-                     "pose.<bone> or face.<shape> (humans)")
+                     "pose.<bone>, face.<shape> or hand.<L|R>.<finger> (humans)")
 
 
 def _face_value(obj, shape):
@@ -73,6 +75,17 @@ def _face_value(obj, shape):
     if humanoid.FACE_NAMES and shape not in humanoid.FACE_NAMES:
         raise ValueError(f"Unknown facial shape {shape!r} (human.face_shapes lists them)")
     return float((obj.props.get("face") or {}).get(shape, 0.0))
+
+
+def _hand_value(obj, path):
+    """A human's finger curl or spread: hand.L.index, hand.R.spread (core/hands.py)."""
+    from . import hands
+    if obj.type != "HUMAN":
+        raise ValueError(f"{obj.name} is not a human; hand.<side>.<finger> channels need one")
+    parts = path.split(".")
+    if len(parts) != 3:
+        raise ValueError(f"Unknown hand channel {path!r}: hand.<L|R>.<{'|'.join(hands.KEYS)}>")
+    return hands.get(obj, parts[1], parts[2])
 
 
 def _pose_value(obj, bone):
@@ -102,6 +115,11 @@ def set_value(obj, path, values):
         face = dict(obj.props.get("face") or {})
         face[shape] = max(0.0, min(1.0, float(values[0])))
         obj.props["face"] = face
+    elif path.startswith("hand."):
+        from . import hands
+        _hand_value(obj, path)
+        _, side, key = path.split(".")
+        hands.set_values(obj, side, {key: values[0]})
     elif path.startswith("props."):
         key = path[6:]
         old = obj.props.get(key)

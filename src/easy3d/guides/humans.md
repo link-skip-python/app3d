@@ -33,3 +33,24 @@ Faces need a real body: an avatar or the blank body.
 ## Check
 Use `render_views` or `screenshot`. In the app, the **Human Editor** tab has every slider, the
 measurements, look-alike avatars and the avatar gallery.
+
+## Hands and holding things
+Every human has five fingers per hand, with three joints each.
+- `human_hand` shapes the fingers. Use a `preset` (RELAXED, OPEN, FLAT, FIST, GRIP, TRIGGER,
+  POINT, PINCH, PEACE, THUMBS_UP), or set a curl per finger: `thumb`, `index`, `middle`, `ring`,
+  `pinky`. A curl of 0 is straight, 1 is closed, and below 0 bends back. `spread` fans the fingers.
+  `side` is L, R or BOTH. `keyframe` keys them; the `hand.<L|R>.<finger>` channels animate.
+- **To put an object in a hand, use `human_hold`** with `object` (the human), `item` and `side`.
+  Pose the arm first. It turns the object so its grip lies across the palm (a gun's grip goes in
+  the fist, with the barrel along the hand), rests it on the palm, and attaches it so it follows
+  the hand in every pose and frame. Then it closes each finger until it touches the object.
+  `human_release` lets go.
+- `human_grip` closes the fingers on an object that is already in the hand.
+- `human_grip_check` says whether a hand really holds something: per finger it reports touching,
+  the gap in mm, or "goes through it". The verdict is holding, not touching, loose or fingers
+  inside. `human_hand_info` gives each palm's position and direction.
+- **Do not assume an object is held because it is near a hand.** It usually floats beside the
+  fingers, or the fingers pass through it. Tool results add a `GRIP CHECK` line whenever an object
+  sits at a hand without being held. Fix it with `human_hold` or `human_grip`, then look with
+  `render_views` and `objects=[item]`.
+- The Hand Editor tab has the presets, a slider per finger, and Hold / Grip / Check buttons.

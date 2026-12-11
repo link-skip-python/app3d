@@ -34,6 +34,7 @@ from .search import install as install_search
 from .editors.asset_browser import AssetBrowser
 from .editors.chat_panel import ChatPanel
 from .editors.human_editor import HumanEditor
+from .editors.hand_editor import HandEditor
 from .editors.info_log import InfoLog
 from .editors.node_editor import NodeEditor
 from .editors.outliner import Outliner
@@ -95,6 +96,7 @@ class MainWindow(QMainWindow):
             "TIMELINE": self.bottom.addTab(_fit(self.timeline), "⏱  Timeline"),
             "ASSETS": self.bottom.addTab(_fit(AssetBrowser(ctx)), "❖  Assets"),
             "HUMAN": self.bottom.addTab(_fit(HumanEditor(ctx)), "☺  Human Editor"),
+            "HANDS": self.bottom.addTab(_fit(HandEditor(ctx)), "✋  Hand Editor"),
             "GRAPH": self.bottom.addTab(_fit(GraphEditor(ctx)), "∿  Graph Editor"),
             "NODES": self.bottom.addTab(_fit(self.node_editor), "⬡  Node Editor"),
             "UV": self.bottom.addTab(_fit(UVImageEditor(ctx)), "▦  UV / Image"),

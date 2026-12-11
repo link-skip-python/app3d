@@ -51,6 +51,25 @@ def _image_content(img, max_side=1280):
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp")
 
 
+# Operators after which a hand may seem to hold something (core/grip.py checks it)
+_GRIP_WATCH = ("object.", "transform.", "human.", "anim.", "gun.", "frame.", "screen.frame", "mesh.primitive")
+_GRIP_QUIET = ("human.grip_check", "human.hand_info", "human.release", "human.bones", "human.mocap_search")
+
+
+def grip_alerts(idname):
+    """GRIP CHECK warnings after an operator that may have put an object in a hand (agents often
+    believe a hand holds something when the object floats beside it or the fingers go through it)."""
+    if not idname.startswith(_GRIP_WATCH) or idname in _GRIP_QUIET:
+        return []
+    try:
+        from ..core import grip
+        from ..core.context import ctx
+        return grip.alerts(ctx.scene)
+    except Exception as exc:   # a check must never break the tool call
+        log.warn(f"Grip check skipped ({type(exc).__name__}: {exc})")
+        return []
+
+
 def _saved_image(result):
     """The image a tool saved (e.g. render_write's file), so the agent sees what it made: agents
     connected through the Chat panel cannot read files themselves."""
@@ -221,6 +240,9 @@ class AgentTools:
         out = _summarize(result)
         if messages:
             out += "\n" + "\n".join(messages)
+        warn = grip_alerts(op.idname)
+        if warn:
+            out += "\n" + "\n".join(warn)
         res = text(out, op.is_stub)
         image = _saved_image(result)
         if image is not None:

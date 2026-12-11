@@ -36,6 +36,9 @@ class Body:
         self.age = None        # "adult" / "child"
         self.version = 0       # bumped when reshaped (core/humanoid.py caches rigs per version)
         self.source = name     # the avatar whose mesh this is (facial shapes, humans/face.py)
+        self.fingers = {}      # {side: {finger: [base, middle, end, tip]}} rest joints (core/hands.py)
+        self.finger_code = None   # per vertex: side * 5 + finger, or -1
+        self.finger_depth = None  # per vertex: how far along its finger
 
     @property
     def key(self):
@@ -173,6 +176,24 @@ def from_fbx(scene, name, textures=None):
         head[f"shin.{s}"], tail[f"shin.{s}"] = kn, an
         head[f"foot.{s}"], tail[f"foot.{s}"] = an, toe_tip
 
+    # fingers (core/hands.py): which finger each vertex is on and how far along, and the joints
+    from ..core import hands
+    codes, depths = hands.skin_tags(mesh.skin, len(verts),
+                                    lambda i, side: acc[i].get(H.INDEX[f"hand.{side}"], 0.0))
+    if any(c >= 0 for c in codes):
+        for s in hands.SIDES:
+            joints = {}
+            for f, fname in enumerate(hands.FINGERS):
+                j0, j1, j2 = find(f"{s} Finger{f}"), find(f"{s} Finger{f}1"), find(f"{s} Finger{f}2")
+                if None in (j0, j1, j2):
+                    break
+                code = hands.SIDES.index(s) * 5 + f
+                joints[fname] = [j0, j1, j2, hands.tip_of(verts, codes, depths, code, j1, j2)]
+            if len(joints) == 5:
+                body.fingers[s] = joints
+        if body.fingers:
+            body.finger_code, body.finger_depth = codes, depths
+
     # influences: the strongest INFLUENCES, normalised; unweighted vertices take the nearest bone
     flat_b, flat_w = [], []
     for v, a in zip(verts, acc):
@@ -269,6 +290,11 @@ def _to_rest_pose(body):
     body.verts = out
     body.head = [_add(H.mvec(R[b], head[b]), t[b]) for b in range(len(H.BONES))]
     body.tail = [_add(H.mvec(R[b], tail[b]), t[b]) for b in range(len(H.BONES))]
+    if body.fingers:
+        from ..core import hands
+        hb = {s: H.INDEX[f"hand.{s}"] for s in body.fingers}
+        body.fingers = hands.transform_joints(body.fingers, {s: R[b] for s, b in hb.items()},
+                                              {s: t[b] for s, b in hb.items()})
 
 
 def _ground(body):
@@ -279,6 +305,7 @@ def _ground(body):
     body.verts = [_add(v, off) for v in body.verts]
     body.head = [_add(p, off) for p in body.head]
     body.tail = [_add(p, off) for p in body.tail]
+    body.fingers = {s: {f: [_add(p, off) for p in pts] for f, pts in j.items()} for s, j in body.fingers.items()}
     body.height = max(v[2] for v in body.verts)
 
 

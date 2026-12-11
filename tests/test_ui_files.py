@@ -638,3 +638,40 @@ def test_chat_scrolls_to_the_newest_message_not_into_blank_space(win):
     pump()
     assert bar.value() == 0
     p.deleteLater()
+
+
+def test_hand_editor_shapes_fingers_and_holds_an_object(ctx, win):
+    from easy3d.core import hands
+    he = next(win.bottom.widget(i).editor for i in range(win.bottom.count())
+              if type(win.bottom.widget(i).editor).__name__ == "HandEditor")
+    bob = operators.call("object.add", kind="HUMAN", name="Bob")
+    operators.call("human.pose", object="Bob", pose={"upper_arm.R": [-70, 0, 0]})
+    ctx.scene.active = bob
+    events.emit("selection")
+    pump()
+    he._set_side("R")
+    he._preset("FIST")
+    assert hands.get(bob, "R", "index") == 1.0 and hands.get(bob, "L", "index") == 0.0
+    assert he.sliders["index"].get() == 1.0
+    n = len(stack.steps)
+    # a slider drag is live, then one undo step on release
+    he._drag_begin()
+    he.sliders["middle"].slider.setValue(30)
+    assert abs(hands.get(bob, "R", "middle") - 0.3) < 1e-6
+    he._drag_end()
+    assert abs(hands.get(bob, "R", "middle") - 0.3) < 1e-6
+    assert len(stack.steps) == n + 1 and stack.steps[-1].label == "Hand Pose"
+    he._mirror()
+    assert abs(hands.get(bob, "L", "middle") - 0.3) < 1e-6
+    # hold a pistol: the report says holding, finger by finger
+    operators.call("object.add", kind="GUN", name="Pistol", location=[0, 0, 0])
+    ctx.scene.active = bob
+    events.emit("selection")
+    pump()
+    he.item.setCurrentText("Pistol")
+    he._hold()
+    assert "HOLDING" in he.report.text()
+    assert he._verdict.get("index") == "touching"
+    he._release()
+    pistol = next(o for o in ctx.scene.objects if o.name == "Pistol")
+    assert "held_by" not in pistol.props

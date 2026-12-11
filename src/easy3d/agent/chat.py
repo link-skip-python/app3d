@@ -32,7 +32,9 @@ SYSTEM_PROMPT = (
     "read_guide('getting_started') explains the basics). Check visual results with screenshot, render_views or "
     "render_preview (the scene camera's actual shot) "
     "before saying a task is done. Keep replies short and plain: say what you made or changed, not how the "
-    "tools work. Destructive tools ask the user in the app; if they decline, do not retry."
+    "tools work. Destructive tools ask the user in the app; if they decline, do not retry. To put something "
+    "in a human's hand use human_hold (it fits the fingers to the object); never just move an object next to a "
+    "hand and assume it is held. If a tool result has a GRIP CHECK warning, fix it before going on."
 )
 
 
