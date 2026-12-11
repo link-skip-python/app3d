@@ -21,7 +21,7 @@ from . import theme
 EDITORS = {"TIMELINE": "Timeline", "ASSETS": "Asset Browser", "HUMAN": "Human Editor", "GRAPH": "Graph Editor", "NODES": "Node Editor",
            "UV": "UV / Image Editor", "SOUND": "Sound Maker", "SIMS": "Simulations", "INFO": "Info Log"}
 KIND_LABEL = {"command": "Command", "add": "Add", "preset": "Preset", "object": "Object", "editor": "Editor",
-              "material": "Material", "hdri": "Sky", "help": "Help"}
+              "material": "Material", "hdri": "Sky", "help": "Help", "avatar": "Person"}
 _SKIP_OPS = {"wm.search", "object.add", "preset.apply"}
 _ADD_NAMES = {"UV_SPHERE": "UV Sphere", "ICO_SPHERE": "Ico Sphere", "LIGHT_POINT": "Point Light",
               "LIGHT_SUN": "Sun Light", "LIGHT_SPOT": "Spot Light", "LIGHT_AREA": "Area Light",
@@ -97,6 +97,11 @@ def results(ctx, text, limit=40):
         add("object", o.name, o.name, f"{o.type.title()} in the scene", "", 1.0)
     for key, label in EDITORS.items():
         add("editor", key, label, "Open the editor", "window panel tab")
+    from ..humans import rocketbox
+    for name in rocketbox.NAMES:
+        i = rocketbox.info(name)
+        add("avatar", name, name.replace("_", " "), f"Rocketbox person ({i['folder'].lower()})",
+            f"person human people avatar {i['sex']} {i['age']} {i['profession'] or ''} {i['keywords']}", -0.8)
     for title, body in help_sections():
         add("help", title, f"Help: {title}", body[:100].replace("\n", " "), body[:600], -1.0)
     if len(" ".join(words)) >= 3:   # the big libraries only once there is something to go on
@@ -128,6 +133,9 @@ def run(ctx, r):
         return operators.call("material.library_apply", asset=r.key)
     if r.kind == "hdri":
         return operators.call("world.set", hdri=r.key)
+    if r.kind == "avatar":   # textures only if they are here already: no long download from the search box
+        from ..humans import rocketbox
+        return operators.call("human.avatar_add", name=r.key, textures=rocketbox.info(r.key)["textured"])
     if r.kind == "help":
         events.emit("show_help", r.key)
         return None

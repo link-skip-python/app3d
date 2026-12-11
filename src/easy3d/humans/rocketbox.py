@@ -27,6 +27,14 @@ _PROFESSIONS = {
     "Wood": ("M1",),
 }
 _CHILDREN = ["Female_Child_01", "Female_Child_02", "Male_Child_01", "Male_Child_02"]
+# everyday words for the professions (search)
+KEYWORDS = {"Business": "office suit businessman businesswoman manager", "Chef": "cook kitchen",
+            "Construction": "builder worker hard hat", "Delivery": "courier postman",
+            "Fire": "firefighter fireman firewoman", "Gardener": "gardening worker",
+            "Medical": "doctor nurse paramedic hospital", "Military": "soldier army camouflage",
+            "Pilot": "aviator airline captain", "Police": "cop officer swat", "Security": "guard bouncer",
+            "Sports": "athlete soccer football player", "Wood": "lumberjack woodcutter worker",
+            "Party": "dress evening", "Child": "kid boy girl"}
 
 
 def _catalog():
@@ -52,16 +60,18 @@ def info(name):
     sex = "female" if "Female" in parts else "male"
     age = "child" if "Child" in parts else "adult"
     profession = parts[0] if FOLDER[name] == "Professions" else None
+    words = " ".join(KEYWORDS[p] for p in parts if p in KEYWORDS)
     return {"name": name, "folder": FOLDER[name], "sex": sex, "age": age, "profession": profession,
-            "downloaded": find_fbx(name) is not None, "textured": bool(textures(name))}
+            "keywords": words, "downloaded": find_fbx(name) is not None, "textured": bool(textures(name))}
 
 
 def search(query="", sex=None, age=None, limit=200):
-    q = (query or "").lower().replace(" ", "_")
+    words = (query or "").lower().replace("_", " ").split()
     out = []
     for n in NAMES:
         i = info(n)
-        if q and q not in n.lower():
+        hay = f"{n.lower().replace('_', ' ')} {i['keywords']}"
+        if words and not all(w in hay for w in words):
             continue
         if sex and i["sex"] != sex.lower() or age and i["age"] != age.lower():
             continue

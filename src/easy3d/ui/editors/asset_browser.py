@@ -1,4 +1,5 @@
-"""Asset Browser: every preset, the material library and the HDRI skies as picture cards.
+"""Asset Browser: every preset, the Rocketbox people, the material library and the HDRI skies as
+picture cards.
 
 Pick a section on the left (or search everything from the box), then double-click a card (or press
 Apply): a preset runs (one undo step), a library material goes on the active object, a sky becomes
@@ -28,16 +29,16 @@ LABEL_H = 34
 # a colour per preset category: cards without a picture are painted in it
 HUES = {"Scenes": 28, "Materials": 45, "Lighting": 50, "World": 205, "Camera": 190, "Animation": 285,
         "Modeling": 160, "Physics": 0, "VFX": 15, "Humans": 330, "Sound": 260, "Render": 120, "Editing": 230,
-        "Material Library": 40, "HDRI Skies": 200}
+        "Material Library": 40, "HDRI Skies": 200, "Rocketbox People": 330}
 GLYPHS = {"Sound": "♪", "Render": "◉", "Editing": "✎", "Animation": "↻", "Physics": "⚖", "Camera": "◫",
           "Humans": "☺", "Scenes": "★", "Modeling": "◆", "VFX": "✦", "Lighting": "☀", "World": "◍",
-          "Materials": "●"}
+          "Materials": "●", "Rocketbox People": "☺"}
 
 
 def _sections():
     from ... import presets
     return [("All Presets", None)] + [(c, c) for c in presets.CATEGORIES] + [
-        ("Material Library", "LIBRARY"), ("HDRI Skies", "HDRI")]
+        ("Rocketbox People", "AVATARS"), ("Material Library", "LIBRARY"), ("HDRI Skies", "HDRI")]
 
 
 class Asset:
@@ -85,6 +86,22 @@ def hdri_assets():
     return out
 
 
+def avatar_assets():
+    from ...humans import rocketbox
+    out = []
+    for name in rocketbox.NAMES:
+        i = rocketbox.info(name)
+        label = name.replace("_", " ")
+        tags = [i["folder"], i["sex"], i["age"], "person", "human", *i["keywords"].split()]
+        if i["profession"]:
+            tags.append(i["profession"])
+        out.append(Asset("avatar", name, label, "Rocketbox People",
+                         f"{label}: a real, textured Rocketbox person (MIT) who walks, plays motion capture and "
+                         f"ragdolls. Adds a human wearing it{'' if i['downloaded'] else ' (downloads it first)'}.",
+                         rocketbox.preview_path(name), (), tags))
+    return out
+
+
 class AssetModel(QAbstractListModel):
     def __init__(self):
         super().__init__()
@@ -126,6 +143,14 @@ class AssetModel(QAbstractListModel):
             img = QImage(a.image)
             if img.isNull():
                 return None
+            if a.kind == "avatar":   # portrait pictures: centred on a white square, not cropped
+                side = max(img.width(), img.height())
+                square = QImage(side, side, QImage.Format.Format_RGB32)
+                square.fill(QColor(255, 255, 255))
+                p = QPainter(square)
+                p.drawImage((side - img.width()) // 2, (side - img.height()) // 2, img)
+                p.end()
+                img = square
             img = img.scaled(CARD * 2, CARD * 2, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
                              Qt.TransformationMode.SmoothTransformation)
             if len(self._images) > 600:
@@ -202,7 +227,8 @@ class AssetBrowser(QWidget):
     def __init__(self, ctx, parent=None):
         super().__init__(parent)
         self.ctx = ctx
-        self._all = {"preset": None, "material": None, "hdri": None}
+        self._all = {"preset": None, "material": None, "hdri": None, "avatar": None}
+        self._avatar_thread = None
         self._proc = None
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -258,7 +284,8 @@ class AssetBrowser(QWidget):
     def _items(self, kind):
         if self._all[kind] is None:
             try:
-                self._all[kind] = {"preset": preset_assets, "material": library_assets, "hdri": hdri_assets}[kind]()
+                self._all[kind] = {"preset": preset_assets, "material": library_assets, "hdri": hdri_assets,
+                                   "avatar": avatar_assets}[kind]()
             except Exception as e:   # a broken manifest must not break the browser
                 log.warning(f"Asset Browser: {kind}: {e}")
                 self._all[kind] = []
@@ -269,7 +296,10 @@ class AssetBrowser(QWidget):
         key = it.data(Qt.ItemDataRole.UserRole) if it else None
         words = self.search.text().lower().split()
         if words and key is None:      # searching from "All Presets" looks everywhere
-            items = self._items("preset") + self._items("material") + self._items("hdri")
+            items = self._items("preset") + self._items("avatar") + self._items("material") + self._items("hdri")
+        elif key == "AVATARS":
+            items = self._items("avatar")
+            self._fetch_avatar_pictures()
         elif key == "LIBRARY":
             items = self._items("material")
         elif key == "HDRI":
@@ -294,12 +324,86 @@ class AssetBrowser(QWidget):
             res = operators.call("preset.apply", preset=a.id)
         elif a.kind == "material":
             res = operators.call("material.library_apply", asset=a.id)
+        elif a.kind == "avatar":
+            return self._add_avatar(a)
         else:
             res = operators.call("world.set", hdri=a.id)
         log.info(f"Asset Browser: {a.name}")
         self.applied.emit(a.id)
         events.emit("redraw")
         return res
+
+    def _add_avatar(self, a):
+        """Add a human wearing a Rocketbox avatar; one not downloaded yet downloads on a thread first."""
+        import threading
+        from PySide6.QtCore import QTimer
+        from ...core import operators
+        from ...humans import rocketbox
+        if rocketbox.info(a.id)["textured"] or os.environ.get("PYTEST_CURRENT_TEST"):
+            res = operators.call("human.avatar_add", name=a.id, textures=False)
+            self.applied.emit(a.id)
+            events.emit("redraw")
+            return res
+        log.info(f"Asset Browser: downloading {a.name}…")
+        state = {}
+
+        def work():
+            try:
+                rocketbox.fetch(a.id)
+            except OSError as e:
+                state["error"] = str(e)
+            state["done"] = True
+        threading.Thread(target=work, daemon=True).start()
+        timer = QTimer(self)
+
+        def poll():
+            if not state.get("done"):
+                return
+            timer.stop()
+            timer.deleteLater()
+            if state.get("error"):
+                log.warning(f"Asset Browser: {a.name}: {state['error']}")
+                return
+            operators.call("human.avatar_add", name=a.id, textures=False)
+            self.applied.emit(a.id)
+            events.emit("redraw")
+        timer.timeout.connect(poll)
+        timer.start(150)
+        return None
+
+    def _fetch_avatar_pictures(self):
+        """Download the avatars' pictures on a thread, refreshing cards as they land (never under tests)."""
+        import threading
+        from PySide6.QtCore import QTimer
+        if self._avatar_thread is not None or os.environ.get("PYTEST_CURRENT_TEST"):
+            return
+        from ...humans import rocketbox
+        todo = [n for n in rocketbox.NAMES if not os.path.isfile(rocketbox.preview_path(n))]
+        if not todo:
+            return
+        landed = []
+
+        def work():
+            for n in todo:
+                try:
+                    if rocketbox.preview(n):
+                        landed.append(n)
+                except Exception:   # offline: the category cards stay
+                    pass
+            landed.append(None)
+        self._avatar_thread = threading.Thread(target=work, daemon=True)
+        self._avatar_thread.start()
+        timer = QTimer(self)
+
+        def poll():
+            while landed:
+                n = landed.pop(0)
+                if n is None:
+                    timer.stop()
+                    return
+                self.model.refresh(n)
+        timer.timeout.connect(poll)
+        timer.start(300)
 
     # -- preset pictures -----------------------------------------------------------------------------
     def showEvent(self, e):

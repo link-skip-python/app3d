@@ -486,3 +486,22 @@ def test_human_editor(ctx, win):
     he.grab()
     assert he._preview_thread is None                         # no downloads under tests
     he.close()
+
+
+def test_people_in_the_asset_browser_and_search(ctx, win):
+    from easy3d.ui import search
+    from easy3d.ui.editors.asset_browser import AssetBrowser
+    ab = AssetBrowser(ctx)
+    labels = [ab.sections.item(i).text() for i in range(ab.sections.count())]
+    ab.sections.setCurrentRow(labels.index("Rocketbox People"))
+    assert ab.model.rowCount() == 115 and {a.kind for a in ab.model.items} == {"avatar"}
+    assert ab._avatar_thread is None                          # no downloads under tests
+    ab.search.setText("firefighter female")
+    assert [a.id for a in ab.model.items] == ["Fire_Female_01", "Fire_Female_02", "Fire_Female_03"]
+    ab.search.setText("")
+    ab.sections.setCurrentRow(labels.index("Rocketbox People"))
+    ab.search.setText("sports female 01")
+    res = ab.apply(ab.model.items[0])
+    assert res["avatar"] == "Sports_Female_01" and ctx.scene.active.props["body"] == "rocketbox:Sports_Female_01"
+    assert [r.kind for r in search.results(ctx, "doctor")][:1] == ["avatar"]
+    ab.close()
