@@ -760,3 +760,15 @@ def test_shot_editor_frames_the_subject(ctx, win):
     assert "Wide" in se.report.text()
     se._pick_lens(85)
     assert cam.props["lens"] == 85
+
+
+def test_shot_editor_lights_the_subject(ctx, win):
+    se = next(win.bottom.widget(i).editor for i in range(win.bottom.count())
+              if type(win.bottom.widget(i).editor).__name__ == "ShotEditor")
+    operators.call("object.add", kind="HUMAN", name="Bob")
+    events.emit("scene")
+    pump()
+    se.subject.setCurrentText("Bob")
+    se._light("REMBRANDT")
+    assert {o.name for o in ctx.scene.objects if o.type == "LIGHT"} >= {"Key Light", "Bounce Light"}
+    assert "Rembrandt" in se.report.text()

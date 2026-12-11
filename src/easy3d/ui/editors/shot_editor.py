@@ -10,7 +10,7 @@ from __future__ import annotations
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QGridLayout, QHBoxLayout, QLabel, QPushButton,
                                QVBoxLayout, QWidget)
 
-from ...core import events, log, operators, shots
+from ...core import events, light_rigs, log, operators, shots
 from .. import theme
 from ..widgets import EditorHeader
 
@@ -18,6 +18,9 @@ SHOT_LABELS = {"EXTREME_WIDE": "Extreme wide", "WIDE": "Wide", "FULL": "Full", "
                "MEDIUM_CLOSE": "Medium close", "CLOSE_UP": "Close-up", "EXTREME_CLOSE_UP": "Extreme close-up"}
 ANGLE_LABELS = {"FRONT": "Front", "THREE_QUARTER": "Three-quarter", "SIDE": "Side", "BACK": "Back",
                 "HIGH": "High (looking down)", "LOW": "Low (looking up)", "TOP": "Top", "OVER_SHOULDER": "Over the shoulder"}
+LIGHT_LABELS = {"THREE_POINT": "Three-point", "TWO_POINT": "Two-point", "REMBRANDT": "Rembrandt",
+                "BUTTERFLY": "Butterfly", "SPLIT": "Split", "RIM": "Rim only", "SOFT": "Soft", "HORROR": "Horror",
+                "NEON": "Neon"}
 LENSES = ((24, "24 mm wide"), (35, "35 mm"), (50, "50 mm normal"), (85, "85 mm portrait"))
 CAMERA_LESS = ("CAMERA", "LIGHT", "EMPTY", "FORCE_FIELD", "SPEAKER")
 
@@ -68,7 +71,9 @@ class ShotEditor(QWidget):
             lens_row.addWidget(b)
         lens_row.addStretch(1)
         g.addLayout(lens_row)
-        self.report = QLabel("Pick what the shot is of, then a shot size or an angle.")
+        self.light_buttons = self._row(g, "LIGHTING", LIGHT_LABELS, self._light,
+                                       {k: v[0] for k, v in light_rigs.STYLES.items()})
+        self.report = QLabel("Pick what the shot is of, then a shot size, an angle or a lighting style.")
         self.report.setWordWrap(True)
         self.report.setStyleSheet(f"color: {theme.TEXT_DIM};")
         g.addWidget(self.report)
@@ -144,6 +149,22 @@ class ShotEditor(QWidget):
     def _pick_lens(self, mm):
         self.lens = mm
         self.frame()
+
+    def _light(self, style):
+        subject = self.subject.currentText()
+        if not subject:
+            self.report.setText("Add something to light first.")
+            return None
+        try:
+            out = operators.call("light.rig", raise_errors=True, subjects=[subject], style=style,
+                                 side=-1 if self.left.isChecked() else 1)
+        except ValueError as exc:
+            self.report.setText(str(exc))
+            return None
+        self.report.setText(f"{LIGHT_LABELS[style]} lighting: {', '.join(out['lights'])}. "
+                            f"{out['description']}." + (" (Replaced the last rig.)" if out["replaced"] else ""))
+        self.report.setStyleSheet(f"color: {theme.TEXT};")
+        return out
 
     def frame(self):
         subject = self.subject.currentText()
