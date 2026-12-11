@@ -184,3 +184,25 @@ def test_old_files_with_the_old_default_open_with_ray_tracing():
     assert chosen.render.engine == "PATHTRACER"
     raster = _fresh_scene({"render": {"engine": "RASTER"}})
     assert raster.render.engine == "RASTER"
+
+
+@rt
+def test_a_render_during_a_background_render_does_not_break_it(ctx):
+    """Render Animation renders on a worker thread; an agent's render_preview at another size
+    used to take the shared buffer mid-frame ("display needs width*height*3 floats")."""
+    ctx.scene.render.engine = "RAYTRACE"
+    _add("LIGHT_SUN")
+    _add("UV_SPHERE")
+    _add("CAMERA")
+    cam = ctx.scene.active
+    cam.location, cam.rotation = Vec3(7.36, -6.93, 4.96), Vec3(63.6, 0, 46.7)
+    ctx.scene.render.rt_samples = 256
+    V, P, a, f = pathtracer.camera_view(cam, 200, 120)
+    eng = pathtracer.RayTraceEngine()
+    bg = eng.start(ctx.scene, V, P, 200, 120, a, f)
+    bg.start_thread()
+    V2, P2, a2, f2 = pathtracer.camera_view(cam, 96, 64)
+    ctx.scene.render.rt_samples = 8
+    fg = eng.render(ctx.scene, V2, P2, 96, 64, a2, f2)         # waits for the background frame
+    assert bg.done and bg.error is None and len(bg.rgba) == 200 * 120 * 4
+    assert fg.width == 96 and len(fg.rgba) == 96 * 64 * 4

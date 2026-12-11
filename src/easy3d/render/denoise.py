@@ -94,7 +94,7 @@ def show(rgb, settings):
         return None
     try:
         return vp.display(rgb, settings)
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError) as exc:   # e.g. the buffer was resized by another render
         log.warn(f"Denoised display failed ({exc})")
         return None
 

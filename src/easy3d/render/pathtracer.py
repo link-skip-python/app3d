@@ -17,6 +17,7 @@ to completion for agents and scripts.
 
 import math
 import os
+import threading
 import time
 
 from ..core import log, matslots, models, modifiers
@@ -34,6 +35,18 @@ VIEW_TRANSFORMS = {"Standard": 0, "AgX": 1}
 # The accumulation buffer is shared: whoever path traced last owns it. Anyone else must reset.
 _owner = None
 _active_job = None
+# Held around every use of that buffer (trace, read passes, denoise, display), so a background
+# render (Render Animation's worker thread) and the UI thread never interleave inside one.
+_device_lock = threading.RLock()
+
+
+def wait_for_background_render():
+    """Let a render running on a worker thread finish its current frame before another render
+    takes the shared buffer (an agent's render_preview during Render Animation used to make the
+    animation frame fail with "display needs width*height*3 floats")."""
+    job = _active_job
+    if job is not None and not job.done and job.thread is not None and job.thread.is_alive():
+        job.wait()
 
 
 def _painted_versions():
@@ -422,6 +435,7 @@ class RenderJob:
         self.started = time.perf_counter()
         self.elapsed_ms = 0.0
         self._first = True
+        wait_for_background_render()
         _active_job = self
 
     def step(self):
@@ -444,9 +458,10 @@ class RenderJob:
             view = mview or view
             settings.samples = min(self.chunk, self.quota_left[self.slice])
             self.quota_left[self.slice] -= settings.samples
-        r = device.get().path_trace(self.width, self.height, view, self.proj, items, lights,
-                                    settings, reset, self.materials)
-        _owner = self
+        with _device_lock:
+            r = device.get().path_trace(self.width, self.height, view, self.proj, items, lights,
+                                        settings, reset, self.materials)
+            _owner = self
         self._first = False
         ms = (time.perf_counter() - t0) * 1000.0
         if ms > 0:
@@ -464,6 +479,10 @@ class RenderJob:
             self.finish()
 
     def finish(self):
+        with _device_lock:
+            self._finish()
+
+    def _finish(self):
         global _active_job
         if not self.done and self.samples > 0 and _owner is self:
             try:
@@ -582,6 +601,10 @@ class ViewportTracer:
 
     def frame(self, scene, w, h, view, proj, outline_changed):
         """RGBA bytes for this paint, or the cached image when converged and unchanged."""
+        with _device_lock:
+            return self._frame(scene, w, h, view, proj, outline_changed)
+
+    def _frame(self, scene, w, h, view, proj, outline_changed):
         global _owner
         if _active_job is not None and not _active_job.done and self.rgba is not None                 and len(self.rgba) == w * h * 4:
             return self.rgba   # a final render owns the accumulation: keep showing the last image
@@ -604,9 +627,10 @@ class ViewportTracer:
                 return out
         samples = 0 if self.done else self.chunk
         t0 = time.perf_counter()
-        r = device.get().path_trace(w, h, list(view.m), list(proj.m), items, to_core_lights(lights),
-                                    to_core_settings(params, samples, outline=True), reset, materials)
-        _owner = self
+        with _device_lock:
+            r = device.get().path_trace(w, h, list(view.m), list(proj.m), items, to_core_lights(lights),
+                                        to_core_settings(params, samples, outline=True), reset, materials)
+            _owner = self
         ms = (time.perf_counter() - t0) * 1000.0
         if samples and ms > 0:
             self.chunk = max(1, min(64, int(samples * self.FRAME_MS / ms)))
