@@ -78,10 +78,11 @@ F3 search, presets and agents all go through the same path.
 |---|---|
 | 41 | **MCP server**, plus a **REST / WebSocket** API |
 | 42 | Agents get screenshots, multi-view renders, render passes and scene JSON |
-| 43, 44 | No built-in chat panel. Agents connect from Claude Code via `/mcp` |
+| 43, 44 | Agents connect from Claude Code via `/mcp`. *Changed 2026-12-11:* a built-in **Chat panel** drives a Claude Code session in the background (`claude -p`, stream-json), using the user's Claude Code login, no API key |
 | 45 | **Every operator is its own MCP tool** (auto-generated from the registry) |
 | 46 | The server runs **inside the running app**, so you watch the agent work live |
-| 47 | Transport: **stdio bridge (`easy3d-mcp`) → local socket**, added as a User server. Streamable HTTP is also planned |
+| 47 | Transport: **stdio bridge (`easy3d-mcp`) → local socket**, added as a User server. The bridge is built on the **official MCP Python SDK** (`mcp`): tool-list changes, progress from the app's log while a tool runs, guides and the live scene as resources, structured results. Streamable HTTP is also planned |
+| 47a | **Typed operator parameters (pydantic):** every agent call is checked against the operator's schema before it runs, and a bad call returns a short fixable message. New operators may declare `params` as a pydantic model |
 | 48 | **Destructive operators ask the user** before running |
 | 55, 56 | Presets are **JSON recipes of operator calls**. Guides are **Markdown how-tos** exposed via MCP |
 

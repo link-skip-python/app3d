@@ -13,6 +13,7 @@ from PySide6.QtCore import QBuffer, QByteArray, QIODevice
 
 from .. import presets
 from ..core import events, log, operators
+from ..core.params import ParamsError, validate
 from ..core.context import ctx
 from ..core.mathutils import Vec3
 from ..core.scene import Mesh, Object
@@ -148,12 +149,20 @@ class AgentTools:
         args = args or {}
         if name in self.extra:
             try:
+                args = validate(self.extra[name][1], args, name)
+            except ParamsError as exc:
+                return text(str(exc), True)
+            try:
                 return self.extra[name][2](args)
             except Exception as exc:
                 return text(f"{type(exc).__name__}: {exc}", True)
         op = next((o for o in operators.all_operators() if tool_name(o.idname) == name), None)
         if op is None:
             return text(f"Unknown tool {name!r}", True)
+        try:
+            args = operators.check_args(op, args)
+        except ParamsError as exc:
+            return text(str(exc), True)
         if op.destructive and not self.window.confirm_agent_action(op, args):
             log.info(f"Agent request declined: {op.label}")
             return text(f"The user declined '{op.label}'. Do not retry it; ask the user or try another approach.", True)

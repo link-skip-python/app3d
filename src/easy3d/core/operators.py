@@ -9,6 +9,7 @@ Stub operators are registered with ``stub_operator`` and only report
 "<Label>: not implemented yet" until a real function replaces them.
 """
 
+import inspect
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -26,6 +27,7 @@ class Operator:
     params: Optional[dict] = None   # JSON schema of keyword arguments (also the MCP tool schema)
     destructive: bool = False       # agents must get user approval first (decision #48)
     undo: bool = True               # record an undo step when the scene changed (core/undo.py)
+    model: Optional[type] = None    # pydantic model, when the operator declared one (core/params.py)
 
     @property
     def is_stub(self):
@@ -36,7 +38,13 @@ _registry: dict[str, Operator] = {}
 
 
 def register(idname, label, fn=None, description="", shortcut="", params=None, destructive=False, undo=True):
-    op = Operator(idname, label, fn, description, shortcut, params, destructive, undo)
+    """``params`` is a JSON schema dict or a pydantic BaseModel subclass (see core/params.py)."""
+    model = None
+    if isinstance(params, type):
+        from .params import schema_of
+        model, params = params, schema_of(params)
+    op = Operator(idname, label, fn, description, shortcut, params=params, destructive=destructive, undo=undo,
+                  model=model)
     _registry[idname] = op
     return op
 
@@ -82,6 +90,21 @@ def enum(*values, description=""):
 
 def described(base, description):
     return {**base, "description": description}
+
+
+def check_args(op: Operator, args: dict) -> dict:
+    """Validate agent-supplied arguments against the operator's parameters (raises
+    params.ParamsError with a readable list of problems; returns the converted values).
+    Operators whose function takes ``**kwargs`` also accept keys their schema does not list."""
+    from .params import validate
+
+    extra = False
+    if op.fn is not None:
+        try:
+            extra = any(p.kind is p.VAR_KEYWORD for p in inspect.signature(op.fn).parameters.values())
+        except (TypeError, ValueError):
+            extra = True
+    return validate(op.model or op.params, args or {}, op.idname.replace(".", "_"), allow_extra=extra)
 
 
 def get(idname) -> Optional[Operator]:

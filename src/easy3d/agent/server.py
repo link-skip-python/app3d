@@ -6,6 +6,8 @@ so tools may touch widgets and the scene directly.
 
 Request:  {"id": 1, "token": "...", "method": "ping" | "tools/list" | "tools/call", "params": {...}}
 Response: {"id": 1, "result": {...}}  or  {"id": 1, "error": "message"}
+While a tool runs, its log lines are sent first as progress:
+          {"id": 1, "progress": {"progress": n, "message": "..."}}
 """
 
 import json
@@ -16,7 +18,7 @@ from PySide6.QtCore import QObject
 from PySide6.QtNetwork import QHostAddress, QTcpServer
 
 from .. import APP_NAME, __version__
-from ..core import log
+from ..core import events, log
 
 INFO_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "Easy3D")
 INFO_FILE = os.path.join(INFO_DIR, "agent.json")
@@ -75,7 +77,7 @@ class AgentServer(QObject):
             while b"\n" in self._buffers.get(key, b""):
                 line, self._buffers[key] = self._buffers[key].split(b"\n", 1)
                 if line.strip():
-                    self._reply(sock, self._handle(line))
+                    self._reply(sock, self._handle(line, sock))
         finally:
             self._busy.discard(key)
 
@@ -83,7 +85,20 @@ class AgentServer(QObject):
         sock.write(json.dumps(response).encode("utf-8") + b"\n")
         sock.flush()
 
-    def _handle(self, line):
+    def _progress(self, sock, rid):
+        """Forward the app's log lines to the caller while a tool runs."""
+        count = [0]
+
+        def send(entry):
+            count[0] += 1
+            try:
+                self._reply(sock, {"id": rid, "progress": {"progress": count[0], "message": entry.message}})
+            except RuntimeError:     # socket already gone
+                pass
+
+        return send
+
+    def _handle(self, line, sock=None):
         try:
             req = json.loads(line)
         except ValueError:
@@ -98,7 +113,14 @@ class AgentServer(QObject):
             if method == "tools/list":
                 return {"id": rid, "result": {"tools": self.tools.list()}}
             if method == "tools/call":
-                return {"id": rid, "result": self.tools.call(params.get("name"), params.get("arguments"))}
+                fwd = self._progress(sock, rid) if sock is not None else None
+                if fwd:
+                    events.subscribe("log", fwd)
+                try:
+                    return {"id": rid, "result": self.tools.call(params.get("name"), params.get("arguments"))}
+                finally:
+                    if fwd:
+                        events.unsubscribe("log", fwd)
             return {"id": rid, "error": f"unknown method {method!r}"}
         except Exception as exc:
             return {"id": rid, "error": f"{type(exc).__name__}: {exc}"}
