@@ -95,7 +95,7 @@ uint8_t to_byte(double v) { return static_cast<uint8_t>(std::clamp(v, 0.0, 1.0) 
 
 struct GBufferPush {   // matches gbuffer.vert/.frag
     float mvp[16];
-    float n0[4], n1[4], n2[4];   // w: metallic, roughness, unused
+    float n0[4], n1[4], n2[4];   // w: metallic, roughness, cut out by the texture's alpha (textured pass)
     float color[3];
     uint32_t id_bits;
     float emission[4];
@@ -903,7 +903,10 @@ struct VulkanViewport::Impl {
             p.color[2] = static_cast<float>(it.color.z);
             p.id_bits = (it.object_id & 0xFFFFFFu) | (it.flags << 24);
             put3(p.emission, it.emission);
-            if (textured) std::memcpy(&p.emission[3], &it.texture, 4);
+            if (textured) {
+                std::memcpy(&p.emission[3], &it.texture, 4);
+                p.n2[3] = it.cutout ? 1.0f : 0.0f;
+            }
             vkCmdPushConstants(cmd, textured ? gbt_layout : gb_layout,
                                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(p), &p);
             VkDeviceSize off = 0;

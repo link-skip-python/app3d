@@ -40,6 +40,13 @@ def _rgb(hex_color):
     return (c.redF(), c.greenF(), c.blueF())
 
 
+def _alpha_linked(mat):
+    """True when the Base Color image's Alpha output drives something (a cut-out material)."""
+    from ...core import texpaint
+    node = texpaint._base_color_image(mat) if mat is not None else None
+    return node is not None and any(l.from_node is node and l.from_socket == 1 for l in mat.node_tree.links)
+
+
 class GpuRenderer:
     def __init__(self):
         self.vp = None
@@ -131,13 +138,16 @@ class GpuRenderer:
                         parts.append((p.mesh, p.color, [p.metallic, p.roughness, *p.emission], None))
                         continue
                     tex = self._base_color_texture(viewport, obj, p.mesh, p.material)
+                    cut = _alpha_linked(p.material)
+                    if cut and tex is None:
+                        continue   # hair cards / eyelashes without their image would be flat planes
                     if tex is not None:
                         color = (1.0, 1.0, 1.0)   # the image is the colour
                     elif viewport.ctx.shading in ("MATERIAL", "RENDERED"):
                         color = tuple(viewport._object_color(obj, p.material))
                     else:
                         color = p.color
-                    parts.append((p.mesh, color, self._mesh_material(viewport, obj, p.material), tex))
+                    parts.append((p.mesh, color, self._mesh_material(viewport, obj, p.material), tex, cut))
             else:
                 continue
             self._objects.append(obj)
@@ -149,10 +159,10 @@ class GpuRenderer:
                 if obj is scene.active:
                     flags |= core.FLAG_ACTIVE
             model = list(obj.matrix_world().m)
-            for mesh, color, material, tex in parts:
+            for mesh, color, material, tex, *cut in parts:
                 live.add(id(mesh))
                 item = (self._mesh_key(mesh), model, color, oid, flags, material)
-                items.append(item if tex is None else item + (None, tex))
+                items.append(item if tex is None else item + (None, tex, bool(cut and cut[0])))
         self._collect_garbage(live)
         return items
 

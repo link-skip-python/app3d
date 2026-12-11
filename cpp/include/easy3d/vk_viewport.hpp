@@ -42,6 +42,8 @@ struct DrawItem {
                                        // flat values above
     uint32_t texture = 0xFFFFFFFFu;    // raster view: image texture slot multiplying the base colour
                                        // (needs ray tracing support, which brings bindless textures)
+    bool cutout = false;               // raster view: drop pixels where the texture's alpha is under 0.5
+                                       // (hair cards, eyelashes, leaves)
 };
 
 // A path tracer material: the flat Principled values plus an optional node program (compiled by

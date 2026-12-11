@@ -200,6 +200,7 @@ PYBIND11_MODULE(_core, m) {
             }
             if (t.size() > 6 && !t[6].is_none()) d.material = t[6].cast<uint32_t>();
             if (t.size() > 7 && !t[7].is_none()) d.texture = t[7].cast<uint32_t>();
+            if (t.size() > 8 && !t[8].is_none()) d.cutout = t[8].cast<bool>();
             draw.push_back(d);
         }
         return draw;

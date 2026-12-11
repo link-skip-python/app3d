@@ -24,7 +24,9 @@ layout(location = 3) out vec4 outEmission;   // rgb = linear emission
 
 void main() {
     uint slot = floatBitsToUint(pc.emission.w);
-    vec3 tex = texture(textures[slot], vec2(vUV.x, 1.0 - vUV.y)).rgb;   // images store the top row first
+    vec4 texel = texture(textures[slot], vec2(vUV.x, 1.0 - vUV.y));   // images store the top row first
+    if (pc.nrm2.w > 0.5 && texel.a < 0.5) discard;                    // cut out (hair cards, leaves)
+    vec3 tex = texel.rgb;
     vec3 srgb = pow(max(tex, vec3(0.0)), vec3(1.0 / 2.2));             // sRGB-sampled -> display space
     outAlbedo = vec4(pc.colorId.rgb * vColor.rgb * srgb, pc.nrm0.w);
     outNormal = vec4(normalize(vNormal), pc.nrm1.w);
