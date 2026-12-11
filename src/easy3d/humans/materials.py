@@ -34,4 +34,7 @@ def look(body, slot):
         return dict(SKIN, material=mat)
     if slot.get("alpha"):
         return None   # cards that only make sense cut out by their texture
+    if "glass" in slot["name"].lower():   # spectacles come without a texture: dark glass
+        from ..core.models import GLASS
+        return dict(GLASS)
     return dict(SKIN)

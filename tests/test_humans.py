@@ -249,3 +249,14 @@ def test_crowds_wear_real_bodies(ctx, monkeypatch):
     assert not any(o.props.get("body") for o in ctx.scene.objects if o.props.get("crowd") == "Crowd")
     operators.call("scene.frame_set", raise_errors=True, frame=20)
     assert all(H.display_parts(o) for o in ctx.scene.objects if o.props.get("crowd") == "Crowd")
+
+
+def test_any_avatar_can_be_reshaped(ctx):
+    obj = operators.call("object.add", raise_errors=True, kind="HUMAN")
+    res = operators.call("human.shape", raise_errors=True, base="male child 01", values={"weight": 1})
+    assert obj.props["shape"]["base"] == "Male_Child_01" and obj.props["body"] == "blank"
+    assert shape.group_of("Male_Child_01") == "child"
+    plain = measure.measurements(shape.build({"base": "Male_Child_01"}))
+    assert res["measurements_cm"]["waist"] > plain["waist"] + 3        # weight does not change the height
+    assert H.rig_of(obj).body.source == "Male_Child_01"
+    assert shape.clean({"base": "Nobody_01"})["base"] == "female"

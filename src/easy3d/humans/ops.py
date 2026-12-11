@@ -155,13 +155,17 @@ def op_shape_sliders(ctx):
           "Shape a human with the blank parametric body (the Human Editor): it wears 'blank' and values sets "
           "sliders (human.shape_sliders lists them: weight, muscle, chest, belly, waist, hips, shoulders, "
           "leg_length, head_size... -1..1; average 0..1 and pc1..pc6 -3..3 from the Rocketbox statistics). base: "
-          "female / male / girl / boy. like: an avatar name to look like (its measured shape). reset: start from "
-          "the plain base. Height follows the proportions (human.set sets it). Returns the measurements in cm and "
-          "the nearest real avatars.",
+          "female / male / girl / boy (bodies in swimwear), or any Rocketbox avatar's name to reshape that person, "
+          "clothes and all (downloaded first if needed). like: an avatar name to look like (its measured shape). "
+          "reset: start from the plain base. Height follows the proportions (human.set sets it). Returns the "
+          "measurements in cm and the nearest real avatars.",
           params=schema(object=HUMAN, values={"type": "object", "additionalProperties": {"type": "number"}},
-                        base=enum("female", "male", "girl", "boy"), like=STRING, reset=BOOL))
+                        base=STRING, like=STRING, reset=BOOL))
 def op_shape(ctx, object=None, values=None, base=None, like=None, reset=False):
     obj = human(ctx, object)
+    if base and base not in _shape.BASES:
+        base = _avatar(base)
+        rocketbox.fetch(base)
     wearing = obj.props.get("body") == "blank"
     old = _shape.clean(obj.props.get("shape") if wearing and not reset else {"base": base or "female"})
     new = dict(old)

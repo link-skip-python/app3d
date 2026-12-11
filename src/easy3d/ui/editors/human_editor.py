@@ -189,6 +189,8 @@ class HumanEditor(QWidget):
         buttons = QHBoxLayout()
         for text, fn, tip in (("Wear", self._wear, "Put the avatar on the human being edited (downloads it first)"),
                               ("Add", self._add, "Add a new human wearing the avatar"),
+                              ("Reshape", self._reshape,
+                               "Wear the avatar and shape it with the sliders, clothes and all"),
                               ("Look like", lambda: self._look_like(self._picked()),
                                "Shape the blank body after the avatar")):
             b = QPushButton(text)
@@ -323,6 +325,8 @@ class HumanEditor(QWidget):
             self.target_label.setText("  no human: ＋ New Human adds one")
         else:
             body = obj.props.get("body") or "mannequin"
+            if body == "blank":
+                body = f"shaped from {sh['base'].replace('_', ' ')}"
             self.target_label.setText(f"  editing {obj.name}  ·  {body}")
         for key, row in self.rows.items():
             row.set(sh.get(key, 0.0))
@@ -613,6 +617,17 @@ class HumanEditor(QWidget):
             return
         target = obj.name
         self._download_then(name, lambda: (operators.call("human.wear", object=target, body=name),
+                                           events.emit("redraw"), self.sync()))
+
+    def _reshape(self):
+        """The sliders, on the picked avatar itself (humans/shape.py: any avatar can be a base)."""
+        name = self._picked()
+        if not name:
+            return
+        if self.target() is None:
+            self._new_human()
+        target = self.target().name
+        self._download_then(name, lambda: (operators.call("human.shape", object=target, base=name, reset=True),
                                            events.emit("redraw"), self.sync()))
 
     def _add(self):

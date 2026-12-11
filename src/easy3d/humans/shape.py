@@ -5,7 +5,8 @@ A HUMAN wears it with ``props["body"] = "blank"``; ``props["shape"]`` holds the 
 (missing ones are 0, the base as it is):
 
 * ``base``: ``female`` / ``male`` / ``girl`` / ``boy`` (the Sports and Child avatars: a body in
-  swimwear, the closest Rocketbox has to a blank one);
+  swimwear, the closest Rocketbox has to a blank one), or any Rocketbox avatar's name, to reshape
+  that person in their clothes;
 * body sliders (-1..1): weight, muscle, chest, belly, waist, hips, shoulders, neck_girth, arm_girth,
   thigh_girth, calf_girth, and the proportions leg_length, arm_length, torso_length, neck_length,
   head_size, hand_size, foot_size;
@@ -27,6 +28,21 @@ from ..core import humanoid as H
 
 BASES = {"female": "Sports_Female_01", "male": "Sports_Male_01", "girl": "Female_Child_01", "boy": "Male_Child_01"}
 GROUP = {"female": "female", "male": "male", "girl": "child", "boy": "child"}
+
+
+def avatar_of(base):
+    """The Rocketbox avatar a base is made from: one of BASES, or any avatar by name (its clothes
+    and all)."""
+    return BASES.get(base, base)
+
+
+def group_of(base):
+    """The statistics group (female / male / child) of a base."""
+    if base in GROUP:
+        return GROUP[base]
+    from . import rocketbox
+    i = rocketbox.info(base)
+    return "child" if i["age"] == "child" else i["sex"]
 
 # (key, label, section, low, high, what it does)
 SLIDERS = [
@@ -58,7 +74,9 @@ RANGE = {s[0]: (s[3], s[4]) for s in SLIDERS}
 def clean(shape):
     """A shape dict with known keys, values clamped, base checked."""
     shape = dict(shape or {})
-    out = {"base": shape.get("base", "female") if shape.get("base", "female") in BASES else "female"}
+    from . import rocketbox
+    base = shape.get("base", "female")
+    out = {"base": base if base in BASES or base in rocketbox.FOLDER else "female"}
     for k in KEYS:
         if k in shape:
             lo, hi = RANGE[k]
@@ -75,7 +93,7 @@ class _Base:
     def __init__(self, base):
         from . import rocketbox
         self.base = base
-        self.name = BASES[base]
+        self.name = avatar_of(base)
         self.body = rocketbox.load(self.name)
         if self.body is None:
             raise ValueError(f"The {base} base body ({self.name}) is missing")
@@ -110,7 +128,7 @@ _bases = {}
 def base(name):
     b = _bases.get(name)
     from . import rocketbox
-    current = rocketbox.load(BASES[name])
+    current = rocketbox.load(avatar_of(name))
     if b is None or b.body is not current:
         b = _bases[name] = _Base(name)
     return b
@@ -165,7 +183,7 @@ def _data_log(shape, b):
     if not avg and not any(pcs):
         return None
     st = M.stats()
-    group = st and st["groups"].get(GROUP[b.base])
+    group = st and st["groups"].get(group_of(b.base))
     if not group:
         return None
     out = [avg * (m - own) for m, own in zip(group["mean_log_profile"], b.log_profile)]
@@ -328,7 +346,7 @@ def closest(shape, limit=3):
     shape = clean(shape)
     body = build(shape)
     mine = M.measurements(body)
-    group = GROUP[shape["base"]]
+    group = group_of(shape["base"])
     spread = st["groups"][group]["measurements"]
     out = []
     for n, a in st["avatars"].items():
