@@ -183,6 +183,8 @@ class Monitor:
             ("task", ACCENT, 28, "bold"),
             ("step", FG, 40, "bold"),
             ("since", DIM, 20, "normal"),
+            ("live", GOOD, 22, "bold"),
+            ("said", FG, 18, "normal"),
             ("plan", FG, 20, "normal"),
             ("timeline_title", GOOD, 22, "bold"),
             ("timeline", FG, 18, "normal"),
@@ -292,6 +294,15 @@ class Monitor:
             phase += f"   {self.bar_shown:.0f} / {len(plan)} done   ({100 * self.bar_shown / len(plan):.0f}%)"
         self.set("phase", text=phase)
         self.set("clock", text=time.strftime("%H:%M:%S") + "   •   Easy3D")
+        live = getattr(self, "live", None) or {}
+        if live.get("action"):
+            age = now - float(live.get("log_time", now))
+            dot = "●" if int(now * 2) % 2 or age > 120 else "○"
+            self.set("live", text=f"{dot} LIVE  {live['action']}   ·   {ago(age)}")
+            self.set("said", text=("“" + live["said"] + "”") if live.get("said") else "")
+        else:
+            self.set("live", text="")
+            self.set("said", text="")
         since = st.get("step_since")
         if self.status_time:
             stale = now - self.status_time > 15 * 60
@@ -376,6 +387,11 @@ class Monitor:
         except (OSError, ValueError):
             st, changed = {}, None
         self.st, self.status_time = st, changed
+        try:
+            with open(os.path.join(ROOT, ".claude-live.json"), encoding="utf-8") as f:
+                self.live = json.load(f)
+        except (OSError, ValueError):
+            self.live = None
         plan, done = st.get("plan") or [], st.get("done") or []
         self.labels["task"].configure(text=st.get("task", "Waiting for Claude…"))
         self.labels["step"].configure(text=st.get("step", ""))
