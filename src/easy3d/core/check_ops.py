@@ -1,8 +1,8 @@
 """Scene Check operators (core/scene_check.py): find floating, sunk, overlapping, wrongly sized
 objects and a camera that sees nothing; drop objects onto what is under them."""
 
-from . import events, scene_check
-from .operators import BOOL, STRING, described, operator, schema
+from . import events, placing, scene_check
+from .operators import BOOL, NUMBER, STRING, described, enum, operator, schema
 
 NAMES = described({"type": "array", "items": STRING}, "Object names")
 
@@ -44,3 +44,23 @@ def op_drop(ctx, objects=None):
         moved[o.name] = round(d, 4)
     events.emit("transform")
     return {"moved_m": moved}
+
+
+@operator("object.place", "Place Relative",
+          "Put an object in relation to another, using their real surfaces: ON (rests on the reference's top, "
+          "e.g. a cup on a table), NEXT_TO / LEFT_OF / RIGHT_OF / IN_FRONT_OF / BEHIND (beside it with `gap` "
+          "metres between, standing on the floor or whatever is there; sides are the reference's own: its front "
+          "is the way it faces), UNDER (below it, e.g. a box under a table). offset: extra distance (for ON: "
+          "towards the reference's front). face: an object to turn towards. Better than guessing coordinates.",
+          params=schema(["object", "relation", "reference"], object=STRING, relation=enum(*placing.RELATIONS),
+                        reference=STRING, gap=NUMBER, offset=NUMBER,
+                        face=described(STRING, "turn to face this object")))
+def op_place(ctx, object=None, relation=None, reference=None, gap=0.02, offset=0.0, face=None):
+    obj = placing._find(ctx.scene, object)
+    ref = placing._find(ctx.scene, reference)
+    if obj.props.get("held_by"):
+        raise ValueError(f"{obj.name} is held by {obj.props['held_by'].get('human')}: human_release it first")
+    out = placing.place(ctx.scene, obj, relation, ref, gap=0.02 if gap is None else float(gap),
+                        offset=float(offset or 0.0), face=face)
+    events.emit("transform")
+    return out
