@@ -87,7 +87,7 @@ class MainWindow(QMainWindow):
             "SIMS": self.bottom.addTab(SimulationEditor(ctx), "≈  Simulations"),
             "INFO": self.bottom.addTab(InfoLog(), "ⓘ  Info"),
         }
-        events.subscribe("show_editor", lambda key: self.bottom.setCurrentIndex(self.editor_tabs[key]))
+        events.subscribe("show_editor", self._show_editor)
 
         left = QSplitter(Qt.Orientation.Vertical)
         left.addWidget(vp_box)
@@ -97,7 +97,8 @@ class MainWindow(QMainWindow):
 
         right = QSplitter(Qt.Orientation.Vertical)
         right.addWidget(Outliner(ctx))
-        right.addWidget(PropertiesEditor(ctx))
+        self.properties = PropertiesEditor(ctx)
+        right.addWidget(self.properties)
         right.setSizes([260, 640])
 
         main = QSplitter(Qt.Orientation.Horizontal)
@@ -117,6 +118,7 @@ class MainWindow(QMainWindow):
         self._register_ui_operators()
         self._build_menubar()
         self.top_search = install_search(self, ctx)
+        self._install_modes()
         events.subscribe("show_help", self._show_help)
         self.viewport.setFocus()
 
@@ -282,6 +284,27 @@ class MainWindow(QMainWindow):
         self._render_windows.append(win)
         win.show()
         return win
+
+    def _show_editor(self, key):
+        idx = self.editor_tabs[key]
+        self.bottom.setTabVisible(idx, True)     # asked for by name: shown in Simple mode too
+        self.bottom.setCurrentIndex(idx)
+
+    def _install_modes(self):
+        from PySide6.QtWidgets import QHBoxLayout, QWidget
+        from . import modes
+        try:
+            self.ctx.prefs.load()
+        except Exception:   # noqa: BLE001 - defaults are fine
+            pass
+        switch = modes.install(self)
+        corner = self._menu_corner = QWidget(self.menuBar())   # owned by the menu bar, not by Python
+        row = QHBoxLayout(corner)
+        row.setContentsMargins(0, 0, 4, 0)
+        row.setSpacing(4)
+        row.addWidget(self.top_search)
+        row.addWidget(switch)
+        self.menuBar().setCornerWidget(corner)
 
     def _search(self):
         self.top_search.focus()

@@ -250,6 +250,7 @@ class AssetBrowser(QWidget):
         self.view.doubleClicked.connect(lambda i: self.apply(i.data(Qt.ItemDataRole.UserRole)))
         split.addWidget(self.view)
         split.setStretchFactor(1, 1)
+        split.setSizes([150, 1000])
         lay.addWidget(split, 1)
         self.fill()
 

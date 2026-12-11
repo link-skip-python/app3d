@@ -13,7 +13,7 @@ from PySide6.QtCore import QPointF, Qt  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
-from easy3d.core import autosave, files, operators  # noqa: E402
+from easy3d.core import autosave, events, files, operators  # noqa: E402
 from easy3d.core.undo import stack  # noqa: E402
 
 
@@ -422,3 +422,24 @@ def test_top_bar_search(ctx, win):
     search.run(ctx, next(r for r in search.results(ctx, "help rigid") if r.kind == "help"))
     assert win._help_dialog.windowTitle() == "Help: Rigid bodies"
     win._help_dialog.close()
+
+
+def test_simple_and_pro_modes(ctx, win):
+    from easy3d.ui import modes
+    from easy3d.core.context import Preferences
+    try:
+        operators.call("wm.interface_mode", raise_errors=True, mode="SIMPLE")
+        vis = {k for k, i in win.editor_tabs.items() if win.bottom.isTabVisible(i)}
+        assert vis == modes.SIMPLE_EDITORS
+        assert win.toolbar.labels and win.toolbar.width() == 150
+        pages = [win.properties.tabs.isTabVisible(i) for i in range(win.properties.tabs.count())]
+        assert sum(pages) == len(modes.SIMPLE_PAGES)
+        assert Preferences().load().interface_mode == "SIMPLE"           # saved
+        assert win.mode_switch.buttons["SIMPLE"].isChecked()
+        events.emit("show_editor", "GRAPH")                               # asked for by name: shown
+        assert win.bottom.isTabVisible(win.editor_tabs["GRAPH"])
+        assert win.bottom.currentIndex() == win.editor_tabs["GRAPH"]
+    finally:
+        operators.call("wm.interface_mode", mode="PRO")
+    assert all(win.bottom.isTabVisible(i) for i in win.editor_tabs.values())
+    assert not win.toolbar.labels

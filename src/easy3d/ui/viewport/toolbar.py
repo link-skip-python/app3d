@@ -11,6 +11,7 @@ class ToolBar(QWidget):
     def __init__(self, ctx, parent=None):
         super().__init__(parent)
         self.ctx = ctx
+        self.labels = False             # Simple mode: tool names next to their symbols
         self.setFixedWidth(52)
         self.lay = QVBoxLayout(self)
         self.lay.setContentsMargins(6, 8, 6, 8)
@@ -41,7 +42,10 @@ class ToolBar(QWidget):
                 self.lay.addWidget(line)
             b = QToolButton()
             b.setObjectName("toolButton")
-            b.setText(glyph)
+            b.setText(f"{glyph}  {label}" if self.labels else glyph)
+            if self.labels:
+                b.setStyleSheet("text-align: left; padding-left: 8px; font-size: 13px;")
+                b.setFixedWidth(138)
             b.setCheckable(True)
             b.setChecked(tid == self.ctx.tool)
             b.setToolTip(label if implemented else f"{label}  (placeholder)")
@@ -49,6 +53,14 @@ class ToolBar(QWidget):
             b.clicked.connect(lambda _=False, t=tid, lab=label, ok=implemented: self._choose(t, lab, ok))
             self.group.addButton(b)
             self.lay.addWidget(b)
+
+    def set_labels(self, on):
+        on = bool(on)
+        if on == self.labels:
+            return
+        self.labels = on
+        self.setFixedWidth(150 if on else 52)
+        self._rebuild()
 
     def _choose(self, tid, label, implemented):
         self.ctx.set_tool(tid)

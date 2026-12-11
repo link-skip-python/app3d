@@ -76,6 +76,13 @@ class PropertiesEditor(QWidget):
         self.rebuild()
 
     # ---------------------------------------------------------------------
+    def set_pages(self, pages=None):
+        """Show only these page ids (None: all of them)."""
+        for i, (pid, _glyph, _label) in enumerate(PAGES):
+            self.tabs.setTabVisible(i, pages is None or pid in pages)
+        if not self.tabs.isTabVisible(self.tabs.currentIndex()):
+            self.tabs.setCurrentIndex([p[0] for p in PAGES].index("object"))
+
     def schedule_rebuild(self):
         if not self._pending:
             self._pending = True

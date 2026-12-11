@@ -2002,6 +2002,31 @@ vec2 outline(ivec2 px) {
     return vec2(float(hits) / float(s * s), act ? 1.0 : 0.0);
 }
 
+// Adaptive sampling: is a pixel's estimate good enough to stop? Judged on its own samples, a pixel
+// in a soft shadow whose first samples all happened to be occluded looks perfect (mean 0, variance
+// 0) and would freeze black, so a pixel only stops once its neighbours have converged too
+// (neighbours_converged, checked once per dispatch).
+bool pixel_converged(ivec2 q) {
+    vec4 a = imageLoad(accum, q);
+    float n = a.a;
+    if (n >= u.adaptive.z) return true;
+    if (u.adaptive.x <= 0.0 || n < u.adaptive.y) return false;
+    float m = luminance(a.rgb / n);
+    float var = max(imageLoad(aux, q).x / n - m * m, 0.0);
+    return sqrt(var / n) < u.adaptive.x * max(sqrt(m), 0.05);
+}
+
+bool neighbours_converged(ivec2 px, ivec2 size) {
+    const ivec2 offs[12] = ivec2[12](ivec2(-1, -1), ivec2(0, -1), ivec2(1, -1), ivec2(-1, 0), ivec2(1, 0),
+                                     ivec2(-1, 1), ivec2(0, 1), ivec2(1, 1), ivec2(-2, 0), ivec2(2, 0),
+                                     ivec2(0, -2), ivec2(0, 2));
+    for (int k = 0; k < 12; ++k) {
+        ivec2 q = clamp(px + offs[k], ivec2(0), size - 1);
+        if (!pixel_converged(q)) return false;
+    }
+    return true;
+}
+
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = imageSize(outImg);
@@ -2010,10 +2035,11 @@ void main() {
     vec2 ax = imageLoad(aux, px).xy;
     vec3 galb = vec3(0.0), gnrm = vec3(0.0);
     bool worked = false;
+    bool settled = u.adaptive.x > 0.0 && neighbours_converged(px, size);
     for (int i = 0; i < u.frame.x; ++i) {
         float n = acc.a;
         if (n >= u.adaptive.z) break;
-        if (u.adaptive.x > 0.0 && n >= u.adaptive.y) {
+        if (settled && n >= u.adaptive.y) {
             float m = luminance(acc.rgb / n);
             float var = max(ax.x / n - m * m, 0.0);
             if (sqrt(var / n) < u.adaptive.x * max(sqrt(m), 0.05)) break;

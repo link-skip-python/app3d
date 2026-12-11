@@ -228,8 +228,8 @@ class TopSearch(QLineEdit):
 
 
 def install(window, ctx):
-    """Put the search box in the window's menu bar; F3 and Ctrl+F focus it."""
+    """The search box for a window's menu bar (the window places it); Ctrl+F focuses it (and F3, through
+    wm.search)."""
     box = TopSearch(ctx, window)
-    window.menuBar().setCornerWidget(box, Qt.Corner.TopRightCorner)
     QShortcut(QKeySequence("Ctrl+F"), window, box.focus)
     return box
