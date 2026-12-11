@@ -16,6 +16,21 @@ from .main_window import MainWindow
 from .theme import apply_theme
 
 
+def chat_request(argv):
+    """``--chat`` opens the Chat panel; ``--chat "make a street"`` also sends that message.
+    Returns None without the flag, else the prompt ("" for none)."""
+    args = list(argv[1:])
+    if "--chat" not in args:
+        return None
+    rest = args[args.index("--chat") + 1:]
+    words = []
+    for a in rest:
+        if a.startswith("--"):
+            break
+        words.append(a)
+    return " ".join(words).strip()
+
+
 def run(argv) -> int:
     crash.install()   # first: errors during startup are reported too
     QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
@@ -36,6 +51,9 @@ def run(argv) -> int:
     app.installEventFilter(app._undo_checkpoints)
 
     win.show()
+    chat = chat_request(argv)
+    if chat is not None:
+        QTimer.singleShot(200, lambda: win.show_chat(chat or None))
     QTimer.singleShot(300, win.startup_checks)   # crash recovery + crash reports, once the window is up
     log.info(f"{APP_NAME} {__version__} ready - {native_describe()}")
     return app.exec()

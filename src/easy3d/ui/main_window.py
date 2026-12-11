@@ -17,7 +17,8 @@ import os
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence
-from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QMessageBox, QSplitter, QTabWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (QDockWidget, QHBoxLayout, QMainWindow, QMessageBox, QSplitter, QTabWidget, QVBoxLayout,
+                               QWidget)
 
 from .. import APP_NAME, __version__
 from ..core import autosave, crash, events, files, log, operators
@@ -31,6 +32,7 @@ from .addon_api import AddonAPI
 from .dialogs import AnimationRenderWindow, PreferencesDialog, RenderWindow
 from .search import install as install_search
 from .editors.asset_browser import AssetBrowser
+from .editors.chat_panel import ChatPanel
 from .editors.human_editor import HumanEditor
 from .editors.info_log import InfoLog
 from .editors.node_editor import NodeEditor
@@ -116,6 +118,18 @@ class MainWindow(QMainWindow):
         self._sized = False
         self.setCentralWidget(main)
 
+        # -- chat with Claude (right dock, hidden until asked for) ------------------------------
+        self.chat = ChatPanel(ctx)
+        self.chat_dock = QDockWidget("Chat", self)
+        self.chat_dock.setObjectName("ChatDock")
+        self.chat_dock.setWidget(self.chat)
+        self.chat_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable
+                                   | QDockWidget.DockWidgetFeature.DockWidgetMovable
+                                   | QDockWidget.DockWidgetFeature.DockWidgetFloatable)
+        self.chat_dock.setMinimumWidth(320)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.chat_dock)
+        self.chat_dock.hide()
+
         self.setStatusBar(AppStatusBar(ctx))
         self._register_ui_operators()
         self._build_menubar()
@@ -161,6 +175,7 @@ class MainWindow(QMainWindow):
             return
         autosave.shutdown()
         crash.shutdown()
+        self.chat.shutdown()
         super().closeEvent(e)
 
     def _guarded(self, idname):
@@ -200,6 +215,20 @@ class MainWindow(QMainWindow):
         operators.register("screen.play", "Play Animation", lambda ctx: self.timeline.toggle_play(), shortcut="Space")
         operators.register("wm.fullscreen", "Toggle Fullscreen", lambda ctx: self._fullscreen(), shortcut="F11")
         operators.register("wm.about", "About", lambda ctx: self._about())
+        operators.register("wm.chat", "Chat with Claude", lambda ctx: self.show_chat(toggle=True),
+                           description="Show or hide the Chat panel: ask Claude to build or change the scene.",
+                           shortcut="Ctrl Shift C", undo=False)
+
+    def show_chat(self, prompt=None, toggle=False):
+        """Open the Chat panel; ``prompt`` is sent as the first message."""
+        if toggle and self.chat_dock.isVisible() and not prompt:
+            self.chat_dock.hide()
+            return
+        self.chat_dock.show()
+        self.chat_dock.raise_()
+        self.chat.input.setFocus()
+        if prompt:
+            self.chat.send(prompt)
 
     def confirm_agent_action(self, op, args):
         """Decision #48: destructive operators requested by an AI agent need the user's OK."""
@@ -437,6 +466,7 @@ class MainWindow(QMainWindow):
         m.addAction("Show Sound Maker").triggered.connect(lambda: events.emit("show_editor", "SOUND"))
 
         m = self.menus["Window"] = mb.addMenu("Window")
+        sa(m, "wm.chat")
         sa(m, "wm.fullscreen")
         sa(m, "screen.play")
         m.addSeparator()

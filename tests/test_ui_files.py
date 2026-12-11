@@ -505,3 +505,69 @@ def test_people_in_the_asset_browser_and_search(ctx, win):
     assert res["avatar"] == "Sports_Female_01" and ctx.scene.active.props["body"] == "rocketbox:Sports_Female_01"
     assert [r.kind for r in search.results(ctx, "doctor")][:1] == ["avatar"]
     ab.close()
+
+
+def test_chat_panel_streams_a_reply_with_tool_rows(win):
+    from PySide6.QtCore import QObject, Signal
+    from PySide6.QtWidgets import QLabel
+
+    from easy3d.agent.chat import Event
+    from easy3d.ui.editors.chat_panel import ChatPanel, _ToolRow
+
+    class FakeSession(QObject):
+        event = Signal(object)
+        busy_changed = Signal(bool)
+
+        def __init__(self):
+            super().__init__()
+            self.busy, self.sent, self.stopped = False, [], 0
+
+        def send(self, text):
+            self.sent.append(text)
+            self.busy = True
+            self.busy_changed.emit(True)
+
+        def stop(self):
+            self.stopped += 1
+            self.busy = False
+            self.busy_changed.emit(False)
+
+        def reset(self):
+            self.stop()
+
+        def close(self):
+            pass
+
+    s = FakeSession()
+    panel = ChatPanel(session=s)
+    panel.input.setPlainText("make a cube")
+    panel.send()
+    assert s.sent == ["make a cube"] and panel.send_btn.text() == "Stop" and panel._welcome_box is None
+    for ev in (Event("text", "Adding "), Event("text", "a cube.")):
+        s.event.emit(ev)
+    labels = lambda: [w.text() for w in panel.findChildren(QLabel)]  # noqa: E731
+    assert "Adding a cube." in labels()
+    s.event.emit(Event("text_done", "Adding a cube."))
+    s.event.emit(Event("tool", "object_add", {"id": "t1", "input": {"kind": "CUBE"}}))
+    row = panel.findChildren(_ToolRow)[0]
+    assert "object add" in row.text() and "kind=CUBE" in row.text() and "…" in row.text()
+    s.event.emit(Event("tool_result", "Cube (MESH)", {"id": "t1", "error": False}))
+    assert "✓" in row.text() and "Cube (MESH)" in row.toolTip()
+    s.event.emit(Event("text_done", "Done."))
+    s.event.emit(Event("done", "Done."))
+    s.busy = False
+    s.busy_changed.emit(False)
+    assert panel.send_btn.text() == "Send" and "Done." in labels()
+
+    panel.send("again")                        # Stop while busy
+    panel._send_or_stop()
+    assert s.stopped == 1 and "Stopped." in labels()
+    panel.new_chat()
+    assert panel.messages.count() == 2 and panel._welcome_box is not None       # welcome + stretch
+
+    assert "wm.chat" in [a for a in __import__("easy3d.core.operators", fromlist=["x"])._registry]
+    assert not win.chat_dock.isVisible()
+    win.show_chat()
+    assert win.chat_dock.isVisible()
+    win.show_chat(toggle=True)
+    assert not win.chat_dock.isVisible()
