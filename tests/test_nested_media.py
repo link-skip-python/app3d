@@ -9,6 +9,12 @@ from easy3d.core.mathutils import Mat4, Vec3
 from easy3d.materials import compiler
 from easy3d.render import pathtracer
 
+@pytest.fixture(autouse=True)
+def _path_tracing(ctx):
+    """These tests check the full path tracer (many bounces), not the default Ray Tracing engine."""
+    ctx.scene.render.engine = "PATHTRACER"
+
+
 rt = pytest.mark.skipif(not pathtracer.available(), reason="no GPU with hardware ray tracing")
 
 

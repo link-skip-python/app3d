@@ -167,6 +167,7 @@ def test_golden_images(ctx, name, tmp_path):
     """Renders against tests/golden/*.png. Set EASY3D_UPDATE_GOLDEN=1 to rewrite them after an
     intended change (then look at the new images before committing them)."""
     _golden_scenes()[name](ctx)
+    ctx.scene.render.engine = "PATHTRACER"      # the golden images are path traced
     ctx.scene.render.samples = 256
     ctx.scene.render.use_denoising = False
     view = Mat4.look_at(Vec3(0, -5, 2.5), Vec3(0, 0, 0.6), Vec3(0, 0, 1))

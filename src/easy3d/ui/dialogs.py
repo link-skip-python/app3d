@@ -86,7 +86,7 @@ class RenderWindow(QDialog):
             self._shown = rgba
             state = "done" if job.done and not job.cancelled else ("stopped" if job.cancelled else "rendering")
             self._show(rgba, job.width, job.height,
-                       f"Path Tracer  •  {job.width}×{job.height}  •  {job.samples}/{job.target} samples  •  "
+                       f"{getattr(job, 'label', 'Ray Tracing')}  •  {job.width}×{job.height}  •  {job.samples}/{job.target} samples  •  "
                        f"{job.elapsed_ms / 1000:.1f} s  •  {state}" + ("  •  denoised" if job.denoised else ""))
         if job.done:
             self.timer.stop()

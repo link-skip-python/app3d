@@ -175,6 +175,7 @@ def world_set(ctx, color=None, strength=None, hdri=None, hdri_rotation=None):
 _RENDER = {   # key: (kind, low, high)
     "resolution_x": (int, 16, 16384), "resolution_y": (int, 16, 16384), "resolution_percent": (int, 1, 400),
     "samples": (int, 1, 1 << 16), "preview_samples": (int, 1, 1 << 16), "max_bounces": (int, 0, 64),
+    "rt_samples": (int, 1, 1 << 16), "rt_preview_samples": (int, 1, 1 << 16), "rt_max_bounces": (int, 0, 64),
     "adaptive_threshold": (float, 0.0, 1.0), "clamp_indirect": (float, 0.0, 1e6), "exposure": (float, -20, 20),
     "motion_blur_shutter": (float, 0.0, 10.0),
     "use_adaptive": (bool,), "use_denoising": (bool,), "use_denoising_viewport": (bool,),
@@ -183,19 +184,25 @@ _RENDER = {   # key: (kind, low, high)
 
 
 @operator("render.settings", "Render Settings",
-          "Final render settings: resolution_x / resolution_y / resolution_percent, samples, preview_samples, "
-          "max_bounces, use_adaptive / adaptive_threshold, use_denoising, clamp_indirect, exposure (stops), "
+          "Final render settings. engine: RAYTRACE (Ray Tracing, the default: fast and denoised), PATHTRACER "
+          "(Path Tracing, experimental: slow, many bounces) or RASTER. Ray Tracing uses rt_samples / "
+          "rt_preview_samples / rt_max_bounces; Path Tracing uses samples / preview_samples / max_bounces. "
+          "Also resolution_x / resolution_y / resolution_percent, use_adaptive / adaptive_threshold, use_denoising, clamp_indirect, exposure (stops), "
           "view_transform (AgX or Standard), film_transparent, use_motion_blur / motion_blur_shutter (frames). "
           "Returns them all.",
           params=schema(resolution_x=described({"type": "integer"}, "px"),
                         resolution_y=described({"type": "integer"}, "px"),
                         resolution_percent={"type": "integer"}, samples={"type": "integer"},
                         preview_samples={"type": "integer"}, max_bounces={"type": "integer"},
+                        rt_samples={"type": "integer"}, rt_preview_samples={"type": "integer"},
+                        rt_max_bounces={"type": "integer"}, engine=enum("RAYTRACE", "PATHTRACER", "RASTER"),
                         adaptive_threshold=NUMBER, clamp_indirect=NUMBER, exposure=NUMBER, motion_blur_shutter=NUMBER,
                         use_adaptive=BOOL, use_denoising=BOOL, use_denoising_viewport=BOOL, film_transparent=BOOL,
                         use_motion_blur=BOOL, view_transform=enum("AgX", "Standard")))
-def render_settings(ctx, view_transform=None, **kw):
+def render_settings(ctx, view_transform=None, engine=None, **kw):
     r = ctx.scene.render
+    if engine is not None:
+        r.engine = engine
     for key, value in kw.items():
         if value is None or key not in _RENDER:
             continue
@@ -205,4 +212,4 @@ def render_settings(ctx, view_transform=None, **kw):
         r.view_transform = view_transform
     events.emit("scene")
     events.emit("redraw")
-    return {k: getattr(r, k) for k in (*_RENDER, "view_transform")}
+    return {k: getattr(r, k) for k in ("engine", *_RENDER, "view_transform")}

@@ -197,7 +197,7 @@ class GpuRenderer:
     # -- frame -----------------------------------------------------------------------------------
     def path_tracing(self, viewport):
         ctx = viewport.ctx
-        return (ctx.shading == "RENDERED" and ctx.scene.render.engine == "PATHTRACER"
+        return (ctx.shading == "RENDERED" and ctx.scene.render.engine in pathtracer.TRACED
                 and self.vp is not None and self.vp.ray_tracing_supported)
 
     def render(self, viewport, supersample=None):

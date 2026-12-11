@@ -88,7 +88,7 @@ class Object:
 
 class RenderSettings:
     def __init__(self):
-        self.engine = "PATHTRACER"
+        self.engine = "RAYTRACE"         # Ray Tracing (default) | PATHTRACER (experimental) | RASTER
         self.resolution_x = 1920
         self.resolution_y = 1080
         self.resolution_percent = 50
@@ -99,6 +99,10 @@ class RenderSettings:
         self.use_denoising = True        # final render: Open Image Denoise when available
         self.use_denoising_viewport = True   # Rendered viewport, once it has converged
         self.max_bounces = 8
+        # Ray Tracing engine: few bounces and samples, denoised straight away (fast, clean)
+        self.rt_samples = 64             # final render
+        self.rt_preview_samples = 16     # Rendered viewport
+        self.rt_max_bounces = 3
         self.clamp_indirect = 10.0       # 0 = off; tames fireflies
         self.film_transparent = False
         self.view_transform = "AgX"      # or "Standard"

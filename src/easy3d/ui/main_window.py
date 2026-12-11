@@ -260,8 +260,8 @@ class MainWindow(QMainWindow):
             if not cam_vp.ortho:   # the render's own aspect ratio, not the viewport's
                 P = Mat4.perspective(cam_vp.fov, w / h, cam_vp.near, cam_vp.far)
             aperture, focus, source = 0.0, 10.0, "the viewport (add a camera to frame renders)"
-        if engine.idname == "PATHTRACER" and not engine.available():
-            log.warn("Path Tracer needs a GPU with hardware ray tracing; rendering with the Raster engine")
+        if getattr(engine, "traced", False) and not engine.available():
+            log.warn(f"{engine.label} needs a GPU with hardware ray tracing; rendering with the Raster engine")
             engine = get_engine("RASTER")
         log.info(f"Rendering {w}×{h} with {engine.label} from {source}...")
         if hasattr(engine, "start"):

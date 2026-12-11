@@ -47,18 +47,20 @@ def _render(scene, width=None, height=None, samples=None, denoise=None):
     w, h = render_size(scene, width, height)
     view, proj, aperture, focus = render_view(scene, w, h)
     engine = render_engine(scene)
-    saved = (r.samples, getattr(r, "use_denoising", True))
+    key = "rt_samples" if engine.idname == "RAYTRACE" else "samples"
+    saved = (getattr(r, key, 64), getattr(r, "use_denoising", True))
     try:
         if samples is not None:
-            r.samples = max(1, int(samples))
+            setattr(r, key, max(1, int(samples)))
         if denoise is not None:
             r.use_denoising = bool(denoise)
-        if engine.idname == "PATHTRACER":
+        if getattr(engine, "traced", False):
             result = engine.render(scene, view, proj, w, h, aperture, focus)
         else:
             result = engine.render(scene, view, proj, w, h)
     finally:
-        r.samples, r.use_denoising = saved
+        setattr(r, key, saved[0])
+        r.use_denoising = saved[1]
     if result is None:
         raise RuntimeError("the render engine produced no image")
     from ..core import edit

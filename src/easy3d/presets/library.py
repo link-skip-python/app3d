@@ -701,12 +701,12 @@ def _render():
     def r(pid, name, desc, tags=(), **kw):
         return _p(_slug("render", pid), name, "Render", desc, [_op("render.settings", **kw)], ("render", *tags))
     return [
-        r("preview", "Quick Preview", "Fast and noisy: 32 samples at half size.", ("fast",), samples=32,
-          resolution_percent=50, use_denoising=True),
-        r("final", "Final Quality", "128 samples, denoised, full size.", ("quality",), samples=128,
-          resolution_percent=100, use_denoising=True),
-        r("high", "High Quality", "512 samples, 12 bounces.", ("quality",), samples=512, max_bounces=12,
-          resolution_percent=100),
+        r("preview", "Quick Preview", "Ray Tracing, 16 samples at half size, denoised.", ("fast",),
+          engine="RAYTRACE", rt_samples=16, resolution_percent=50, use_denoising=True),
+        r("final", "Final Quality", "Ray Tracing, 64 samples, 3 bounces, denoised, full size.", ("quality",),
+          engine="RAYTRACE", rt_samples=64, rt_max_bounces=3, resolution_percent=100, use_denoising=True),
+        r("high", "High Quality (Path Tracing)", "Experimental path tracing: 512 samples, 12 bounces. Slow.",
+          ("quality", "experimental"), engine="PATHTRACER", samples=512, max_bounces=12, resolution_percent=100),
         r("1080p", "1080p HD", "1920 × 1080.", ("resolution",), resolution_x=1920, resolution_y=1080,
           resolution_percent=100),
         r("720p", "720p", "1280 × 720.", ("resolution",), resolution_x=1280, resolution_y=720, resolution_percent=100),

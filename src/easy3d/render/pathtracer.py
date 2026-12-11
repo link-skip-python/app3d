@@ -25,7 +25,7 @@ from ..core.native import core
 from ..core.scene import Mesh
 from ..materials import compiler
 from . import device, textures, volumes
-from .engine import RenderEngine, RenderResult, register
+from .engine import REGISTRY, RenderEngine, RenderResult, register
 
 HELPERS = {"CAMERA", "LIGHT", "EMPTY", "FORCE_FIELD", "SPEAKER"}
 LIGHT_TYPES = {"Point": 0, "Sun": 1, "Spot": 2, "Area": 3}
@@ -192,14 +192,25 @@ def to_core_lights(params):
     return lights
 
 
+TRACED = ("RAYTRACE", "PATHTRACER")      # engines that run on the GPU ray tracer
+
+
 def settings_params(scene, preview):
-    """Plain-data trace settings (hashable); see ``to_core_settings``."""
+    """Plain-data trace settings (hashable); see ``to_core_settings``. The Ray Tracing engine
+    uses its own short settings (rt_*), the experimental Path Tracer the full ones."""
     r, w = scene.render, scene.world
     strength = float(w.strength)
     world = tuple(srgb_to_linear(c) * strength for c in w.color)
+    rt = getattr(r, "engine", "") == "RAYTRACE"
+    if rt:
+        samples = getattr(r, "rt_preview_samples" if preview else "rt_samples", 16 if preview else 64)
+        bounces = getattr(r, "rt_max_bounces", 3)
+    else:
+        samples = getattr(r, "preview_samples" if preview else "samples", 128)
+        bounces = getattr(r, "max_bounces", 8)
     return (
-        int(getattr(r, "preview_samples" if preview else "samples", 128)),
-        int(getattr(r, "max_bounces", 8)),
+        int(samples),
+        int(bounces),
         float(getattr(r, "clamp_indirect", 10.0)),
         float(getattr(r, "exposure", 0.0)),
         VIEW_TRANSFORMS.get(getattr(r, "view_transform", "AgX"), 1),
@@ -397,6 +408,8 @@ class RenderJob:
             self.quota = [self.target // n + (1 if i < self.target % n else 0) for i in range(n)]
             self.slice = -1
         self.denoise = bool(getattr(scene.render, "use_denoising", True))
+        eng = REGISTRY.get(getattr(scene.render, "engine", ""))
+        self.label = eng.label if eng is not None and getattr(eng, "traced", False) else "Ray Tracing"
         self.denoised = False
         self.passes = None      # read back when the job finishes (render.output writes them)
         self.thread = None
@@ -506,7 +519,8 @@ class RenderJob:
     def progress(self):
         return min(1.0, self.samples / max(1, self.target))
 
-    def result(self, label="Path Tracer (RT)"):
+    def result(self, label=None):
+        label = label or self.label
         note = (f"{self.samples} samples" + (", denoised" if self.denoised else "")
                 + (" (stopped)" if self.cancelled else ""))
         passes = dict(self.passes, width=self.width, height=self.height) if self.passes else None
@@ -515,8 +529,10 @@ class RenderJob:
 
 @register
 class PathTracerEngine(RenderEngine):
+    """Full path tracing: many bounces and samples. Experimental: slow to converge."""
     idname = "PATHTRACER"
-    label = "Path Tracer (RT)"
+    label = "Path Tracing (Experimental)"
+    traced = True
 
     def available(self):
         return available()
@@ -536,6 +552,17 @@ class PathTracerEngine(RenderEngine):
         finally:
             job.finish()
         return job.result(self.label)
+
+
+@register
+class RayTraceEngine(PathTracerEngine):
+    """The default engine: hardware ray tracing with a few bounces (shadows, reflections, one
+    or two bounces of light) and few samples, denoised at once, so a clean image comes fast."""
+    idname = "RAYTRACE"
+    label = "Ray Tracing"
+
+
+REGISTRY.move_to_end("PATHTRACER")      # engine menu: Raster, Ray Tracing, Path Tracing (Experimental)
 
 
 class ViewportTracer:

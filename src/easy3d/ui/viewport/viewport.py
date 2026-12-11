@@ -616,8 +616,8 @@ class Viewport(QWidget):
             eng = get_engine(scene.render.engine)
             if self.gpu.active and self.gpu.pt_frame:
                 lines.append(f"Rendered: {eng.label} - {self.gpu.pt.status()}")
-            elif eng.idname == "PATHTRACER":
-                lines.append("Rendered: path tracer needs a GPU with ray tracing - showing a raster preview")
+            elif getattr(eng, "traced", False):
+                lines.append(f"Rendered: {eng.label} needs a GPU with ray tracing - showing a raster preview")
             else:
                 lines.append(f"Rendered: {eng.label} preview")
         if self.ctx.mode == "SCULPT":

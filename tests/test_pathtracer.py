@@ -10,6 +10,12 @@ from easy3d.core.mathutils import Vec3
 from easy3d.render import device, pathtracer
 
 
+@pytest.fixture(autouse=True)
+def _path_tracing(ctx):
+    """These tests check the full path tracer (many bounces), not the default Ray Tracing engine."""
+    ctx.scene.render.engine = "PATHTRACER"
+
+
 def _add(kind):
     operators.call("object.add", kind=kind)
 
@@ -122,3 +128,48 @@ def test_hdri_load_and_clear(ctx, tmp_path):
     ctx.scene.world.hdri = ""
     pathtracer.ensure_environment(ctx.scene)
     assert not device.get().has_environment
+
+
+def test_ray_tracing_is_the_default_and_path_tracing_is_experimental():
+    from easy3d.core.scene import Scene
+    from easy3d.render import REGISTRY, get_engine
+
+    s = Scene()
+    assert s.render.engine == "RAYTRACE"
+    assert list(REGISTRY)[-2:] == ["RAYTRACE", "PATHTRACER"]
+    assert get_engine("RAYTRACE").label == "Ray Tracing"
+    assert "Experimental" in get_engine("PATHTRACER").label
+    rt_final, rt_preview = pathtracer.settings_params(s, False), pathtracer.settings_params(s, True)
+    assert (rt_final[0], rt_final[1], rt_preview[0]) == (64, 3, 16)       # short and denoised
+    s.render.engine = "PATHTRACER"
+    pt_final = pathtracer.settings_params(s, False)
+    assert (pt_final[0], pt_final[1]) == (s.render.samples, s.render.max_bounces)
+
+
+def test_render_settings_switches_engine(ctx):
+    out = operators.call("render.settings", raise_errors=True, engine="PATHTRACER", rt_samples=32)
+    assert out["engine"] == "PATHTRACER" and ctx.scene.render.rt_samples == 32
+    operators.call("render.settings", raise_errors=True, engine="RAYTRACE")
+    assert ctx.scene.render.engine == "RAYTRACE"
+
+
+@rt
+def test_ray_tracing_engine_renders_a_denoised_image_fast(ctx):
+    import time
+
+    ctx.scene.render.engine = "RAYTRACE"
+    _add("LIGHT_SUN")
+    _add("UV_SPHERE")
+    ctx.scene.active.location = Vec3(0, 0, 1)
+    _add("CAMERA")
+    cam = ctx.scene.active
+    cam.location, cam.rotation = Vec3(7.36, -6.93, 4.96), Vec3(63.6, 0, 46.7)
+    V, P, a, f = pathtracer.camera_view(cam, 160, 90)
+    eng = pathtracer.RayTraceEngine()
+    t0 = time.perf_counter()
+    res = eng.render(ctx.scene, V, P, 160, 90, a, f)
+    assert time.perf_counter() - t0 < 20
+    assert res.engine == "Ray Tracing" and res.width == 160
+    from easy3d.render import denoise
+    if denoise.available():
+        assert "denoised" in res.message

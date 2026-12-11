@@ -193,20 +193,27 @@ class PropertiesEditor(QWidget):
         for eid, eng in ENGINES.items():
             engine.addItem(eng.label + ("  (placeholder)" if eng.is_placeholder else ""), eid)
         engine.setCurrentIndex(max(0, engine.findData(r.engine)))
-        engine.currentIndexChanged.connect(lambda i: setattr(r, "engine", engine.itemData(i)))
+        engine.currentIndexChanged.connect(lambda i: (setattr(r, "engine", engine.itemData(i)),
+                                                      events.emit("redraw"), self.schedule_rebuild()))
         top = CollapsiblePanel("Render Engine")
         top.add_row("Engine", engine)
+        rt = r.engine == "RAYTRACE"
+        if r.engine == "PATHTRACER":
+            top.add_row("", _label("Experimental: full path tracing is slow to clear up. Ray Tracing gives a clean "
+                                   "image much faster."))
         lay.addWidget(top)
 
         def setter(name, redraw=True):
             return lambda v: (setattr(r, name, v), events.emit("redraw") if redraw else None)
 
         sampling = CollapsiblePanel("Sampling")
-        vs = IntField(getattr(r, "preview_samples", 512), 1, 65536)
-        vs.valueChanged.connect(setter("preview_samples"))
+        vkey, skey, bkey = (("rt_preview_samples", "rt_samples", "rt_max_bounces") if rt
+                            else ("preview_samples", "samples", "max_bounces"))
+        vs = IntField(getattr(r, vkey, 16 if rt else 512), 1, 65536)
+        vs.valueChanged.connect(setter(vkey))
         sampling.add_row("Viewport Samples", vs)
-        s = IntField(r.samples, 1, 65536)
-        s.valueChanged.connect(setter("samples", False))
+        s = IntField(getattr(r, skey, 64 if rt else 128), 1, 65536)
+        s.valueChanged.connect(setter(skey, False))
         sampling.add_row("Render Samples", s)
         ad = QCheckBox()
         ad.setChecked(bool(getattr(r, "use_adaptive", True)))
@@ -236,8 +243,8 @@ class PropertiesEditor(QWidget):
         lay.addWidget(blur)
 
         paths = CollapsiblePanel("Light Paths")
-        mb = IntField(getattr(r, "max_bounces", 8), 0, 1024)
-        mb.valueChanged.connect(setter("max_bounces"))
+        mb = IntField(getattr(r, bkey, 3 if rt else 8), 0, 1024)
+        mb.valueChanged.connect(setter(bkey))
         paths.add_row("Max Bounces", mb)
         cl = FloatField(getattr(r, "clamp_indirect", 10.0), 1.0, 1, 0.0, 1e6)
         cl.valueChanged.connect(setter("clamp_indirect"))
