@@ -117,7 +117,8 @@ def scene_items(scene, materials=None, render=False):
                 continue
             parts = [(sub, *material_values(obj, mat), mat) for mat, sub in matslots.parts(obj, mesh)]
         elif models.has_model(obj):
-            parts = [(p.mesh, p.color, [p.metallic, p.roughness, *p.emission, 1.0], None)
+            parts = [(p.mesh, *material_values(obj, p.material), p.material) if p.material is not None
+                     else (p.mesh, p.color, [p.metallic, p.roughness, *p.emission, 1.0], None)
                      for p in models.display_parts(obj)]
         else:
             continue

@@ -443,3 +443,41 @@ def test_simple_and_pro_modes(ctx, win):
         operators.call("wm.interface_mode", mode="PRO")
     assert all(win.bottom.isTabVisible(i) for i in win.editor_tabs.values())
     assert not win.toolbar.labels
+
+
+def test_human_editor(ctx, win):
+    from easy3d.core import humanoid
+    from easy3d.core.undo import stack
+    from easy3d.ui.editors.human_editor import HumanEditor
+    assert "HUMAN" in win.editor_tabs
+    he = HumanEditor(ctx)
+    assert he.gallery.count() == 115
+    he.search.setText("fire female")
+    assert he.gallery.count() == 3
+    he._new_human("male")
+    obj = ctx.scene.active
+    assert obj.type == "HUMAN" and obj.props["body"] == "blank" and obj.props["shape"]["base"] == "male"
+    assert he.base_buttons["male"].isChecked()
+    # a click on the slider track: one operator call, one undo step
+    he.rows["weight"].slider.setValue(50)
+    assert obj.props["shape"]["weight"] == 0.5
+    # a drag: live while it moves, one undo step when let go
+    he.rows["muscle"].slider.sliderPressed.emit()
+    he.rows["muscle"].slider.setValue(80)
+    he._apply_live()
+    assert obj.props["shape"]["muscle"] == 0.8
+    he.rows["muscle"].slider.sliderReleased.emit()
+    assert obj.props["shape"]["muscle"] == 0.8 and humanoid.rig_of(obj).body.name == "blank"
+    stack.undo()
+    assert "muscle" not in obj.props["shape"] and obj.props["shape"]["weight"] == 0.5
+    he._update_info()
+    assert "Chest" in he.measure_label.text()
+    assert any(b.isVisibleTo(he) for b in he.near_buttons)
+    he.near_buttons[0].click()
+    assert obj.props["shape"].get("average") == 1.0          # looks like a real avatar now
+    he.resize(1400, 320)
+    he.show()
+    QApplication.processEvents()
+    he.grab()
+    assert he._preview_thread is None                         # no downloads under tests
+    he.close()

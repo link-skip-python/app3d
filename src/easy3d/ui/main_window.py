@@ -31,6 +31,7 @@ from .addon_api import AddonAPI
 from .dialogs import AnimationRenderWindow, PreferencesDialog, RenderWindow
 from .search import install as install_search
 from .editors.asset_browser import AssetBrowser
+from .editors.human_editor import HumanEditor
 from .editors.info_log import InfoLog
 from .editors.node_editor import NodeEditor
 from .editors.outliner import Outliner
@@ -80,6 +81,7 @@ class MainWindow(QMainWindow):
         self.editor_tabs = {
             "TIMELINE": self.bottom.addTab(self.timeline, "⏱  Timeline"),
             "ASSETS": self.bottom.addTab(AssetBrowser(ctx), "❖  Assets"),
+            "HUMAN": self.bottom.addTab(HumanEditor(ctx), "☺  Human Editor"),
             "GRAPH": self.bottom.addTab(GraphEditor(ctx), "∿  Graph Editor"),
             "NODES": self.bottom.addTab(self.node_editor, "⬡  Node Editor"),
             "UV": self.bottom.addTab(UVImageEditor(ctx), "▦  UV / Image"),

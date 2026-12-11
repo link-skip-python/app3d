@@ -125,8 +125,19 @@ class GpuRenderer:
                         color = (1.0, 1.0, 1.0)   # the image is the colour
                     parts.append((sub, color, self._mesh_material(viewport, obj, mat), tex))
             elif models.has_model(obj):
-                parts = [(p.mesh, p.color, [p.metallic, p.roughness, *p.emission], None)
-                         for p in models.display_parts(obj)]
+                parts = []
+                for p in models.display_parts(obj):
+                    if p.material is None:
+                        parts.append((p.mesh, p.color, [p.metallic, p.roughness, *p.emission], None))
+                        continue
+                    tex = self._base_color_texture(viewport, obj, p.mesh, p.material)
+                    if tex is not None:
+                        color = (1.0, 1.0, 1.0)   # the image is the colour
+                    elif viewport.ctx.shading in ("MATERIAL", "RENDERED"):
+                        color = tuple(viewport._object_color(obj, p.material))
+                    else:
+                        color = p.color
+                    parts.append((p.mesh, color, self._mesh_material(viewport, obj, p.material), tex))
             else:
                 continue
             self._objects.append(obj)

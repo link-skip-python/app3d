@@ -38,6 +38,7 @@ class Part:
     metallic: float = 0.0
     roughness: float = 0.5
     emission: tuple = (0.0, 0.0, 0.0)   # linear, already multiplied by strength
+    material: object = None             # a node Material (textured real bodies), else the flat values
 
 
 def _part(shapes, name, look, smooth=30.0, emission=(0.0, 0.0, 0.0)):

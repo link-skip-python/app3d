@@ -196,12 +196,24 @@ def align(a, b):
 
 # -- the rig ------------------------------------------------------------------------------------------
 class Rig:
-    """Rest skeleton and auto-weighted skin for one (height, build)."""
+    """Rest skeleton and auto-weighted skin for one (height, build), or a real body's (humans/):
+    its own joints and skinned mesh, scaled to the height."""
 
-    def __init__(self, height=1.8, build=1.0):
+    def __init__(self, height=1.8, build=1.0, body=None):
         self.height, self.build = float(height), float(build)
         k, w = self.height / 1.8, self.build
         self.k, self.w = k, w
+        self.body = body
+        if body is not None:
+            s = self.height / max(body.height, 1e-6)
+
+            def sc(p):
+                return (p[0] * s * w, p[1] * s * w, p[2] * s)
+
+            self.head = [sc(p) for p in body.head]
+            self.tail = [sc(p) for p in body.tail]
+            self.parts = _body_parts(self, body, sc)
+            return
 
         def sc(p):
             return (p[0] * k * w, p[1] * k * w, p[2] * k)
@@ -223,20 +235,34 @@ class Rig:
 
 
 _rigs = {}
+# Where real bodies come from (humans/): functions (props["body"], props) -> humans.body.Body or None
+BODIES = []
 
 
-def rig(height=1.8, build=1.0):
-    key = (round(float(height), 5), round(float(build), 5))
+def body_for(name, props=None):
+    """The Body a HUMAN's props["body"] names, or None (the mannequin)."""
+    if not name:
+        return None
+    for source in BODIES:
+        b = source(str(name), props or {})
+        if b is not None:
+            return b
+    return None
+
+
+def rig(height=1.8, build=1.0, body=None):
+    key = (round(float(height), 5), round(float(build), 5), body.key if body is not None else None)
     r = _rigs.get(key)
-    if r is None:
+    if r is None or (body is not None and r.body is not body):
         if len(_rigs) > 32:
             _rigs.clear()
-        r = _rigs[key] = Rig(*key)
+        r = _rigs[key] = Rig(key[0], key[1], body)
     return r
 
 
 def rig_of(obj):
-    return rig(float(obj.props.get("height", 1.8)), float(obj.props.get("build", 1.0)))
+    body = body_for(obj.props.get("body"), obj.props) if obj.props.get("body") else None
+    return rig(float(obj.props.get("height", 1.8)), float(obj.props.get("build", 1.0)), body)
 
 
 # -- the skin -----------------------------------------------------------------------------------------
@@ -251,6 +277,7 @@ class SkinPart:
         self.bones = bones
         self.weights = weights
         self.correctives = None   # set by _correctives
+        self.uvs = None           # per face corner UVs (a real body's)
 
 
 def _correctives(r, sp):
@@ -337,6 +364,39 @@ def _skin_parts(r):
         verts = [tuple(v) for v in b.verts]
         bones, weights = _weights(r, verts, owners)
         sp = SkinPart(name, look, verts, b.faces, bones, weights, 60.0)
+        sp.correctives = _correctives(r, sp)
+        out.append(sp)
+    return out
+
+
+def _body_parts(r, body, sc):
+    """One SkinPart per material slot of a real body (humans/body.py), scaled by `sc`."""
+    from ..humans import materials
+    out = []
+    for slot_index, slot in enumerate(body.slots):
+        look = materials.look(body, slot)
+        if look is None:
+            continue   # e.g. hair cards without their cut-out texture
+        remap, verts, bones, weights, faces, uvs = {}, [], [], [], [], []
+        for fi, f in enumerate(body.faces):
+            if body.face_slot[fi] != slot_index:
+                continue
+            nf = []
+            for v in f:
+                j = remap.get(v)
+                if j is None:
+                    j = remap[v] = len(verts)
+                    verts.append(sc(body.verts[v]))
+                    bones += body.bones[INFLUENCES * v:INFLUENCES * v + INFLUENCES]
+                    weights += body.weights[INFLUENCES * v:INFLUENCES * v + INFLUENCES]
+                nf.append(j)
+            faces.append(tuple(nf))
+            if body.uvs:
+                uvs.append(body.uvs[fi])
+        if not faces:
+            continue
+        sp = SkinPart(slot["name"], look, verts, faces, bones, weights, 75.0)
+        sp.uvs = uvs if len(uvs) == len(faces) else None
         sp.correctives = _correctives(r, sp)
         out.append(sp)
     return out
@@ -585,6 +645,7 @@ def display_parts(obj):
         for sp in r.parts:
             m = Mesh([], sp.faces, sp.name)
             m.smooth_angle = sp.smooth
+            m.uvs = sp.uvs
             parts.append(Part(m, **sp.look))
     else:
         parts = cache[2]

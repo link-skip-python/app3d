@@ -32,3 +32,4 @@ build-tests/
 .claude-status.json
 .claude-status-history.jsonl
 .claude-status-images/
+assets/humans/rocketbox/**
