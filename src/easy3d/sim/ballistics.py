@@ -33,6 +33,7 @@ from ..core import anim, modifiers
 from ..core.mathutils import Mat4, Vec3
 from ..core.scene import Mesh
 
+MAX_ROUNDS = 500        # bullets per gun (each is an object): more would only freeze the app
 AIR_DENSITY = 1.225      # kg/m^3, sea level
 SHEET = 0.002            # m: an open surface (a single plane) is a sheet this thick
 # Effective resistance (MPa): a round can push through energy / (resistance x frontal area) metres.
@@ -197,7 +198,7 @@ class Gunfire:
             g = tuple(scene.gravity) if st.get("use_gravity", True) else (0.0, 0.0, 0.0)
             first = self.sim_time(float(st.get("fire_frame", 10)))
             every = 60.0 / max(1e-3, float(st.get("fire_rate", 600.0)))
-            for i in range(max(1, int(st.get("rounds", 1)))):
+            for i in range(max(1, min(MAX_ROUNDS, int(st.get("rounds", 1))))):
                 self.rounds.append(Round(gun, i, first + i * every, mass, k, g, math.pi * r * r))
         self.materials = {b: ballistic_material(o) for b, o in body_objects.items()}
 

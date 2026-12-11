@@ -153,7 +153,8 @@ def op_physics_set(ctx, gravity=None, time_scale=None):
           "fly with gravity and air drag through the rigid body world: they push and wake rigid bodies (shatter "
           "rigidbody.fracture pieces), stop in other visible meshes, and glance off at shallow angles. Pair with "
           "scene.physics_set time_scale for slow motion; ballistics.impacts lists the hits.",
-          params=schema(object=OBJ, aim_at=VEC3, fire_frame=INTEGER, rounds=INTEGER,
+          params=schema(object=OBJ, aim_at=VEC3, fire_frame=INTEGER,
+                        rounds={"type": "integer", "minimum": 1, "maximum": 500},
                         fire_rate=described(NUMBER, "rounds per minute"),
                         muzzle_velocity=described(NUMBER, "m/s (pistol ~370, rifle ~900)"),
                         caliber_mm=NUMBER, projectile_mass_g=NUMBER, spread_deg=NUMBER,
@@ -186,7 +187,8 @@ def op_gun_add(ctx, object=None, aim_at=None, effects=True, **settings):
             muzzle = m.transform3(ballistics.muzzle_local(gun, ctx.scene))
             gun.rotation = Vec3(*ballistics.rotation_along(tuple(target - muzzle)))
     existing = ballistics.bullets_of(ctx.scene, gun)
-    rounds = max(1, int(sim.settings.get("rounds", 1)))
+    rounds = max(1, min(ballistics.MAX_ROUNDS, int(sim.settings.get("rounds", 1))))
+    sim.settings["rounds"] = rounds
     for i, o in existing.items():
         if i >= rounds:
             ctx.scene.unlink(o)

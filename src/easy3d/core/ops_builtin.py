@@ -497,6 +497,7 @@ from ..sim import human_ops as _human_ops  # noqa: E402,F401
 from ..humans import ops as _humans_ops  # noqa: E402,F401  (Rocketbox avatars, real bodies)
 from ..humans import hand_ops as _hand_ops  # noqa: E402,F401  (fingers, gripping, holding)
 from ..humans import pose_ops as _pose_ops  # noqa: E402,F401  (reach, look at, aim, pose library)
+from . import check_ops as _check_ops  # noqa: E402,F401  (scene check, drop to surface)
 from ..audio import sound_ops as _sound_ops  # noqa: E402,F401  (sound, mixdown)
 from . import anim_ops as _anim_ops  # noqa: E402,F401  (keyframes)
 from . import camera_tools as _camera_tools  # noqa: E402,F401  (track to, shake, orbit, dolly, focus)

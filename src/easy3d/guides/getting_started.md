@@ -13,6 +13,8 @@ Easy3D is a Blender-like 3D suite. You drive it through MCP tools. Each operator
 2. Make changes with operator tools. Address objects by **name**.
 3. `screenshot` or `render_views`: look at the result before moving on.
 4. Repeat. Prefer small steps you can verify.
+5. Before saying you're done, run `scene_check`. Pictures hide a box 5 cm above a table, or two
+   objects in the same space.
 
 ## Useful tools
 | Goal | Tool |
@@ -28,6 +30,7 @@ Easy3D is a Blender-like 3D suite. You drive it through MCP tools. Each operator
 | Quick animation | `anim_motion` (SPIN, BOUNCE, PULSE, FLOAT, SWING, POP_IN, DROP_IN, WOBBLE...) |
 | Timing | `scene_frame_range_set`, `scene_frame_set` |
 | See the scene | `get_scene`, `screenshot`, `render_views` |
+| Check for mistakes | `scene_check` finds floating, sunk and overlapping objects, scale mistakes and a camera that sees nothing; `object_drop` puts objects down on what is under them |
 | Animate | `anim_keyframe_insert` (channels + frame + value), `anim_keyframes_get`, `anim_interpolation_set` |
 | Render frames | `render_write` (one image), `render_render_animation` (numbered files; motion blur if on) |
 

@@ -727,3 +727,19 @@ def test_pose_editor_poses_by_preset_bone_and_goal(ctx, win):
     assert "head" in bob.props["pose"]
     pe._mirror("R")
     assert bob.props["pose"]["upper_arm.L"][0] == bob.props["pose"]["upper_arm.R"][0]
+
+
+def test_scene_check_editor_lists_problems_and_puts_things_down(ctx, win):
+    sc = next(win.bottom.widget(i).editor for i in range(win.bottom.count())
+              if type(win.bottom.widget(i).editor).__name__ == "SceneCheckEditor")
+    sc.camera_box.setChecked(False)
+    operators.call("object.add", kind="CUBE", name="Floaty", location=[4, 4, 3])
+    sc.run()
+    pump()
+    assert any(i["object"] == "Floaty" and i["kind"] == "FLOATING" for i in sc.issues)
+    assert sc.fix_all_btn.isEnabled()
+    sc._fix_all()
+    pump()
+    floaty = next(o for o in ctx.scene.objects if o.name == "Floaty")
+    assert abs(floaty.location.z - 1.0) < 1e-3
+    assert not any(i["object"] == "Floaty" for i in sc.issues)
