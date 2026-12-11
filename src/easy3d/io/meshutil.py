@@ -138,3 +138,36 @@ def decompose(m: Mat4):
         rz = math.atan2(-r[0][1], r[1][1])
     rot = Vec3(math.degrees(rx), math.degrees(ry), math.degrees(rz))
     return loc, Vec3(*(round(v, 9) + 0.0 for v in rot)), Vec3(sx, sy, sz)
+
+
+def sanitize(mesh):
+    """Make a loaded mesh safe to use: faces pointing at missing vertices, with fewer than three
+    corners or repeated corners go, non-finite coordinates become 0, and per-face / per-vertex lists
+    that do not match are dropped. Returns how many faces were removed (a damaged file)."""
+    n = len(mesh.verts)
+    for i, v in enumerate(mesh.verts):
+        if not (math.isfinite(v.x) and math.isfinite(v.y) and math.isfinite(v.z)):
+            mesh.verts[i] = Vec3(*(c if math.isfinite(c) else 0.0 for c in (v.x, v.y, v.z)))
+    keep = [k for k, f in enumerate(mesh.faces)
+            if len(f) >= 3 and all(isinstance(i, int) and 0 <= i < n for i in f) and len(set(f)) >= 3]
+    removed = len(mesh.faces) - len(keep)
+    if removed:
+        old = mesh.faces
+        mesh.faces = [old[k] for k in keep]
+        if mesh.uvs is not None:
+            mesh.uvs = [mesh.uvs[k] for k in keep] if len(mesh.uvs) == len(old) else None
+        if mesh.face_material is not None:
+            mesh.face_material = [mesh.face_material[k] for k in keep] if len(mesh.face_material) == len(old) else None
+        mesh.selected_faces = set()
+    if mesh.uvs is not None and (len(mesh.uvs) != len(mesh.faces) or
+                                 any(len(u) != len(f) for u, f in zip(mesh.uvs, mesh.faces))):
+        mesh.uvs = None
+    if mesh.face_material is not None and len(mesh.face_material) != len(mesh.faces):
+        mesh.face_material = None
+    if mesh.vertex_colors is not None and len(mesh.vertex_colors) != n:
+        mesh.vertex_colors = None
+    for g, w in list(mesh.vertex_groups.items()):
+        if len(w) != n:
+            del mesh.vertex_groups[g]
+    mesh.selected_verts = {i for i in mesh.selected_verts if 0 <= i < n}
+    return removed

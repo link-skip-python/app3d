@@ -131,6 +131,36 @@ def _install_scene(ctx, scene, objects, materials, filepath, saved):
     events.emit("file", filepath)
 
 
+def _read(reader, filepath, what):
+    """Run a file reader; a damaged or foreign file becomes a plain ValueError for the user (or agent)
+    instead of a reader's internal error."""
+    name = os.path.basename(filepath)
+    if os.path.getsize(filepath) == 0:
+        raise ValueError(f"{name} is empty (0 bytes): it is not a {what} file, or it was not saved completely")
+    try:
+        out = reader(filepath)
+        _sanitize(out["objects"] if isinstance(out, dict) else out[0], name)
+        return out
+    except (UnicodeDecodeError, MemoryError, RecursionError) as exc:
+        raise ValueError(f"Could not read {name}: it looks damaged or is not a {what} file ({type(exc).__name__})") from exc
+    except (ValueError, OSError):
+        raise
+    except Exception as exc:
+        msg = str(exc).strip().splitlines()[-1][:200] if str(exc).strip() else type(exc).__name__
+        raise ValueError(f"Could not read {name}: it looks damaged or is not a {what} file ({msg})") from exc
+
+
+def _sanitize(objects, name):
+    from ..io.meshutil import sanitize
+    bad = 0
+    for o in objects:
+        if isinstance(o.data, Mesh):
+            bad += sanitize(o.data)
+    if bad:
+        log.warn(f"{name} is damaged: {bad} face{'s' if bad != 1 else ''} pointing at missing points "
+                    "were left out")
+
+
 def open_file(ctx, filepath, remember=True):
     """Replace the scene with a file. Easy3D .usd files open as themselves; any other USD opens as a
     new untitled scene holding its contents (so Save never overwrites a foreign file by surprise)."""
@@ -141,7 +171,7 @@ def open_file(ctx, filepath, remember=True):
     if not filepath.lower().endswith(IMPORT_EXTS["usd"]):
         raise ValueError(f"Open reads USD scenes ({', '.join(IMPORT_EXTS['usd'])}). Use Import for other formats")
     t0 = time.perf_counter()
-    data = usd_io.read(filepath)
+    data = _read(usd_io.read, filepath, "USD")
     settings = data["settings"]
     scene = _fresh_scene(settings)
     native = settings is not None
@@ -195,11 +225,11 @@ def import_file(ctx, filepath, kind=None):
     ext = os.path.splitext(filepath)[1].lower()
     kind = kind or next((k for k, exts in IMPORT_EXTS.items() if ext in exts), None)
     if kind == "obj":
-        objects, materials = obj_io.load(filepath)
+        objects, materials = _read(obj_io.load, filepath, "OBJ")
     elif kind == "gltf":
-        objects, materials = gltf_io.load(filepath)
+        objects, materials = _read(gltf_io.load, filepath, "glTF")
     elif kind == "usd":
-        data = usd_io.read(filepath)
+        data = _read(usd_io.read, filepath, "USD")
         objects, materials = data["objects"], data["materials"]
     else:
         raise ValueError(f"Cannot import {ext or 'that'} files (OBJ, glTF, USD)")

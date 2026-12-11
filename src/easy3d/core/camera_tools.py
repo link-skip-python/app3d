@@ -25,6 +25,9 @@ SHAKES = {     # rotation degrees, location metres, frames per wobble
 }
 
 
+MAX_ORBIT = 36000.0   # degrees: 100 turns (a key every 30 degrees)
+
+
 def _find(scene_objects, name):
     return next((o for o in scene_objects if o.name == name), None) if name else None
 
@@ -142,6 +145,8 @@ def orbit(obj, center, radius, height, frame_start, frame_end, degrees=360.0, st
     cx, cy, cz = center
     if start_angle is None:
         start_angle = math.degrees(math.atan2(obj.location.y - cy, obj.location.x - cx))
+    if abs(degrees) > MAX_ORBIT:
+        raise ValueError(f"An orbit turns at most {MAX_ORBIT:.0f} degrees ({MAX_ORBIT / 360:.0f} times round)")
     steps = max(2, int(math.ceil(abs(degrees) / 30.0)))
     anim.clear(obj, "location")
     for k in range(steps + 1):
