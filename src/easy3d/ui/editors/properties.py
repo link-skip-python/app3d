@@ -5,7 +5,7 @@ import os
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QButtonGroup, QCheckBox, QComboBox, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QMenu, QMessageBox, QPushButton, QScrollArea, QTabWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
@@ -264,16 +264,24 @@ class PropertiesEditor(QWidget):
         lay.addWidget(film)
 
         fmt = CollapsiblePanel("Format")
-        rx, ry, rp = IntField(r.resolution_x, 4, 16384), IntField(r.resolution_y, 4, 16384), IntField(r.resolution_percent, 1, 100)
-        rx.valueChanged.connect(lambda v: setattr(r, "resolution_x", v))
-        ry.valueChanged.connect(lambda v: setattr(r, "resolution_y", v))
-        rp.valueChanged.connect(lambda v: setattr(r, "resolution_percent", v))
-        fmt.add_row("Resolution X", rx)
-        fmt.add_row("Y", ry)
-        fmt.add_row("%", rp)
-        fps = IntField(self.ctx.scene.fps, 1, 240)
-        fps.valueChanged.connect(lambda v: setattr(self.ctx.scene, "fps", v))
-        fmt.add_row("Frame Rate", fps)
+        # users pick Low or High; exact sizes and the frame rate are for agents (render.settings)
+        from ...core.settings_ops import quality_of
+        res_row = QWidget()
+        rl = QHBoxLayout(res_row)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(4)
+        group = QButtonGroup(res_row)
+        for q, pct in (("LOW", 50), ("HIGH", 100)):
+            w, h = max(4, r.resolution_x * pct // 100), max(4, r.resolution_y * pct // 100)
+            b = QPushButton(f"{'Low' if q == 'LOW' else 'High'}  ({w}×{h})")
+            b.setCheckable(True)
+            b.setChecked(quality_of(r) == q)
+            b.setToolTip("Quick renders and previews: half size" if q == "LOW" else
+                         "Final quality: full size (renders take about four times longer)")
+            b.clicked.connect(lambda _=False, qq=q: operators.call("render.settings", quality=qq))
+            group.addButton(b)
+            rl.addWidget(b)
+        fmt.add_row("Resolution", res_row)
         lay.addWidget(fmt)
 
         btns = QHBoxLayout()

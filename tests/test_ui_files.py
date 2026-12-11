@@ -675,3 +675,27 @@ def test_hand_editor_shapes_fingers_and_holds_an_object(ctx, win):
     he._release()
     pistol = next(o for o in ctx.scene.objects if o.name == "Pistol")
     assert "held_by" not in pistol.props
+
+
+def test_users_pick_low_or_high_resolution_and_agents_set_the_frame_rate(ctx, win):
+    from PySide6.QtWidgets import QPushButton
+    from easy3d.ui.editors.properties import PAGES, PropertiesEditor
+    props = win.findChildren(PropertiesEditor)[0]
+    ctx.scene.render.resolution_x, ctx.scene.render.resolution_y = 1920, 1080
+    operators.call("render.settings", quality="LOW")
+    props.tabs.setCurrentIndex([p[0] for p in PAGES].index("render"))
+    props.rebuild()
+    page = props.pages["render"].widget()
+    buttons = {b.text(): b for b in page.findChildren(QPushButton) if "×" in b.text()}
+    assert set(buttons) == {"Low  (960×540)", "High  (1920×1080)"}
+    assert buttons["Low  (960×540)"].isChecked()
+    # users see no frame rate or pixel fields
+    from PySide6.QtWidgets import QLabel
+    labels = [w.text() for w in page.findChildren(QLabel)]
+    assert "Resolution" in labels and "Frame Rate" not in labels and "Resolution X" not in labels
+    buttons["High  (1920×1080)"].click()
+    pump()
+    assert ctx.scene.render.resolution_percent == 100
+    # agents: exact frame rate and size through render.settings
+    out = operators.call("render.settings", fps=60, resolution_x=1280, resolution_y=720, quality="LOW")
+    assert ctx.scene.fps == 60 and out["output_size"] == [640, 360] and out["quality"] == "LOW"

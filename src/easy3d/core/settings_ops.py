@@ -189,7 +189,8 @@ _RENDER = {   # key: (kind, low, high)
           "rt_preview_samples / rt_max_bounces; Path Tracing uses samples / preview_samples / max_bounces. "
           "Also resolution_x / resolution_y / resolution_percent, use_adaptive / adaptive_threshold, use_denoising, clamp_indirect, exposure (stops), "
           "view_transform (AgX or Standard), film_transparent, use_motion_blur / motion_blur_shutter (frames). "
-          "Returns them all.",
+          "fps: the frame rate animations and videos play and render at (1..240; 24 film, 30 or 60 smooth). "
+          "quality: LOW (half the resolution) or HIGH (full), the choice users see. Returns them all.",
           params=schema(resolution_x=described({"type": "integer"}, "px"),
                         resolution_y=described({"type": "integer"}, "px"),
                         resolution_percent={"type": "integer"}, samples={"type": "integer"},
@@ -198,11 +199,18 @@ _RENDER = {   # key: (kind, low, high)
                         rt_max_bounces={"type": "integer"}, engine=enum("RAYTRACE", "PATHTRACER", "RASTER"),
                         adaptive_threshold=NUMBER, clamp_indirect=NUMBER, exposure=NUMBER, motion_blur_shutter=NUMBER,
                         use_adaptive=BOOL, use_denoising=BOOL, use_denoising_viewport=BOOL, film_transparent=BOOL,
-                        use_motion_blur=BOOL, view_transform=enum("AgX", "Standard")))
-def render_settings(ctx, view_transform=None, engine=None, **kw):
+                        use_motion_blur=BOOL, view_transform=enum("AgX", "Standard"),
+                        fps=described({"type": "integer", "minimum": 1, "maximum": 240}, "frames per second"),
+                        quality=enum("LOW", "HIGH")))
+def render_settings(ctx, view_transform=None, engine=None, fps=None, quality=None, **kw):
     r = ctx.scene.render
     if engine is not None:
         r.engine = engine
+    if fps is not None:
+        ctx.scene.fps = max(1, min(240, int(fps)))
+        events.emit("frame", ctx.scene.frame_current)
+    if quality is not None:
+        kw["resolution_percent"] = QUALITY[str(quality).upper()]
     for key, value in kw.items():
         if value is None or key not in _RENDER:
             continue
@@ -212,4 +220,16 @@ def render_settings(ctx, view_transform=None, engine=None, **kw):
         r.view_transform = view_transform
     events.emit("scene")
     events.emit("redraw")
-    return {k: getattr(r, k) for k in ("engine", *_RENDER, "view_transform")}
+    out = {k: getattr(r, k) for k in ("engine", *_RENDER, "view_transform")}
+    out.update(fps=ctx.scene.fps, quality=quality_of(r),
+               output_size=[max(4, r.resolution_x * r.resolution_percent // 100),
+                            max(4, r.resolution_y * r.resolution_percent // 100)])
+    return out
+
+
+QUALITY = {"LOW": 50, "HIGH": 100}
+
+
+def quality_of(r):
+    """LOW or HIGH: the resolution choice users see (half or full size)."""
+    return "HIGH" if r.resolution_percent >= 100 else "LOW"
