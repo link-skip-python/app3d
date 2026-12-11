@@ -37,7 +37,7 @@ VERSION = "0.1.0"
 INSTRUCTIONS = (
     "Easy3D is a Blender-like 3D suite (Z up, metres, degrees). Every operator is a tool. "
     "Start with read_guide('getting_started') and get_scene; verify your work with screenshot or "
-    "render_views. Tools marked NOT IMPLEMENTED YET are placeholders. Destructive tools ask the user. "
+    "render_views, and the camera's shot with render_preview. Tools marked NOT IMPLEMENTED YET are placeholders. Destructive tools ask the user. "
     "Guides and the live scene are also available as resources (easy3d://guide/<id>, easy3d://scene)."
 )
 

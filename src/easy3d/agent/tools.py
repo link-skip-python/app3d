@@ -9,7 +9,8 @@ import base64
 import json
 import os
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt
+from PySide6.QtGui import QImage
 
 from .. import presets
 from ..core import events, log, operators
@@ -37,6 +38,29 @@ def _png_b64(qimage_or_pixmap):
     buf.open(QIODevice.OpenModeFlag.WriteOnly)
     qimage_or_pixmap.save(buf, "PNG")
     return base64.b64encode(bytes(data)).decode("ascii")
+
+
+def _image_content(img, max_side=1280):
+    """An MCP image block for a QImage, scaled down so it stays cheap for the agent to look at."""
+    if max(img.width(), img.height()) > max_side:
+        img = img.scaled(max_side, max_side, Qt.AspectRatioMode.KeepAspectRatio,
+                         Qt.TransformationMode.SmoothTransformation)
+    return {"type": "image", "data": _png_b64(img), "mimeType": "image/png"}
+
+
+IMAGE_EXT = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp")
+
+
+def _saved_image(result):
+    """The image a tool saved (e.g. render_write's file), so the agent sees what it made: agents
+    connected through the Chat panel cannot read files themselves."""
+    if not isinstance(result, dict):
+        return None
+    path = result.get("filepath") or result.get("path")
+    if not isinstance(path, str) or not path.lower().endswith(IMAGE_EXT) or not os.path.isfile(path):
+        return None
+    img = QImage(path)
+    return None if img.isNull() else _image_content(img)
 
 
 def _summarize(result):
@@ -98,12 +122,22 @@ class AgentTools:
                           EMPTY_SCHEMA, self._get_scene),
             "screenshot": ("Return a PNG screenshot of the 3D viewport exactly as the user sees it.",
                            EMPTY_SCHEMA, self._screenshot),
-            "render_views": ("Return viewport images from several angles (FRONT, RIGHT, TOP, USER) for spatial "
-                             "reasoning. Optionally frame all objects first.",
+            "render_views": ("Return viewport images from several angles (FRONT, RIGHT, TOP, USER, and CAMERA: "
+                             "what the scene camera sees, rendered quickly) for spatial reasoning. By default the "
+                             "view is framed on every object except the ground; pass objects to frame just those "
+                             "(e.g. ['Lamp', 'Table']), or frame_all=false to keep the current view.",
                              operators.schema(views={"type": "array", "items": operators.enum(
-                                 "FRONT", "BACK", "RIGHT", "LEFT", "TOP", "BOTTOM", "USER")},
-                                 frame_all=operators.BOOL),
+                                 "FRONT", "BACK", "RIGHT", "LEFT", "TOP", "BOTTOM", "USER", "CAMERA")},
+                                 frame_all=operators.BOOL,
+                                 objects={"type": "array", "items": operators.STRING,
+                                          "description": "Frame these objects (by name) instead of all."}),
                              self._render_views),
+            "render_preview": ("Render the shot from the scene camera with the scene's render engine and return the "
+                               "image, so you can check framing, lighting and colour. Smaller and faster than "
+                               "render_write (default 960 px wide); nothing is saved.",
+                               operators.schema(width={"type": "integer", "minimum": 64, "maximum": 2048},
+                                                samples={"type": "integer", "minimum": 1, "maximum": 4096}),
+                               self._render_preview),
             "render_passes": ("Render G-buffer passes from the current viewport camera, for precise spatial "
                               "understanding: 'depth' (white = near; near/far distances in metres are returned), "
                               "'normal' (world-space, Z up), 'id' (one flat colour per object, with a legend "
@@ -187,7 +221,11 @@ class AgentTools:
         out = _summarize(result)
         if messages:
             out += "\n" + "\n".join(messages)
-        return text(out, op.is_stub)
+        res = text(out, op.is_stub)
+        image = _saved_image(result)
+        if image is not None:
+            res["content"].append(image)
+        return res
 
     # -- extra tools --------------------------------------------------------------
     def _get_scene(self, _args):
@@ -224,12 +262,24 @@ class AgentTools:
         saved = (cam.yaw, cam.pitch, cam.view_name, cam.target.copy(), cam.distance)
         views = args.get("views") or ["FRONT", "RIGHT", "TOP", "USER"]
         content = []
+        names = args.get("objects") or []
+        if names:
+            by_name = {o.name: o for o in ctx.scene.objects}
+            missing = [n for n in names if n not in by_name]
+            if missing:
+                return text(f"No object named {', '.join(map(repr, missing))}. Use get_scene for the names.", True)
         try:
-            if args.get("frame_all", True):
+            if names:
+                vp.frame_objects([by_name[n] for n in names])
+            elif args.get("frame_all", True):
                 objs = [o for o in ctx.scene.objects if o.visible and not o.props.get("ground")]
                 if objs:
                     vp.frame_objects(objs)
             for view in views:
+                if view == "CAMERA":
+                    content.append({"type": "text", "text": "CAMERA view (the scene camera's shot):"})
+                    content.extend(self._camera_shot(480, None))
+                    continue
                 if view == "USER":
                     cam.yaw, cam.pitch, cam.view_name = saved[0], saved[1], saved[2]
                 else:
@@ -239,6 +289,28 @@ class AgentTools:
         finally:
             cam.yaw, cam.pitch, cam.view_name, cam.target, cam.distance = saved
             vp.update()
+        return {"content": content, "isError": False}
+
+    def _camera_shot(self, width, samples):
+        from ..render import ops as render_ops
+
+        scene = ctx.scene
+        r = scene.render
+        ratio = r.resolution_y / max(1, r.resolution_x)
+        w = int(width)
+        h = max(16, int(round(w * ratio)))
+        result, engine, w, h = render_ops._render(scene, w, h, samples)
+        img = QImage(result.rgba, w, h, w * 4, QImage.Format.Format_RGBA8888).copy()
+        cam = getattr(render_ops.pathtracer.scene_camera(scene), "name", None)
+        note = (f"{engine.label}, {w}x{h}, {result.message}; "
+                + (f"camera {cam}" if cam else "no scene camera: the default view"))
+        return [{"type": "text", "text": note}, _image_content(img)]
+
+    def _render_preview(self, args):
+        try:
+            content = self._camera_shot(args.get("width") or 960, args.get("samples"))
+        except RuntimeError as exc:
+            return text(f"Render failed: {exc}", True)
         return {"content": content, "isError": False}
 
     def _list_presets(self, args):

@@ -571,3 +571,29 @@ def test_chat_panel_streams_a_reply_with_tool_rows(win):
     assert win.chat_dock.isVisible()
     win.show_chat(toggle=True)
     assert not win.chat_dock.isVisible()
+
+
+def test_agents_can_see_their_renders(ctx, win, tmp_path):
+    """The Chat panel's agent cannot read files, so renders come back as images (complaint from
+    the chat agent: it saved a render it could not look at, and no view showed the camera's shot)."""
+    from easy3d.agent.tools import AgentTools
+
+    tools = AgentTools(win)
+    call = tools.call
+    call("object_add", {"kind": "CUBE", "name": "Box"})
+    call("object_add", {"kind": "CAMERA", "name": "Cam", "location": [6, -6, 4]})
+    ctx.scene.render.resolution_x, ctx.scene.render.resolution_y = 320, 180
+
+    prev = call("render_preview", {"width": 160, "samples": 4})
+    assert not prev["isError"] and [c["type"] for c in prev["content"]] == ["text", "image"]
+    assert "Cam" in prev["content"][0]["text"] and "160x90" in prev["content"][0]["text"]
+
+    views = call("render_views", {"views": ["FRONT", "CAMERA"], "objects": ["Box"]})
+    kinds = [c["type"] for c in views["content"]]
+    assert kinds.count("image") == 2 and "CAMERA" in views["content"][2]["text"]
+    bad = call("render_views", {"objects": ["Nope"]})
+    assert bad["isError"] and "Nope" in bad["content"][0]["text"]
+
+    out = call("render_write", {"filepath": str(tmp_path / "shot.png"), "samples": 4})
+    assert not out["isError"] and out["content"][-1]["type"] == "image"
+    assert any(t["name"] == "render_preview" for t in tools.list())
