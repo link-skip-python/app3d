@@ -47,6 +47,7 @@ def _patch_schemas():
         ("gait", ("Walk", ["Walk", "Jog", "Run", "Sneak"])),
         ("height_variation", 0.06),
         ("seed", 0),
+        ("bodies", ("Mannequins", ["Mannequins", "Avatars", "People"])),
     ]
     crowd.native_solver = "Crowd"
     crowd.description = "Agents that walk, wander, gather, flee or follow a path, avoiding each other and obstacles."
@@ -63,6 +64,47 @@ _patch_schemas()
 
 
 # == helpers ========================================================================================
+def _avatar_pool():
+    """Downloaded adult Rocketbox avatars (humans/rocketbox.py) a crowd can wear."""
+    from ..humans import rocketbox
+    swimwear = {"Sports_Female_01", "Sports_Male_01"}   # the Human Editor's bases, not street clothes
+    found = [i for i in rocketbox.search(age="adult") if i["downloaded"] and i["name"] not in swimwear]
+    textured = [i["name"] for i in found if i["textured"]]
+    return textured or [i["name"] for i in found]   # dressed ones first: clay only when nothing else
+
+
+def _random_shape(rng):
+    """A plausible blank-body shape (humans/shape.py): sliders drawn around 0."""
+    def g(sd):
+        return max(-1.0, min(1.0, rng.gauss(0.0, sd)))
+    shape = {"base": "female" if rng.random() < 0.5 else "male",
+             "weight": g(0.45), "muscle": g(0.35), "belly": g(0.3), "chest": g(0.3), "hips": g(0.3),
+             "waist": g(0.25), "shoulders": g(0.3), "leg_length": g(0.25), "head_size": g(0.15),
+             "neck_girth": g(0.2), "arm_girth": g(0.25), "thigh_girth": g(0.25)}
+    return {k: (round(v, 3) if isinstance(v, float) else v) for k, v in shape.items()}
+
+
+def _dress(o, bodies, pool, rng, var):
+    """Give a crowd agent its body: the mannequin, a random downloaded avatar, or a random blank body
+    (People), with a height around that body's own."""
+    if bodies == "Avatars" and pool:
+        name = pool[rng.randrange(len(pool))]
+        from ..humans import rocketbox
+        body = rocketbox.load(name)
+        o.props["body"] = f"rocketbox:{name}"
+        o.props.pop("shape", None)
+        base_h = body.height if body is not None else 1.76
+    elif bodies == "People":
+        o.props["body"] = "blank"
+        o.props["shape"] = _random_shape(rng)
+        base_h = 1.66 if o.props["shape"]["base"] == "female" else 1.78
+    else:
+        o.props.pop("body", None)
+        o.props.pop("shape", None)
+        return
+    # heights rounded to the centimetre: agents of one body share rigs (core/humanoid.py)
+    o.props["height"] = round(max(1.45, min(2.05, base_h * (1 + var * rng.gauss(0, 1)))), 2)
+    o.props["build"] = 1.0
 def crowds(scene):
     return [o for o in scene.objects if "crowd" in o.simulations]
 
@@ -105,6 +147,8 @@ def populate(scene, crowd):
     rng = random.Random(int(st["seed"]) * 7919 + 17)
     spots = _spawn_points(n, float(st["spawn_radius"]), float(st["avoidance_radius"]), rng)
     var = float(st["height_variation"])
+    bodies = st.get("bodies", "Mannequins")
+    pool = _avatar_pool() if bodies == "Avatars" else []
     out = []
     for i in range(n):
         if i < len(have):
@@ -116,6 +160,7 @@ def populate(scene, crowd):
         o.props.update(crowd=crowd.name, crowd_index=i,
                        height=round(max(1.45, min(2.05, 1.76 * (1 + var * arng.gauss(0, 1)))), 3),
                        build=round(max(0.8, min(1.25, 1.0 + 0.09 * arng.gauss(0, 1))), 3))
+        _dress(o, bodies, pool, arng, var)
         x, y = spots[i]
         o.location = Vec3(crowd.location.x + x, crowd.location.y + y, crowd.location.z)
         o.rotation = Vec3(0, 0, arng.uniform(-180, 180))

@@ -321,10 +321,15 @@ def _choice(table, value, what):
           params=schema(object=described(STRING, "Crowd emitter; default: the active object"),
                         agent_count=INTEGER, spawn_radius=NUMBER, walk_speed=NUMBER, speed_variation=NUMBER,
                         avoidance_radius=NUMBER, behavior=enum("WANDER", "GO_TO_GOAL", "FLEE", "FOLLOW_PATH"),
-                        goal=STRING, path=STRING, gait=enum(*GAITS), height_variation=NUMBER, seed=INTEGER))
+                        goal=STRING, path=STRING, gait=enum(*GAITS), height_variation=NUMBER, seed=INTEGER,
+                        bodies=enum("MANNEQUINS", "AVATARS", "PEOPLE",
+                                    description="MANNEQUINS; AVATARS: random downloaded Rocketbox avatars "
+                                                "(download: how many random ones to fetch first); PEOPLE: "
+                                                "random blank bodies in swimwear (humans/shape.py)"),
+                        download=INTEGER))
 def op_crowd_set(ctx, object=None, agent_count=None, spawn_radius=None, walk_speed=None, speed_variation=None,
                  avoidance_radius=None, behavior=None, goal=None, path=None, gait=None, height_variation=None,
-                 seed=None):
+                 seed=None, bodies=None, download=0):
     from . import crowd as C
     obj = _crowd(ctx, object)
     st = obj.simulations["crowd"].settings
@@ -345,6 +350,15 @@ def op_crowd_set(ctx, object=None, agent_count=None, spawn_radius=None, walk_spe
             st[key] = str(value)
     if seed is not None:
         st["seed"] = int(seed)
+    if bodies is not None:
+        st["bodies"] = _choice({"MANNEQUINS": "Mannequins", "AVATARS": "Avatars", "PEOPLE": "People"}, bodies,
+                               "bodies")
+    if download:
+        import random
+        from ..humans import rocketbox
+        missing = [i["name"] for i in rocketbox.search(age="adult") if not i["textured"]]
+        for name in random.Random(int(st["seed"])).sample(missing, min(len(missing), max(0, int(download)))):
+            rocketbox.fetch(name)
     made = C.populate(ctx.scene, obj)
     events.emit("simulation")
     return {"object": obj.name, "agents": [o.name for o in made], "settings": dict(st)}

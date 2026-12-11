@@ -238,7 +238,8 @@ class Rig:
         return self.length("thigh.L") + self.length("shin.L")
 
 
-_rigs = {}
+_rigs = {}     # (height, build, body key) -> Rig, least recently used first
+RIG_CACHE = 160   # crowds: an agent's rig is its height and body
 # Where real bodies come from (humans/): functions (props["body"], props) -> humans.body.Body or None
 BODIES = []
 
@@ -256,11 +257,12 @@ def body_for(name, props=None):
 
 def rig(height=1.8, build=1.0, body=None):
     key = (round(float(height), 5), round(float(build), 5), body.key if body is not None else None)
-    r = _rigs.get(key)
+    r = _rigs.pop(key, None)
     if r is None or (body is not None and r.body is not body):
-        if len(_rigs) > 32:
-            _rigs.clear()
-        r = _rigs[key] = Rig(key[0], key[1], body)
+        while len(_rigs) >= RIG_CACHE:
+            _rigs.pop(next(iter(_rigs)))
+        r = Rig(key[0], key[1], body)
+    _rigs[key] = r   # (re)inserted last: the most recently used
     return r
 
 

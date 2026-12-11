@@ -230,3 +230,22 @@ def test_facial_expressions_move_the_face_and_animate(ctx):
     assert 0.2 < obj.props["face"]["mouthSmileLeft"] < 0.8
     names = operators.call("human.face_shapes", raise_errors=True)
     assert len(names["shapes"]) == 67 and "laugh" in names["expressions"]
+
+
+def test_crowds_wear_real_bodies(ctx, monkeypatch):
+    from easy3d.sim import crowd as C
+    operators.call("object.add", raise_errors=True, kind="CROWD", name="Crowd")
+    res = operators.call("crowd.set", raise_errors=True, object="Crowd", agent_count=8, bodies="PEOPLE", seed=2)
+    agents = [o for o in ctx.scene.objects if o.name in res["agents"]]
+    assert all(o.props["body"] == "blank" and o.props["shape"]["base"] in ("female", "male") for o in agents)
+    assert len({repr(sorted(o.props["shape"].items())) for o in agents}) == 8      # all different
+    assert all(1.45 <= o.props["height"] <= 2.05 for o in agents)
+    # avatars: only what is downloaded (here: the shipped bases, minus the swimwear ones)
+    monkeypatch.setattr(C, "_avatar_pool", lambda: ["Female_Child_01"])
+    operators.call("crowd.set", raise_errors=True, object="Crowd", bodies="AVATARS")
+    emitter = next(o for o in ctx.scene.objects if o.name == "Crowd")
+    assert {o.props["body"] for o in C.agents(ctx.scene, emitter)} == {"rocketbox:Female_Child_01"}
+    operators.call("crowd.set", raise_errors=True, object="Crowd", bodies="MANNEQUINS")
+    assert not any(o.props.get("body") for o in ctx.scene.objects if o.props.get("crowd") == "Crowd")
+    operators.call("scene.frame_set", raise_errors=True, frame=20)
+    assert all(H.display_parts(o) for o in ctx.scene.objects if o.props.get("crowd") == "Crowd")
