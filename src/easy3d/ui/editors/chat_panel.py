@@ -8,9 +8,9 @@ Easy3D's tools, and the user watches the scene change in the viewport while the 
 import html
 import json
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
-                               QVBoxLayout, QWidget)
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLayout, QPlainTextEdit, QPushButton, QScrollArea,
+                               QSizePolicy, QVBoxLayout, QWidget)
 
 from ...agent.chat import ChatSession
 from .. import theme
@@ -46,7 +46,7 @@ class _Bubble(QLabel):
         self.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse
                                      | Qt.TextInteractionFlag.LinksAccessibleByMouse)
         self.setOpenExternalLinks(True)
-        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)   # wrap, never widen
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         if role == "user":
             self.setTextFormat(Qt.TextFormat.PlainText)
             self.setStyleSheet(f"background:{theme.WIDGET}; color:{theme.TEXT}; border-radius:9px; padding:7px 10px;")
@@ -68,7 +68,7 @@ class _ToolRow(QLabel):
         self.setTextFormat(Qt.TextFormat.RichText)
         self.setWordWrap(True)
         self.setStyleSheet(f"color:{theme.TEXT_DIM}; padding:1px 4px; font-size:11px;")
-        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         self.setToolTip(f"{name}\n{json.dumps(args, indent=1)}" if args else name)
         self._render("…")
 
@@ -93,7 +93,7 @@ class _Suggestion(QLabel):
         super().__init__(text)
         self.setWordWrap(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         self.setStyleSheet(f"QLabel {{ background:{theme.WIDGET}; color:{theme.TEXT}; border-radius:4px; "
                            f"padding:5px 8px; }} QLabel:hover {{ background:{theme.WIDGET_HOVER}; }}")
 
@@ -101,6 +101,15 @@ class _Suggestion(QLabel):
         if e.button() == Qt.MouseButton.LeftButton and self.rect().contains(e.position().toPoint()):
             self.clicked.emit()
         super().mouseReleaseEvent(e)
+
+
+class _Body(QWidget):
+    """The message column. Its height is the wrapped height at the current width; the default
+    minimum (every label wrapped as narrow as it can go) left a big blank gap at the bottom that
+    the auto-scroll jumped into."""
+
+    def minimumSizeHint(self):
+        return QSize(0, 0)
 
 
 class _Input(QPlainTextEdit):
@@ -143,13 +152,17 @@ class ChatPanel(QWidget):
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        body = QWidget()
+        body = _Body()
         self.messages = QVBoxLayout(body)
+        self.messages.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         self.messages.setContentsMargins(10, 10, 10, 10)
         self.messages.setSpacing(8)
         self.messages.addStretch(1)
         self.scroll.setWidget(body)
-        self.scroll.verticalScrollBar().rangeChanged.connect(self._stick_to_bottom)
+        self._follow = True        # keep the newest message in view, unless the user scrolled up to read
+        bar = self.scroll.verticalScrollBar()
+        bar.rangeChanged.connect(self._stick_to_bottom)
+        bar.valueChanged.connect(lambda v: setattr(self, "_follow", v >= bar.maximum() - 24))
         lay.addWidget(self.scroll, 1)
 
         self.status = QLabel("")
@@ -218,6 +231,7 @@ class ChatPanel(QWidget):
             self._welcome_box = None
         self.input.clear()
         self._add(_Bubble(text, "user"), "right")
+        self._follow = True
         self._reply, self._reply_text = None, ""
         self.session.send(text)
 
@@ -290,4 +304,5 @@ class ChatPanel(QWidget):
         self.status.setText("Claude is working" + "." * self._dots)
 
     def _stick_to_bottom(self, _lo, hi):
-        self.scroll.verticalScrollBar().setValue(hi)
+        if self._follow:
+            self.scroll.verticalScrollBar().setValue(hi)

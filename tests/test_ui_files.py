@@ -597,3 +597,44 @@ def test_agents_can_see_their_renders(ctx, win, tmp_path):
     out = call("render_write", {"filepath": str(tmp_path / "shot.png"), "samples": 4})
     assert not out["isError"] and out["content"][-1]["type"] == "image"
     assert any(t["name"] == "render_preview" for t in tools.list())
+
+
+def test_chat_scrolls_to_the_newest_message_not_into_blank_space(win):
+    from PySide6.QtCore import QObject, Signal
+    from PySide6.QtWidgets import QApplication, QLabel
+
+    from easy3d.agent.chat import Event
+    from easy3d.ui.editors.chat_panel import ChatPanel
+
+    class S(QObject):
+        event = Signal(object)
+        busy_changed = Signal(bool)
+        busy = False
+
+        def send(self, t):
+            pass
+
+    s = S()
+    p = ChatPanel(session=s)
+    p.resize(380, 600)
+    p.show()
+
+    def pump():
+        for _ in range(3):
+            QApplication.processEvents()
+
+    p.send("make a house")
+    for i in range(25):
+        s.event.emit(Event("text_done", f"Step {i}: placing the next wall of the house and a light."))
+        s.event.emit(Event("tool", "object_transform", {"id": str(i), "input": {"object": f"Wall{i}",
+                                                                              "location": [i, 0, 1.5]}}))
+        pump()
+    body, bar = p.scroll.widget(), p.scroll.verticalScrollBar()
+    last = max(w.mapTo(body, w.rect().bottomLeft()).y() for w in body.findChildren(QLabel) if w.isVisible())
+    assert body.height() - last < 40, (body.height(), last)          # no blank gap below the messages
+    assert bar.value() == bar.maximum()
+    bar.setValue(0)                                                  # reading back: new messages do not yank
+    s.event.emit(Event("text_done", "One more step."))
+    pump()
+    assert bar.value() == 0
+    p.deleteLater()
