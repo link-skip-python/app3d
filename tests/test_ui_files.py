@@ -699,3 +699,31 @@ def test_users_pick_low_or_high_resolution_and_agents_set_the_frame_rate(ctx, wi
     # agents: exact frame rate and size through render.settings
     out = operators.call("render.settings", fps=60, resolution_x=1280, resolution_y=720, quality="LOW")
     assert ctx.scene.fps == 60 and out["output_size"] == [640, 360] and out["quality"] == "LOW"
+
+
+def test_pose_editor_poses_by_preset_bone_and_goal(ctx, win):
+    pe = next(win.bottom.widget(i).editor for i in range(win.bottom.count())
+              if type(win.bottom.widget(i).editor).__name__ == "PoseEditor")
+    bob = operators.call("object.add", kind="HUMAN", name="Bob")
+    operators.call("object.add", kind="CUBE", name="Knob", location=[-0.35, -0.4, 1.05])
+    ctx.scene.active = bob
+    events.emit("selection")
+    pump()
+    pe._preset("HANDS_UP")
+    assert "upper_arm.R" in bob.props["pose"]
+    # bone sliders: a drag is live and one undo step
+    pe.bones.setCurrentRow(pe.bones.count() - 1)   # a foot
+    n = len(stack.steps)
+    pe._drag_begin()
+    pe.axis["X"][0].setValue(30)
+    assert bob.props["pose"][pe.bone()][0] == 30
+    pe._drag_end()
+    assert len(stack.steps) == n + 1
+    # goals
+    pe.goal.setCurrentText("Knob")
+    pe._reach("arm.R")
+    assert "Reached" in pe.report.text()
+    pe._look()
+    assert "head" in bob.props["pose"]
+    pe._mirror("R")
+    assert bob.props["pose"]["upper_arm.L"][0] == bob.props["pose"]["upper_arm.R"][0]

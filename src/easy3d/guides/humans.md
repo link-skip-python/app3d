@@ -54,3 +54,19 @@ Every human has five fingers per hand, with three joints each.
   sits at a hand without being held. Fix it with `human_hold` or `human_grip`, then look with
   `render_views` and `objects=[item]`.
 - The Hand Editor tab has the presets, a slider per finger, and Hold / Grip / Check buttons.
+
+## Posing by goals
+Give points, not angles. Euler angles per bone are easy to get wrong.
+- `human_pose_preset` sets a ready-made pose that fits any body: STAND, T_POSE, HANDS_UP,
+  HANDS_ON_HIPS, ARMS_CROSSED, WAVE, POINT, PHONE_CALL, THINKING, PROTECT_HEAD, CROUCH, SIT, KNEEL,
+  AIM_PISTOL. Bent-leg poses keep the feet on the floor, so the human moves down.
+- `human_reach` puts a hand (wrist) or foot (ankle) on a point. `limb` is arm.L, arm.R, leg.L or
+  leg.R, and you give a `target` object or a `point`. `pole` is the way the elbow or knee points.
+  It returns `short_by_m`, which is 0 when the hand or foot got there.
+- `human_look_at` turns the head and neck towards an object or point. Another human means their face.
+- `human_aim` points an arm at a target. Another human means their chest. If that hand holds a gun
+  (from `human_hold`), its barrel goes on the target. `support=true` brings the other hand onto the
+  gun. `miss_m` says how far off the aim is.
+- `human_pose_mirror` copies one side to the other.
+- Every one of these takes `keyframe`, the frame to key the changed bones at.
+- The Pose Editor tab has the pose library, sliders per bone, and the same goals.

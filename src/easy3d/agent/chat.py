@@ -34,7 +34,8 @@ SYSTEM_PROMPT = (
     "before saying a task is done. Keep replies short and plain: say what you made or changed, not how the "
     "tools work. Destructive tools ask the user in the app; if they decline, do not retry. To put something "
     "in a human's hand use human_hold (it fits the fingers to the object); never just move an object next to a "
-    "hand and assume it is held. If a tool result has a GRIP CHECK warning, fix it before going on."
+    "hand and assume it is held. If a tool result has a GRIP CHECK warning, fix it before going on. Pose humans by goal (human_pose_preset, "
+    "human_reach, human_look_at, human_aim) rather than by bone angles."
 )
 
 
