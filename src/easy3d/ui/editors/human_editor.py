@@ -34,9 +34,9 @@ class _SliderRow:
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setRange(int(lo * STEPS), int(hi * STEPS))
         self.slider.setToolTip(tip)
-        self.slider.setMinimumWidth(90)
+        self.slider.setMinimumWidth(64)
         self.value = QLabel("0")
-        self.value.setFixedWidth(40)
+        self.value.setFixedWidth(36)
         self.value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.value.setStyleSheet(f"color: {theme.TEXT_DIM};")
 
@@ -141,6 +141,7 @@ class HumanEditor(QWidget):
             box = QWidget()
             box.setLayout(col)
             grid.addWidget(box, 1)
+        grid.addWidget(self._face_column(), 1)
         scroll.setWidget(holder)
         split.addWidget(scroll)
 
@@ -199,7 +200,8 @@ class HumanEditor(QWidget):
         self.gallery_status.setStyleSheet(f"color: {theme.TEXT_DIM};")
         rl.addWidget(self.gallery_status)
         split.addWidget(right)
-        split.setSizes([620, 260, 330])
+        split.setSizes([900, 230, 300])
+        split.setStretchFactor(0, 3)
 
         self._live = QTimer(self)        # throttles live redraws while dragging
         self._live.setSingleShot(True)
@@ -216,6 +218,84 @@ class HumanEditor(QWidget):
         for topic in ("selection", "scene", "undo", "object"):
             events.subscribe(topic, lambda *_: self.sync())
         self._fill_gallery()
+        self.sync()
+
+    # -- the face ---------------------------------------------------------------------------------------
+    # slider -> the facial shapes it drives (left and right together)
+    FACE_SLIDERS = (("Smile", ("mouthSmileLeft", "mouthSmileRight")), ("Jaw open", ("jawOpen",)),
+                    ("Blink", ("eyeBlinkLeft", "eyeBlinkRight")), ("Brows up", ("browInnerUp", "browOuterUpLeft",
+                                                                                 "browOuterUpRight")),
+                    ("Frown", ("mouthFrownLeft", "mouthFrownRight")), ("Pucker", ("mouthPucker",)),
+                    ("Cheeks puff", ("cheekPuff",)), ("Sneer", ("noseSneerLeft", "noseSneerRight")))
+
+    def _face_column(self):
+        from ...humans import face
+        box = QWidget()
+        col = QGridLayout(box)
+        col.setHorizontalSpacing(6)
+        col.setVerticalSpacing(3)
+        hdr = QLabel("FACE")
+        hdr.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 10px; letter-spacing: 1px; padding-top: 4px;")
+        col.addWidget(hdr, 0, 0, 1, 3)
+        buttons = QGridLayout()
+        buttons.setSpacing(3)
+        names = [e for e in face.EXPRESSIONS if e != "tongue"]
+        for i, e in enumerate(names):
+            b = QPushButton(e.title())
+            b.setToolTip(f"Make the face {e} (a mix of the ARKit facial shapes)")
+            b.setStyleSheet("padding: 2px 4px;")
+            b.clicked.connect(lambda _=False, ex=e: self._expression(ex))
+            buttons.addWidget(b, i // 3, i % 3)
+        holder = QWidget()
+        holder.setLayout(buttons)
+        col.addWidget(holder, 1, 0, 1, 3)
+        self.face_rows = {}
+        for r, (label, shapes) in enumerate(self.FACE_SLIDERS, 2):
+            row = _SliderRow(label, label, 0.0, 1.0, "Facial shapes: " + ", ".join(shapes))
+            row.slider.valueChanged.connect(lambda _v, k=label: self._face_moved(k))
+            row.slider.sliderPressed.connect(self._face_drag_begin)
+            row.slider.sliderReleased.connect(lambda k=label: self._face_commit(k))
+            col.addWidget(row.label, r, 0)
+            col.addWidget(row.slider, r, 1)
+            col.addWidget(row.value, r, 2)
+            self.face_rows[label] = (row, shapes)
+        col.setRowStretch(len(self.FACE_SLIDERS) + 2, 1)
+        return box
+
+    def _expression(self, name):
+        obj = self.target()
+        if obj is None:
+            return
+        operators.call("human.face", object=obj.name, expression=name)
+        self.sync()
+
+    def _face_moved(self, label):
+        row, shapes = self.face_rows[label]
+        row.show(row.get())
+        obj = self.target()
+        if obj is None:
+            return
+        if row.slider.isSliderDown():   # live while dragging; the release makes the undo step
+            face = dict(obj.props.get("face") or {})
+            face.update({s: row.get() for s in shapes})
+            obj.props["face"] = {k: v for k, v in face.items() if v > 0}
+            events.emit("redraw")
+        else:
+            self._face_commit(label)
+
+    def _face_drag_begin(self):
+        obj = self.target()
+        self._face_start = dict(obj.props.get("face") or {}) if obj is not None else None
+
+    def _face_commit(self, label):
+        row, shapes = self.face_rows[label]
+        obj = self.target()
+        if obj is None:
+            return
+        start, self._face_start = getattr(self, "_face_start", None), None
+        if start is not None:   # back to before the drag: the operator call is the undo step
+            obj.props["face"] = start
+        operators.call("human.face", object=obj.name, values={s: row.get() for s in shapes})
         self.sync()
 
     # -- the human being edited -------------------------------------------------------------------------
@@ -249,6 +329,11 @@ class HumanEditor(QWidget):
             row.slider.setEnabled(obj is not None)
         for k, b in self.base_buttons.items():
             b.setChecked(obj is not None and obj.props.get("body") == "blank" and sh["base"] == k)
+        face = (obj.props.get("face") or {}) if obj is not None else {}
+        real = obj is not None and bool(obj.props.get("body"))
+        for row, shapes in self.face_rows.values():
+            row.set(sum(float(face.get(k, 0.0)) for k in shapes) / len(shapes))
+            row.slider.setEnabled(real)
         self.height.blockSignals(True)
         self.height.setValue(float(obj.props.get("height", 1.8)) * 100 if obj is not None else 180.0)
         self.height.setEnabled(obj is not None)

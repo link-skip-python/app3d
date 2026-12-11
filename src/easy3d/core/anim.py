@@ -10,7 +10,8 @@ it like any other prop)::
 
 Channel paths: ``location`` / ``rotation`` (Euler degrees) / ``scale`` (3 components each),
 ``visible`` (stepped), ``props.<key>`` for numbers or colour tuples (light power, camera lens...)
-and, on humans, ``pose.<bone>`` (the bone's Euler rotation, core/humanoid.py).
+and, on humans, ``pose.<bone>`` (the bone's Euler rotation, core/humanoid.py) and ``face.<shape>`` (a facial
+shape's weight, humans/face.py).
 A key's interpolation covers the segment to the next key: BEZIER (auto-clamped handles, never
 overshooting between keys), LINEAR, CONSTANT, or an easing: EASE_IN / EASE_OUT / EASE_IN_OUT
 (cubic), BACK (overshoots a little), BOUNCE and ELASTIC (settle at the next key). Before the first
@@ -50,6 +51,8 @@ def get_value(obj, path):
         return [1.0 if obj.visible else 0.0]
     if path.startswith("pose."):
         return list(_pose_value(obj, path[5:]))
+    if path.startswith("face."):
+        return [_face_value(obj, path[5:])]
     if path.startswith("props."):
         key = path[6:]
         if key not in obj.props:
@@ -58,8 +61,18 @@ def get_value(obj, path):
         if isinstance(v, bool) or not isinstance(v, (int, float, tuple, list, Vec3)):
             raise ValueError(f"{obj.name}.{key} is not a number or a colour; it cannot be animated")
         return [float(x) for x in v] if isinstance(v, (tuple, list, Vec3)) else [float(v)]
-    raise ValueError(f"Unknown channel {path!r}: location, rotation, scale, visible, props.<name> or "
-                     "pose.<bone> (humans)")
+    raise ValueError(f"Unknown channel {path!r}: location, rotation, scale, visible, props.<name>, "
+                     "pose.<bone> or face.<shape> (humans)")
+
+
+def _face_value(obj, shape):
+    """A human's facial shape weight (0..1, humans/face.py)."""
+    from . import humanoid
+    if obj.type != "HUMAN":
+        raise ValueError(f"{obj.name} is not a human; face.<shape> channels need one")
+    if humanoid.FACE_NAMES and shape not in humanoid.FACE_NAMES:
+        raise ValueError(f"Unknown facial shape {shape!r} (human.face_shapes lists them)")
+    return float((obj.props.get("face") or {}).get(shape, 0.0))
 
 
 def _pose_value(obj, bone):
@@ -83,6 +96,12 @@ def set_value(obj, path, values):
         pose = dict(obj.props.get("pose") or {})
         pose[bone] = [float(v) for v in values[:3]]
         obj.props["pose"] = pose
+    elif path.startswith("face."):
+        shape = path[5:]
+        _face_value(obj, shape)
+        face = dict(obj.props.get("face") or {})
+        face[shape] = max(0.0, min(1.0, float(values[0])))
+        obj.props["face"] = face
     elif path.startswith("props."):
         key = path[6:]
         old = obj.props.get(key)

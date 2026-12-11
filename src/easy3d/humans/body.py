@@ -35,6 +35,7 @@ class Body:
         self.sex = None        # "female" / "male" when known
         self.age = None        # "adult" / "child"
         self.version = 0       # bumped when reshaped (core/humanoid.py caches rigs per version)
+        self.source = name     # the avatar whose mesh this is (facial shapes, humans/face.py)
 
     @property
     def key(self):

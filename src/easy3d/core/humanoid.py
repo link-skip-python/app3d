@@ -60,6 +60,10 @@ INFLUENCES = 3
 # Functions (obj, part index, SkinPart, posed flat xyz, R, t) that change the skinned vertices in
 # place before they are shown (sim/muscle.py: jiggle and bulges).
 SKIN_HOOKS = []
+# Functions obj -> hashable: what else the hooks read (the shown mesh is re-skinned when it changes)
+SKIN_KEYS = []
+# Facial shape names a HUMAN's face.<name> channels may use (humans/face.py fills it)
+FACE_NAMES = []
 
 
 def _band(name):
@@ -278,6 +282,7 @@ class SkinPart:
         self.weights = weights
         self.correctives = None   # set by _correctives
         self.uvs = None           # per face corner UVs (a real body's)
+        self.source = None        # a real body's vertex index per vertex (facial shapes use it)
 
 
 def _correctives(r, sp):
@@ -377,7 +382,7 @@ def _body_parts(r, body, sc):
         look = materials.look(body, slot)
         if look is None:
             continue   # e.g. hair cards without their cut-out texture
-        remap, verts, bones, weights, faces, uvs = {}, [], [], [], [], []
+        remap, verts, bones, weights, faces, uvs, source = {}, [], [], [], [], [], []
         for fi, f in enumerate(body.faces):
             if body.face_slot[fi] != slot_index:
                 continue
@@ -387,6 +392,7 @@ def _body_parts(r, body, sc):
                 if j is None:
                     j = remap[v] = len(verts)
                     verts.append(sc(body.verts[v]))
+                    source.append(v)
                     bones += body.bones[INFLUENCES * v:INFLUENCES * v + INFLUENCES]
                     weights += body.weights[INFLUENCES * v:INFLUENCES * v + INFLUENCES]
                 nf.append(j)
@@ -397,6 +403,7 @@ def _body_parts(r, body, sc):
             continue
         sp = SkinPart(slot["name"], look, verts, faces, bones, weights, 75.0)
         sp.uvs = uvs if len(uvs) == len(faces) else None
+        sp.source = source
         sp.correctives = _correctives(r, sp)
         out.append(sp)
     return out
@@ -636,7 +643,8 @@ def display_parts(obj):
     jig = getattr(obj, "_jiggle", None)
     key = (tuple(round(c, 6) for c in _mats(R, t)),
            tuple(sorted((b, tuple(round(c, 6) for c in o)) for b, o in jig.items())) if jig else None,
-           repr(obj.simulations["muscle"].settings) if "muscle" in obj.simulations else None)
+           repr(obj.simulations["muscle"].settings) if "muscle" in obj.simulations else None,
+           tuple(fn(obj) for fn in SKIN_KEYS))
     cache = getattr(obj, "_human_parts", None)
     if cache is not None and cache[0] is r and cache[1] == key:
         return cache[2]

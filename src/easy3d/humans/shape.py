@@ -285,6 +285,7 @@ def build(shape):
     body.head = [H._add(H.mvec(mats[i], src.head[i]), trans[i]) for i in range(len(H.BONES))]
     body.tail = [H._add(H.mvec(mats[i], src.tail[i]), trans[i]) for i in range(len(H.BONES))]
     body.sex = src.sex
+    body.source = src.name
     body.age = src.age
     B._ground(body)
     if len(_built) > 12:

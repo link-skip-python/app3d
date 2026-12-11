@@ -475,6 +475,11 @@ def test_human_editor(ctx, win):
     assert any(b.isVisibleTo(he) for b in he.near_buttons)
     he.near_buttons[0].click()
     assert obj.props["shape"].get("average") == 1.0          # looks like a real avatar now
+    he._expression("smile")
+    assert obj.props["face"]["mouthSmileLeft"] == 1.0
+    assert he.face_rows["Smile"][0].get() == 1.0
+    he.face_rows["Jaw open"][0].slider.setValue(60)           # a click: one human.face call
+    assert obj.props["face"]["jawOpen"] == 0.6
     he.resize(1400, 320)
     he.show()
     QApplication.processEvents()

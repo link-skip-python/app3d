@@ -3,7 +3,7 @@
 from ..core import events, humanoid
 from ..core.operators import BOOL, INTEGER, STRING, VEC3, enum, operator, schema
 from ..sim.human_ops import HUMAN, human
-from . import rocketbox, shape as _shape  # noqa: F401  (registers the blank body)
+from . import face as _face, rocketbox, shape as _shape  # noqa: F401  (register the face hook, blank body)
 
 
 def _avatar(name):
@@ -204,3 +204,55 @@ def op_measure(ctx, object=None):
     group = "child" if body.age == "child" else body.sex
     avg = {k: v["mean"] for k, v in st["groups"][group]["measurements"].items()} if st and group in st["groups"] else {}
     return {"object": obj.name, "body": obj.props.get("body"), "measurements_cm": m, "rocketbox_average_cm": avg}
+
+
+# -- faces (humans/face.py) ------------------------------------------------------------------------------------
+@operator("human.face_shapes", "Facial Shapes",
+          "The facial shapes a human with a real body can make: the 52 ARKit blend shapes (browInnerUp, "
+          "eyeBlinkLeft, jawOpen, mouthSmileLeft...), 15 visemes for lip sync (viseme_aa, viseme_PP...) and "
+          "ready-made expressions (smile, laugh, surprise, angry, sad, blink, wink, kiss...).")
+def op_face_shapes(ctx):
+    return {"shapes": list(_face.NAMES), "expressions": {k: dict(v) for k, v in _face.EXPRESSIONS.items()}}
+
+
+@operator("human.face", "Facial Expression",
+          "Set a human's face (it needs a real body: human.wear or human.shape). expression: a ready-made one "
+          "(smile, laugh, surprise, angry, sad, disgust, fear, blink, wink, kiss, shout, tongue, neutral) at "
+          "amount (0..1, default 1); values: shape -> weight 0..1 (human.face_shapes lists them), on top. "
+          "replace: unlisted shapes go back to 0. keyframe: key the shapes set at that frame (face.<shape> "
+          "channels), so expressions animate.",
+          params=schema(object=HUMAN, expression=STRING, amount={"type": "number"},
+                        values={"type": "object", "additionalProperties": {"type": "number"}},
+                        replace=BOOL, keyframe={"type": "number"}))
+def op_face(ctx, object=None, expression=None, amount=1.0, values=None, replace=False, keyframe=None):
+    from ..core import anim
+    obj = human(ctx, object)
+    if humanoid.rig_of(obj).body is None:
+        raise ValueError(f"{obj.name} is the mannequin, which has no face: human.wear or human.shape first")
+    new = {} if replace or expression else dict(obj.props.get("face") or {})
+    changed = set()
+    if expression:
+        e = str(expression).lower()
+        if e not in _face.EXPRESSIONS:
+            raise ValueError(f"Unknown expression {expression!r}: {', '.join(_face.EXPRESSIONS)}")
+        if e != "neutral":
+            for k, v in _face.EXPRESSIONS[e].items():
+                new[k] = max(0.0, min(1.0, v * float(amount)))
+        changed |= set(_face.NAMES) if e == "neutral" or replace else set(_face.EXPRESSIONS[e])
+        changed |= set(obj.props.get("face") or {})
+    for k, v in (values or {}).items():
+        if k not in _face.NAMES:
+            raise ValueError(f"Unknown facial shape {k!r} (human.face_shapes lists them)")
+        new[k] = max(0.0, min(1.0, float(v)))
+        changed.add(k)
+    obj.props["face"] = {k: v for k, v in new.items() if v > 0}
+    if keyframe is not None:
+        for k in sorted(changed):
+            if k in _face.NAMES:
+                face = dict(obj.props["face"])
+                obj.props["face"] = dict(face, **{k: face.get(k, 0.0)})
+                anim.insert(obj, f"face.{k}", float(keyframe))
+        obj.props["face"] = {k: v for k, v in obj.props["face"].items() if v > 0}
+    events.emit("object")
+    events.emit("redraw")
+    return {"object": obj.name, "face": dict(obj.props["face"]), "has_shapes": _face.has_face(obj)}

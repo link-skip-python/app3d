@@ -185,3 +185,48 @@ def test_body_renders_through_the_path_tracer_items(ctx):
     except RuntimeError:   # no Vulkan device (CI): the parts are what matters
         return
     assert len(items) >= len(parts)
+
+
+def test_face_shapes_ship_for_the_bases():
+    from easy3d.humans import face
+    assert face.our_name("blendShape1.AK_25_JawOpen") == "jawOpen"
+    assert face.our_name("blendShape1.AA_VI_05_KK") == "viseme_kk"
+    assert face.our_name("blendShape1.SR_21_Jaw_Open") is None
+    for name in shape.BASES.values():
+        shapes = face.shapes_for(name)
+        assert set(shapes) == set(face.NAMES)
+        assert len(shapes["jawOpen"]) > 100
+
+
+def test_facial_expressions_move_the_face_and_animate(ctx):
+    from easy3d.core import anim
+    obj = operators.call("object.add", raise_errors=True, kind="HUMAN")
+    with pytest.raises(ValueError, match="mannequin"):
+        operators.call("human.face", raise_errors=True, expression="smile")
+    operators.call("human.shape", raise_errors=True, base="male")
+    rest = [[tuple(v) for v in p.mesh.verts] for p in H.display_parts(obj)]
+    res = operators.call("human.face", raise_errors=True, expression="surprise")
+    assert res["has_shapes"] and res["face"]["jawOpen"] == pytest.approx(0.4)
+    moved = [[tuple(v) for v in p.mesh.verts] for p in H.display_parts(obj)]
+    shift = max(math.dist(a, b) for pa, pb in zip(rest, moved) for a, b in zip(pa, pb))
+    assert 0.003 < shift < 0.05                                 # the jaw drops a few millimetres
+    # only the head region moves
+    head_z = H.rig_of(obj).head[H.INDEX["neck"]][2]
+    for pa, pb in zip(rest, moved):
+        for a, b in zip(pa, pb):
+            if math.dist(a, b) > 1e-6:
+                assert a[2] > head_z - 0.05
+    with pytest.raises(ValueError, match="Unknown expression"):
+        operators.call("human.face", raise_errors=True, expression="smirk")
+    # keyed: neutral at 1, smile at 11
+    operators.call("human.face", raise_errors=True, expression="neutral", keyframe=1)
+    operators.call("human.face", raise_errors=True, expression="smile", keyframe=11)
+    assert "face.mouthSmileLeft" in anim.curves(obj)
+    anim.evaluate(obj, 1)
+    assert (obj.props.get("face") or {}).get("mouthSmileLeft", 0.0) == pytest.approx(0.0)
+    anim.evaluate(obj, 11)
+    assert obj.props["face"]["mouthSmileLeft"] == pytest.approx(1.0)
+    anim.evaluate(obj, 6)
+    assert 0.2 < obj.props["face"]["mouthSmileLeft"] < 0.8
+    names = operators.call("human.face_shapes", raise_errors=True)
+    assert len(names["shapes"]) == 67 and "laugh" in names["expressions"]
