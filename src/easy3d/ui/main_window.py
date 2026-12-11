@@ -17,8 +17,8 @@ import os
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence
-from PySide6.QtWidgets import (QDockWidget, QHBoxLayout, QMainWindow, QMessageBox, QSplitter, QTabWidget, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import (QDockWidget, QFrame, QHBoxLayout, QMainWindow, QMessageBox, QScrollArea, QSplitter,
+                               QTabWidget, QVBoxLayout, QWidget)
 
 from .. import APP_NAME, __version__
 from ..core import autosave, crash, events, files, log, operators
@@ -47,6 +47,17 @@ from .status_bar import AppStatusBar
 from .viewport.header import ViewportHeader
 from .viewport.toolbar import ToolBar
 from .viewport.viewport import Viewport
+
+
+def _fit(editor):
+    """A bottom-area editor that scrolls sideways when the window is narrow, instead of
+    forcing its full width on the whole layout (which squeezed the Chat panel off screen)."""
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    area.setFrameShape(QFrame.Shape.NoFrame)
+    area.setWidget(editor)
+    area.editor = editor
+    return area
 
 
 class MainWindow(QMainWindow):
@@ -81,15 +92,15 @@ class MainWindow(QMainWindow):
         self.timeline = TimelineEditor(ctx)
         self.node_editor = NodeEditor(ctx)
         self.editor_tabs = {
-            "TIMELINE": self.bottom.addTab(self.timeline, "⏱  Timeline"),
-            "ASSETS": self.bottom.addTab(AssetBrowser(ctx), "❖  Assets"),
-            "HUMAN": self.bottom.addTab(HumanEditor(ctx), "☺  Human Editor"),
-            "GRAPH": self.bottom.addTab(GraphEditor(ctx), "∿  Graph Editor"),
-            "NODES": self.bottom.addTab(self.node_editor, "⬡  Node Editor"),
-            "UV": self.bottom.addTab(UVImageEditor(ctx), "▦  UV / Image"),
-            "SOUND": self.bottom.addTab(SoundEditor(ctx), "♪  Sound Maker"),
-            "SIMS": self.bottom.addTab(SimulationEditor(ctx), "≈  Simulations"),
-            "INFO": self.bottom.addTab(InfoLog(), "ⓘ  Info"),
+            "TIMELINE": self.bottom.addTab(_fit(self.timeline), "⏱  Timeline"),
+            "ASSETS": self.bottom.addTab(_fit(AssetBrowser(ctx)), "❖  Assets"),
+            "HUMAN": self.bottom.addTab(_fit(HumanEditor(ctx)), "☺  Human Editor"),
+            "GRAPH": self.bottom.addTab(_fit(GraphEditor(ctx)), "∿  Graph Editor"),
+            "NODES": self.bottom.addTab(_fit(self.node_editor), "⬡  Node Editor"),
+            "UV": self.bottom.addTab(_fit(UVImageEditor(ctx)), "▦  UV / Image"),
+            "SOUND": self.bottom.addTab(_fit(SoundEditor(ctx)), "♪  Sound Maker"),
+            "SIMS": self.bottom.addTab(_fit(SimulationEditor(ctx)), "≈  Simulations"),
+            "INFO": self.bottom.addTab(_fit(InfoLog()), "ⓘ  Info"),
         }
         events.subscribe("show_editor", self._show_editor)
 
@@ -126,7 +137,7 @@ class MainWindow(QMainWindow):
         self.chat_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable
                                    | QDockWidget.DockWidgetFeature.DockWidgetMovable
                                    | QDockWidget.DockWidgetFeature.DockWidgetFloatable)
-        self.chat_dock.setMinimumWidth(320)
+        self.chat_dock.setMinimumWidth(260)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.chat_dock)
         self.chat_dock.hide()
 
@@ -224,8 +235,12 @@ class MainWindow(QMainWindow):
         if toggle and self.chat_dock.isVisible() and not prompt:
             self.chat_dock.hide()
             return
+        first = not self.chat_dock.isVisible()
         self.chat_dock.show()
         self.chat_dock.raise_()
+        if first and not self.chat_dock.isFloating():
+            want = int(max(300, min(440, self.width() * 0.26)))
+            self.resizeDocks([self.chat_dock], [want], Qt.Orientation.Horizontal)
         self.chat.input.setFocus()
         if prompt:
             self.chat.send(prompt)

@@ -173,3 +173,14 @@ def test_ray_tracing_engine_renders_a_denoised_image_fast(ctx):
     from easy3d.render import denoise
     if denoise.available():
         assert "denoised" in res.message
+
+
+def test_old_files_with_the_old_default_open_with_ray_tracing():
+    from easy3d.core.files import _fresh_scene
+
+    old = _fresh_scene({"render": {"engine": "PATHTRACER", "samples": 128}})        # before rt_* existed
+    assert old.render.engine == "RAYTRACE"
+    chosen = _fresh_scene({"render": {"engine": "PATHTRACER", "rt_samples": 64}})   # picked on purpose
+    assert chosen.render.engine == "PATHTRACER"
+    raster = _fresh_scene({"render": {"engine": "RASTER"}})
+    assert raster.render.engine == "RASTER"

@@ -48,7 +48,7 @@ class CollapsiblePanel(QWidget):
         self.header.setChecked(expanded)
         self.header.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.header.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
-        self.header.setText(title)
+        self.header.setText(title.replace("&", "&&"))   # a single & would be read as a shortcut marker
         self.header.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.header.toggled.connect(self._toggle)
         lay.addWidget(self.header)

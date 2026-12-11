@@ -351,7 +351,7 @@ def test_graph_editor_drags_keys_and_undoes(ctx, win):
                        value=[0, 0, z], raise_errors=True)
     stack.checkpoint("keys")
     win.bottom.setCurrentIndex(win.editor_tabs["GRAPH"])
-    ed = win.bottom.currentWidget()
+    ed = win.bottom.currentWidget().editor
     assert isinstance(ed, GraphEditor)
     pump()
     view = ed.view

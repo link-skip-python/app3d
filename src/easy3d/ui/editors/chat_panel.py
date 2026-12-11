@@ -46,7 +46,7 @@ class _Bubble(QLabel):
         self.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse
                                      | Qt.TextInteractionFlag.LinksAccessibleByMouse)
         self.setOpenExternalLinks(True)
-        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)   # wrap, never widen
         if role == "user":
             self.setTextFormat(Qt.TextFormat.PlainText)
             self.setStyleSheet(f"background:{theme.WIDGET}; color:{theme.TEXT}; border-radius:9px; padding:7px 10px;")
@@ -68,6 +68,7 @@ class _ToolRow(QLabel):
         self.setTextFormat(Qt.TextFormat.RichText)
         self.setWordWrap(True)
         self.setStyleSheet(f"color:{theme.TEXT_DIM}; padding:1px 4px; font-size:11px;")
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
         self.setToolTip(f"{name}\n{json.dumps(args, indent=1)}" if args else name)
         self._render("…")
 
@@ -82,6 +83,24 @@ class _ToolRow(QLabel):
         self._render("✗" if error else "✓", "#ff8a80" if error else "#8fd18f")
         tip = self.toolTip() + "\n\n" + (text[:1500] if text else "")
         self.setToolTip(tip.strip())
+
+
+class _Suggestion(QLabel):
+    """A clickable example prompt that wraps on a narrow panel (a button would not)."""
+    clicked = Signal()
+
+    def __init__(self, text):
+        super().__init__(text)
+        self.setWordWrap(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+        self.setStyleSheet(f"QLabel {{ background:{theme.WIDGET}; color:{theme.TEXT}; border-radius:4px; "
+                           f"padding:5px 8px; }} QLabel:hover {{ background:{theme.WIDGET_HOVER}; }}")
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and self.rect().contains(e.position().toPoint()):
+            self.clicked.emit()
+        super().mouseReleaseEvent(e)
 
 
 class _Input(QPlainTextEdit):
@@ -169,8 +188,7 @@ class ChatPanel(QWidget):
         hint.setStyleSheet(f"color:{theme.TEXT_DIM};")
         wl.addWidget(hint)
         for s in SUGGESTIONS:
-            b = QPushButton(s)
-            b.setStyleSheet("text-align:left; padding:5px 8px;")
+            b = _Suggestion(s)
             b.clicked.connect(lambda _=False, t=s: self.send(t))
             wl.addWidget(b)
         self._add(self._welcome_box)

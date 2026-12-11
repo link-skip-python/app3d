@@ -100,6 +100,9 @@ def _fresh_scene(settings):
         for k, v in (settings.get(key) or {}).items():
             if hasattr(target, k):
                 setattr(target, k, tuple(v) if isinstance(v, list) and k == "color" else v)
+    saved_render = settings.get("render") or {}
+    if saved_render.get("engine") == "PATHTRACER" and "rt_samples" not in saved_render:
+        scene.render.engine = "RAYTRACE"   # saved before Ray Tracing existed: the old default becomes the new one
     for k, d in (settings.get("node_trees") or {}).items():
         scene.node_trees[k] = NodeTree.from_dict(d)
     scene.sound = dict(settings.get("sound") or {})
