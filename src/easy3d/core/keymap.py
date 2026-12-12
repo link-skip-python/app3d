@@ -13,6 +13,8 @@ NAVIGATION = [
     ("Shift + Middle / Right Mouse drag", "Pan view"),
     ("Ctrl + Middle Mouse drag", "Zoom view"),
     ("Mouse Wheel", "Zoom view"),
+    ("Right Mouse (hold) + W A S D", "Fly: forward / left / back / right (drag looks around)"),
+    ("Right Mouse (hold) + Q / E", "Fly down / up (Shift faster, wheel sets speed)"),
     ("Right Mouse click", "Context menu"),
     ("Left Mouse click", "Select (Shift = extend)"),
     ("Left Mouse drag", "Box select"),

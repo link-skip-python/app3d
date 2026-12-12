@@ -321,3 +321,14 @@ Thirty questions on what to add for AI agents. Build order starts with the ask-u
 - Effects: fog, smoke and fire (volumetric).
 - Destruction: fracture and explosions with physics.
 - Export: glTF/GLB, FBX, better USD.
+
+### A fast render engine for agents: the user's answers (2026-12-12)
+
+A third engine besides Vulkan RT and the path tracer.
+- Purpose: a fast realistic look plus analysis views for agents. No stylized looks (no toon, clay or pixel).
+- Quality: basic but correct (lit materials, hard shadows), on the GPU (OpenGL / Vulkan).
+- Materials: the same as the path tracer (colour, metal, roughness, textures, emission; glass shown see-through).
+- Analysis views: object ID colours, depth, normals and wireframe, object names labelled on the image.
+- Agents pick the engine for each render (an `engine` argument): fast while working, RT or PT for the final render.
+- Renders only; the viewport doesn't switch to it.
+- **Build first:** the analysis views.

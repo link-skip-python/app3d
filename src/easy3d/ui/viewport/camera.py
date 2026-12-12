@@ -64,6 +64,18 @@ class OrbitCamera:
         s = self.world_per_pixel(self.distance, viewport_h)
         self.target = self.target - r * (dx * s) + u * (dy * s)
 
+    def look(self, dx, dy):
+        """Turn the view in place (first-person look): the eye stays where it is."""
+        eye = self.eye()
+        self.orbit(dx, dy)
+        self.target = self.target + (eye - self.eye())
+
+    def fly(self, forward, right, up, dist):
+        """Move eye and target together: along the view direction, sideways, and world up."""
+        f, r, _ = self.basis()
+        self.target = self.target + (f * forward + r * right + UP * up) * dist
+        self.view_name = "User"
+
     def zoom(self, factor):
         self.distance = max(0.05, min(5000.0, self.distance * factor))
 

@@ -85,6 +85,7 @@ standing in for a GPU.
 | Hold **Right Mouse** + drag / **Middle Mouse** drag | Orbit |
 | Shift + Middle/Right drag | Pan |
 | Wheel, Ctrl + Middle drag | Zoom |
+| Hold **Right Mouse** + **W A S D**, Q / E | Fly through the scene (drag looks around; Shift faster, wheel sets speed) |
 | Left click / Shift+click / Left drag | Select / extend / box select |
 | Right click (no drag) | Context menu |
 | **G R S**, then **X Y Z** | Move / rotate / scale, constrained to an axis. LMB or Enter confirms, RMB or Esc cancels |

@@ -14,12 +14,13 @@ Left drag box select, Right click (no drag) context menu.
 """
 
 import math
+import time
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush, QColor, QCursor, QFont, QLinearGradient, QPainter, QPen, QPolygonF,
 )
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QApplication, QWidget
 
 from ...core import events, keymap, log, models, operators, undo
 from ...core.context import SHADING
@@ -42,6 +43,17 @@ NAV_RADIUS = 42
 
 def _key_value(k):
     return k.value if hasattr(k, "value") else int(k)
+
+
+# Fly navigation: hold the right mouse button and use WASD (Q down, E up), like a game editor.
+# key -> (forward, right, up)
+FLY_KEYS = {
+    _key_value(Qt.Key.Key_W): (1, 0, 0), _key_value(Qt.Key.Key_S): (-1, 0, 0),
+    _key_value(Qt.Key.Key_D): (0, 1, 0), _key_value(Qt.Key.Key_A): (0, -1, 0),
+    _key_value(Qt.Key.Key_E): (0, 0, 1), _key_value(Qt.Key.Key_Q): (0, 0, -1),
+}
+FLY_SPEED = 4.0          # metres per second at the default speed
+FLY_FAST = 3.0           # Shift multiplies the speed
 
 
 _SPECIAL_KEYS = {
@@ -126,6 +138,14 @@ class Viewport(QWidget):
         self._gizmo_handles = []    # (axis, [(QPointF, QPointF)])
         self._nav_hits = []         # (QPointF, view name)
         self.gpu = GpuRenderer()
+
+        self._fly_keys = set()      # WASDQE held while the right mouse button is down
+        self._fly_speed = FLY_SPEED
+        self._fly_used = False      # flew during this right-button hold: drag looks around
+        self._fly_last = 0.0
+        self._fly_timer = QTimer(self)
+        self._fly_timer.setInterval(16)
+        self._fly_timer.timeout.connect(self._fly_tick)
 
         for topic in ("scene", "selection", "transform", "mode", "shading", "frame",
                       "material", "redraw", "tool", "simulation"):
@@ -707,7 +727,9 @@ class Viewport(QWidget):
             self._moved = True
             if self._nav_pending:
                 self._nav = self._nav_pending
-        if self._nav == "orbit":
+        if self._nav == "orbit" and self._fly_used:
+            self.cam.look(dx, dy)
+        elif self._nav == "orbit":
             self.cam.orbit(dx, dy)
         elif self._nav == "pan":
             self.cam.pan(dx, dy, self.height())
@@ -756,12 +778,18 @@ class Viewport(QWidget):
                 self._click_select(pos, shift)
         elif btn == Qt.MouseButton.RightButton and self._button == Qt.MouseButton.RightButton and not self._moved:
             menus.build_context_menu(self, self.ctx).exec(e.globalPosition().toPoint())
+        if btn == Qt.MouseButton.RightButton:
+            self._fly_stop()
         self._press = self._last = self._button = self._nav = self._nav_pending = self._box = None
         self._stroke_logged = False
         self.update()
 
     def wheelEvent(self, e):
         steps = e.angleDelta().y() / 120.0
+        if self._button == Qt.MouseButton.RightButton and self._fly_used:
+            self._fly_speed = max(0.25, min(200.0, self._fly_speed * 1.25 ** steps))
+            events.emit("status", f"Fly speed {self._fly_speed:.1f} m/s")
+            return
         if self.ctx.prefs.invert_zoom:
             steps = -steps
         self.cam.zoom(0.87 ** steps)
@@ -1035,6 +1063,8 @@ class Viewport(QWidget):
     # Keyboard
     # =====================================================================
     def keyPressEvent(self, e):
+        if self._fly_key(e, True):
+            return
         if self.knife is not None:
             k = _key_value(e.key())
             if k in (_key_value(Qt.Key.Key_Return), _key_value(Qt.Key.Key_Enter), _key_value(Qt.Key.Key_Space)):
@@ -1062,6 +1092,64 @@ class Viewport(QWidget):
             self.run_action(action)
         else:
             super().keyPressEvent(e)
+
+    def keyReleaseEvent(self, e):
+        if not self._fly_key(e, False):
+            super().keyReleaseEvent(e)
+
+    def focusOutEvent(self, e):
+        self._fly_stop()
+        super().focusOutEvent(e)
+
+    # -- fly navigation (hold right mouse + WASD / Q / E) -------------------------
+    def _fly_key(self, e, down):
+        """Handle a WASDQE key while the right mouse button is held. True if it was used."""
+        key = _key_value(e.key())
+        if key not in FLY_KEYS or self.modal or self.knife is not None:
+            return False
+        if down and self._button != Qt.MouseButton.RightButton:
+            return False
+        if not down and key not in self._fly_keys:
+            return False
+        if e.isAutoRepeat():
+            return True
+        if down:
+            self._fly_keys.add(key)
+            self._fly_used = True
+            self._moved = True              # no context menu when the button comes up
+            if self._nav_pending:
+                self._nav = self._nav_pending
+            if not self._fly_timer.isActive():
+                self._fly_last = time.monotonic()
+                self._fly_timer.start()
+                events.emit("status", "Flying: WASD move, Q / E down / up, Shift faster, wheel sets speed")
+        else:
+            self._fly_keys.discard(key)
+        return True
+
+    def _fly_tick(self):
+        now = time.monotonic()
+        dt = min(0.1, now - self._fly_last)
+        self._fly_last = now
+        if not self._fly_keys:
+            return
+        f = r = u = 0
+        for key in self._fly_keys:
+            kf, kr, ku = FLY_KEYS[key]
+            f, r, u = f + kf, r + kr, u + ku
+        speed = self._fly_speed
+        if QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier:
+            speed *= FLY_FAST
+        self.cam.fly(f, r, u, speed * dt)
+        self.update()
+
+    def _fly_stop(self):
+        was = self._fly_used
+        self._fly_keys.clear()
+        self._fly_timer.stop()
+        self._fly_used = False
+        if was:
+            events.emit("status", "")
 
     def run_action(self, action):
         ctx, scene = self.ctx, self.ctx.scene

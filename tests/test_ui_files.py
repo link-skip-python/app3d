@@ -272,6 +272,45 @@ def test_sculpt_and_paint_strokes_in_the_viewport(ctx, win):
 
 
 
+def test_fly_with_right_mouse_and_wasd(ctx, win):
+    """Hold the right mouse button: W flies forward, drag looks around in place, A alone does not select all."""
+    from PySide6.QtGui import QKeyEvent, QMouseEvent
+    from PySide6.QtCore import QEvent
+    vp = win.viewport
+    vp.cam.set_view("FRONT")
+    c = QPointF(vp.rect().center())
+
+    def mouse(kind, btn):
+        QApplication.sendEvent(vp, QMouseEvent(kind, c, vp.mapToGlobal(c), btn,
+                                               btn if kind == QEvent.Type.MouseButtonPress else Qt.MouseButton.NoButton,
+                                               Qt.KeyboardModifier.NoModifier))
+
+    def key(kind, k):
+        QApplication.sendEvent(vp, QKeyEvent(kind, k, Qt.KeyboardModifier.NoModifier))
+
+    eye0 = vp.cam.eye()
+    fwd = vp.cam.basis()[0]
+    mouse(QEvent.Type.MouseButtonPress, Qt.MouseButton.RightButton)
+    key(QEvent.Type.KeyPress, Qt.Key.Key_W)
+    assert vp._fly_timer.isActive()
+    vp._fly_last -= 0.05
+    vp._fly_tick()
+    moved = vp.cam.eye() - eye0
+    assert moved.dot(fwd) > 0.1 and abs(moved.length() - moved.dot(fwd)) < 1e-6
+    key(QEvent.Type.KeyRelease, Qt.Key.Key_W)
+    eye1 = vp.cam.eye()
+    vp._nav = "orbit"
+    vp._last = c
+    QApplication.sendEvent(vp, QMouseEvent(QEvent.Type.MouseMove, QPointF(c.x() + 40, c.y()), vp.mapToGlobal(c),
+                                           Qt.MouseButton.NoButton, Qt.MouseButton.RightButton,
+                                           Qt.KeyboardModifier.NoModifier))
+    assert (vp.cam.eye() - eye1).length() < 1e-6          # looked around without moving
+    mouse(QEvent.Type.MouseButtonRelease, Qt.MouseButton.RightButton)
+    assert not vp._fly_timer.isActive() and not vp._fly_keys and not vp._fly_used
+    # without the right button WASD keeps its normal meaning
+    assert not vp._fly_key(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_A, Qt.KeyboardModifier.NoModifier), True)
+
+
 def test_widget_deleted_before_the_undo_checkpoint(ctx, win):
     """A click can rebuild the panel it was in (Bake in Physics), deleting the button before the
     deferred undo checkpoint runs; that used to raise 'Internal C++ object already deleted'."""
