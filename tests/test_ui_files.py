@@ -789,3 +789,28 @@ def test_scene_check_editor_places_one_object_on_another(ctx, win):
     crate = next(o for o in ctx.scene.objects if o.name == "Crate")
     assert abs(crate.location.z - 3.0) < 1e-3
     assert "on Table" in sc.put_report.text()
+
+
+def test_action_editor_lists_steps_and_animates(ctx, win):
+    ae = next(win.bottom.widget(i).editor for i in range(win.bottom.count())
+              if type(win.bottom.widget(i).editor).__name__ == "ActionEditor")
+    operators.call("object.add", kind="HUMAN", name="Bob")
+    operators.call("object.add", kind="CUBE", name="Box", location=[0, -4, 0.5])
+    events.emit("scene")
+    pump()
+    ae.who.setCurrentText("Bob")
+    ae.action.setCurrentIndex(ae.action.findData("walk_to"))
+    ae.what.setCurrentText("Box")
+    ae.add_step()
+    ae.action.setCurrentIndex(ae.action.findData("pose"))
+    ae.what.setCurrentText("WAVE")
+    ae.add_step()
+    ae.action.setCurrentIndex(ae.action.findData("wait"))
+    ae.add_step()
+    assert ae.list.count() == 3 and "Walk to Box" in ae.list.item(0).text()
+    ae.list.setCurrentRow(2)
+    ae._move(-1)
+    assert "Wait" in ae.list.item(1).text()
+    out = ae.animate()
+    assert out is not None and len(out["steps"]) == 3
+    assert "Animated Bob" in ae.report.text()

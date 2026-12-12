@@ -18,7 +18,7 @@ from PySide6.QtWidgets import QFrame, QLabel, QLineEdit, QListWidget, QListWidge
 from ..core import events, operators
 from . import theme
 
-EDITORS = {"TIMELINE": "Timeline", "ASSETS": "Asset Browser", "HUMAN": "Human Editor", "POSE": "Pose Editor", "HANDS": "Hand Editor", "SHOT": "Shot Editor", "CHECK": "Scene Check", "GRAPH": "Graph Editor", "NODES": "Node Editor",
+EDITORS = {"TIMELINE": "Timeline", "ASSETS": "Asset Browser", "HUMAN": "Human Editor", "POSE": "Pose Editor", "HANDS": "Hand Editor", "ACTIONS": "Action Editor", "SHOT": "Shot Editor", "CHECK": "Scene Check", "GRAPH": "Graph Editor", "NODES": "Node Editor",
            "UV": "UV / Image Editor", "SOUND": "Sound Maker", "SIMS": "Simulations", "INFO": "Info Log"}
 KIND_LABEL = {"command": "Command", "add": "Add", "preset": "Preset", "object": "Object", "editor": "Editor",
               "material": "Material", "hdri": "Sky", "help": "Help", "avatar": "Person"}

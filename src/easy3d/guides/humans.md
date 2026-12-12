@@ -87,3 +87,4 @@ human_act object="Bob" steps=[
   reach, so put a `walk_to` step first.
 - `release` leaves the object where the hand lets go. Reach it to a table first.
 - The result lists each step's frames. Look at a few of them with `render_views`.
+- The Action Editor tab builds the same list with dropdowns and an Animate button.
