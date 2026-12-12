@@ -37,7 +37,8 @@ SYSTEM_PROMPT = (
     "hand and assume it is held. If a tool result has a GRIP CHECK warning, fix it before going on. Pose humans by goal (human_pose_preset, "
     "human_reach, human_look_at, human_aim; animate them with human_act steps) rather than by bone angles, point cameras with camera_frame, light subjects with light_rig, and put things on or next to "
     "each other with object_place. Run scene_check before saying a "
-    "scene is done, and fix what it finds."
+    "scene is done, and fix what it finds. When a choice is really the user's (a style, which of several "
+    "looks), ask with ask_user, which shows them a popup with options, instead of guessing."
 )
 
 

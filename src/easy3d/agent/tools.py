@@ -133,6 +133,9 @@ def scene_json():
     }
 
 
+NOT_BUSY = {"ask_user"}
+
+
 class AgentTools:
     def __init__(self, window):
         self.window = window
@@ -174,6 +177,27 @@ class AgentTools:
                              "'needs' says what a preset works on: the active object, the camera, an HDRI.",
                              operators.schema(query=operators.STRING, category=operators.STRING),
                              self._list_presets),
+            "ask_user": ("Ask the user 1-4 multiple-choice questions in a popup in Easy3D and wait for the answers. "
+                         "Use it only when a decision is genuinely theirs (style, which of several looks, what "
+                         "to keep), not for things you can decide or check yourself. Each question: a "
+                         "'question', a short 'header' (max 12 characters), 2-4 'options' ({label, description, "
+                         "optional preview: text, or the path of an image you rendered}) and 'multiSelect'. An "
+                         "'Other' box for a typed answer is added automatically; do not add one. Put a "
+                         "recommended option first with '(Recommended)' at the end of its label. Returns "
+                         "{question: answer}; several picks are joined with ', '. The user may decline: then "
+                         "decide yourself.",
+                         {"type": "object", "required": ["questions"], "properties": {
+                             "questions": {"type": "array", "minItems": 1, "maxItems": 4, "items": {
+                                 "type": "object", "required": ["question", "options"], "properties": {
+                                     "question": {"type": "string"},
+                                     "header": {"type": "string", "maxLength": 12},
+                                     "multiSelect": {"type": "boolean"},
+                                     "options": {"type": "array", "minItems": 2, "maxItems": 4, "items": {
+                                         "type": "object", "required": ["label"], "properties": {
+                                             "label": {"type": "string"},
+                                             "description": {"type": "string"},
+                                             "preview": {"type": "string"}}}}}}}}},
+                         self._ask_user),
             "list_guides": ("List how-to guides for using Easy3D.", EMPTY_SCHEMA, self._list_guides),
             "read_guide": ("Read a guide by id (see list_guides). Start with 'getting_started'.",
                            operators.schema(["guide"], guide=operators.STRING), self._read_guide),
@@ -206,6 +230,8 @@ class AgentTools:
             except ParamsError as exc:
                 return text(str(exc), True)
             try:
+                if name in NOT_BUSY:   # waits for the user: the app stays fully usable meanwhile
+                    return self.extra[name][2](args)
                 with busy.task(name.replace("_", " ").capitalize()):
                     return self.extra[name][2](args)
             except Exception as exc:
@@ -253,6 +279,20 @@ class AgentTools:
     # -- extra tools --------------------------------------------------------------
     def _get_scene(self, _args):
         return text(json.dumps(scene_json(), indent=1))
+
+    def _ask_user(self, args):
+        from ..ui import ask_dialog
+        questions = args.get("questions")
+        try:
+            ask_dialog.check(questions)
+        except ValueError as exc:
+            return text(str(exc), True)
+        log.info(f"Agent ▸ asks you {len(questions)} question(s)")
+        answers = self.window.ask_user(questions)
+        if answers is None:
+            return text("The user chose 'Let the agent decide' and did not answer. Make the choice yourself "
+                        "(say which you picked) and carry on.")
+        return text(json.dumps({"answers": answers}, indent=1, ensure_ascii=False))
 
     def _grab(self):
         vp = self.window.viewport

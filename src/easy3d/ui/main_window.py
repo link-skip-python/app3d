@@ -290,6 +290,11 @@ class MainWindow(QMainWindow):
         if prompt:
             self.chat.send(prompt)
 
+    def ask_user(self, questions):
+        """An agent's ask_user popup: {question: answer}, or None when the user let it decide."""
+        from .ask_dialog import ask
+        return ask(questions, self)
+
     def confirm_agent_action(self, op, args):
         """Decision #48: destructive operators requested by an AI agent need the user's OK."""
         import json

@@ -27,6 +27,7 @@ Easy3D is a Blender-like 3D suite. You drive it through MCP tools. Each operator
 | Physics and VFX | `sim_add`, `sim_set` (see the settings returned by `sim_add`) |
 | Ready-made setups (~300) | `list_presets` (query="gold", category="Lighting"...), then `preset_apply` |
 | Point the camera | `camera_frame` with `subjects`, `shot` (WIDE, FULL, MEDIUM, CLOSE_UP...) and `angle` (FRONT, THREE_QUARTER, SIDE, HIGH, LOW, OVER_SHOULDER...): no coordinates needed |
+| Ask the user a question | `ask_user` with 1-4 `questions` (each: `question`, `header`, 2-4 `options` with `label`, `description`, optional `preview` text or image path, `multiSelect`): a popup in the app; returns the answers. Only for choices that are really theirs |
 | Light a subject | `light_rig` with `subjects` and `style` (THREE_POINT, REMBRANDT, BUTTERFLY, SPLIT, RIM, SOFT, HORROR, NEON): placed from the camera, sized to the subject; set the camera first |
 | Lights, camera lens, sky, render | `light_set`, `camera_set`, `world_set` (`world_hdri_search` for skies), `render_settings` |
 | Frame rate, render size | `render_settings` with `fps` (24 film, 30 or 60 smooth), `resolution_x` / `resolution_y`, or `quality` LOW / HIGH (the choice users see) |

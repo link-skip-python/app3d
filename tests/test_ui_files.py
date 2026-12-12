@@ -903,3 +903,54 @@ def test_action_editor_lists_steps_and_animates(ctx, win):
     out = ae.animate()
     assert out is not None and len(out["steps"]) == 3
     assert "Animated Bob" in ae.report.text()
+
+
+def test_agents_can_ask_the_user(ctx, win, monkeypatch, tmp_path):
+    """ask_user: a popup with the agent's questions; the answers (or 'let the agent decide') go back."""
+    from PySide6.QtGui import QImage
+
+    from easy3d.agent.tools import AgentTools
+    from easy3d.ui import ask_dialog
+
+    img = tmp_path / "look.png"
+    QImage(32, 32, QImage.Format.Format_RGB32).save(str(img))
+    qs = [{"question": "Which lighting?", "header": "Lighting",
+           "options": [{"label": "Warm (Recommended)", "description": "Sunset", "preview": str(img)},
+                       {"label": "Cold", "description": "Moonlight", "preview": "blue key light"}]},
+          {"question": "Add what?", "header": "Props", "multiSelect": True,
+           "options": [{"label": "Chair"}, {"label": "Lamp"}, {"label": "Rug"}]}]
+
+    dlg = ask_dialog.AskDialog(qs, win)
+    assert not dlg.submit.isEnabled()                       # every question needs an answer
+    first, second = dlg.items
+    assert first.preview.pixmap() is not None and not first.preview.pixmap().isNull()   # image preview
+    first.buttons[1].setChecked(True)
+    assert first.preview.text() == "blue key light"
+    second.buttons[0].setChecked(True)
+    second.buttons[2].setChecked(True)
+    second.other_btn.setChecked(True)
+    second.other.setText("a plant")
+    assert dlg.submit.isEnabled()
+    assert dlg.answers() == {"Which lighting?": "Cold", "Add what?": "Chair, Rug, a plant"}
+    dlg.deleteLater()
+
+    tools = AgentTools(win)
+    seen = []
+    monkeypatch.setattr(win, "ask_user", lambda q: seen.append(q) or {"Which lighting?": "Warm (Recommended)",
+                                                                      "Add what?": "Lamp"})
+    out = tools.call("ask_user", {"questions": qs})
+    assert not out["isError"] and '"Add what?": "Lamp"' in out["content"][0]["text"] and seen == [qs]
+    monkeypatch.setattr(win, "ask_user", lambda q: None)
+    out = tools.call("ask_user", {"questions": qs[:1]})
+    assert not out["isError"] and "decide" in out["content"][0]["text"]
+    bad = tools.call("ask_user", {"questions": [{"question": "Q?", "options": [{"label": "only one"}]}]})
+    assert bad["isError"]
+    bad = tools.call("ask_user", {"questions": [{"question": "Q?", "options": [{"label": "A"}, {"label": "A"}]}]})
+    assert bad["isError"] and "differ" in bad["content"][0]["text"]
+    assert any(t["name"] == "ask_user" for t in tools.list())
+    # the real popup: "Let the agent decide" gives None
+    monkeypatch.undo()
+    from PySide6.QtCore import QTimer
+    QTimer.singleShot(50, lambda: [w.reject() for w in QApplication.topLevelWidgets()
+                                   if isinstance(w, ask_dialog.AskDialog) and w.isVisible()])
+    assert win.ask_user(qs) is None

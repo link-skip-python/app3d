@@ -41,7 +41,8 @@ INSTRUCTIONS = (
     "Humans hold objects with human_hold (not by placing the object near the hand); a GRIP CHECK line in a "
     "result means a hand does not really hold something: fix it. Pose humans by goal: human_pose_preset, human_reach, "
     "human_look_at, human_aim. Place by relation with object_place, frame shots with camera_frame, light with "
-    "light_rig. Run scene_check before calling a scene done. "
+    "light_rig. Run scene_check before calling a scene done. When a choice is really the user's (a style, "
+    "which of several looks), ask with ask_user (a popup in the app) instead of guessing. "
     "Guides and the live scene are also available as resources (easy3d://guide/<id>, easy3d://scene)."
 )
 
