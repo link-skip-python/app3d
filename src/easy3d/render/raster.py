@@ -20,6 +20,9 @@ class RasterEngine(RenderEngine):
 
     def render(self, scene, view_matrix, proj_matrix, width, height):
         t0 = time.perf_counter()
+        result = self._render_vulkan(scene, view_matrix, proj_matrix, width, height, t0)
+        if result is not None:
+            return result
         if HAS_NATIVE:
             return self._render_native(scene, view_matrix, proj_matrix, width, height, t0)
         return self._render_fallback(scene, width, height, t0)
@@ -39,6 +42,41 @@ class RasterEngine(RenderEngine):
         img = core.RasterEngine().render(settings, core.Mat4(view.to_list()), core.Mat4(proj.to_list()), data)
         return RenderResult(img.width, img.height, bytes(img.rgba), self.label,
                             (time.perf_counter() - t0) * 1000, "C++ raster engine (stub output)", placeholder=True)
+
+    def _render_vulkan(self, scene, view, proj, width, height, t0):
+        """Any Vulkan 1.3 GPU (no ray tracing needed): the viewport's renderer in Rendered shading,
+        lit by the World and the scene's sun, 3x3 supersampled. None when there is no Vulkan device."""
+        from . import device, pathtracer
+        vp = device.get()
+        if vp is None:
+            return None
+        try:
+            items = [it[:3] + (i + 1, 0, it[5]) for i, it in enumerate(pathtracer.scene_items(scene, render=True))]
+            s = core.ViewportSettings()
+            s.show_grid = False
+            s.show_overlays = False
+            s.shading = 2
+            s.supersample = 3 if width * height <= 2_100_000 else 2
+            wc = [min(1.0, c + 0.12) for c in scene.world.color]
+            s.bg_top = core.Vec3(*[min(1.0, c * 1.3) for c in wc])
+            s.bg_bottom = core.Vec3(*wc)
+            lin = [c ** 2.2 * 1.6 for c in wc]
+            s.sky_zenith = core.Vec3(*lin)
+            s.sky_horizon = core.Vec3(*lin)
+            s.ground = core.Vec3(*[c * 0.5 for c in lin])
+            sun = next((o for o in scene.objects if o.visible and o.type == "LIGHT"
+                        and str(o.props.get("light_type", o.props.get("type", ""))).upper() == "SUN"), None)
+            if sun is not None:
+                m = sun.matrix_world().m
+                s.sun_dir = core.Vec3(m[2], m[6], m[10])     # towards the sun: the light's local +Z
+            with pathtracer._device_lock:
+                rgba = vp.render(width, height, list(view.m), list(proj.m), items, s)
+        except Exception as exc:   # noqa: BLE001 - fall back to the stub rather than fail the render
+            from ..core import log
+            log.warn(f"Raster render on the GPU failed ({exc}); using the fallback")
+            return None
+        return RenderResult(width, height, bytes(rgba), self.label, (time.perf_counter() - t0) * 1000,
+                            "GPU raster (no ray tracing needed)")
 
     def _render_fallback(self, scene, width, height, t0):
         # TODO(impl): real rasterization. Placeholder: vertical world-colour gradient.

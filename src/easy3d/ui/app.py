@@ -42,6 +42,8 @@ def run(argv) -> int:
     load_startup_scene(ctx)
     win = MainWindow(ctx)
     addons.load_all(win.addon_api)
+    from . import edition
+    edition.load(win)
 
     agent = AgentServer(AgentTools(win), win)
     agent.start()

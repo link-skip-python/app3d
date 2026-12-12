@@ -32,7 +32,7 @@ sys.path[:] = [p for p in sys.path if os.path.abspath(p or ".") != _HERE]
 
 INFO_FILE = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "Easy3D", "agent.json")
 GUIDE_DIR = os.path.join(SRC_DIR, "easy3d", "guides")
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 
 INSTRUCTIONS = (
     "Easy3D is a Blender-like 3D suite (Z up, metres, degrees). Every operator is a tool. "

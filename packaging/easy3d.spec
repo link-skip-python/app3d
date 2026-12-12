@@ -21,6 +21,11 @@ version_file = os.path.join(root, "build", "version_info.txt")
 
 hidden = (collect_submodules("easy3d") + ["easy3d._core"]
           + collect_submodules("mcp", filter=lambda n: not n.startswith("mcp.cli")))
+pathex = [src]
+edition = os.environ.get("EASY3D_EDITION")      # a private edition package (build.py --edition NAME)
+if edition:
+    pathex.append(os.path.join(root, "private", edition))
+    hidden += ["easy3d_edition", "easy3d_edition.tutorial", "easy3d_edition.panel", "winsound"]
 datas = [
     (os.path.join(src, "easy3d", "addons"), "easy3d/addons"),
     (os.path.join(src, "easy3d", "presets"), "easy3d/presets"),
@@ -50,9 +55,9 @@ if not cores:
     raise SystemExit("easy3d/_core*.pyd not found: build the C++ core first (pip install -e .)")
 binaries = [(cores[0], "easy3d")] + _pxr[1]
 
-app = Analysis([os.path.join(root, "packaging", "entry_app.py")], pathex=[src], datas=datas,
+app = Analysis([os.path.join(root, "packaging", "entry_app.py")], pathex=pathex, datas=datas,
                binaries=binaries, hiddenimports=hidden, excludes=excludes)
-tool = Analysis([os.path.join(root, "packaging", "entry_tool.py")], pathex=[src], datas=[],
+tool = Analysis([os.path.join(root, "packaging", "entry_tool.py")], pathex=pathex, datas=[],
                 hiddenimports=hidden, excludes=excludes)
 
 app_exe = EXE(PYZ(app.pure), app.scripts, [], exclude_binaries=True, name="Easy3D", icon=icon,

@@ -306,6 +306,7 @@ class SetupWindow(Backdrop):
         self.target = default_dir()
         self._drag = None
         self.version = self._payload_version()
+        self.edition = self._payload_version("edition.txt")
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(36, 14, 14, 30)
@@ -346,7 +347,10 @@ class SetupWindow(Backdrop):
         lay = QVBoxLayout(w)
         lay.setContentsMargins(0, 30, 0, 0)
         lay.setSpacing(6)
-        self._heading(lay, "Easy3D", f"Version {self.version}" if self.version else "")
+        sub = f"Version {self.version}" if self.version else ""
+        if self.edition:
+            sub = f"{self.edition}  ·  {sub}"
+        self._heading(lay, "Easy3D", sub)
         tag = QLabel("3D scenes, people, animation and rendering —\nfor you and for AI agents.")
         tag.setObjectName("tagline")
         lay.addSpacing(10)
@@ -432,10 +436,11 @@ class SetupWindow(Backdrop):
         return w
 
     # -- actions -------------------------------------------------------------------------------------
-    def _payload_version(self):
+    @staticmethod
+    def _payload_version(name="version.txt"):
         try:
             with zipfile.ZipFile(payload_path()) as z:
-                return z.read("version.txt").decode().strip()
+                return z.read(name).decode().strip()
         except (OSError, KeyError, zipfile.BadZipFile):
             return ""
 

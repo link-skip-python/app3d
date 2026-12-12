@@ -15,6 +15,7 @@ import os
 import shutil
 import subprocess
 import sys
+import json
 import zipfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -26,6 +27,9 @@ DIST = os.path.join(ROOT, "dist")
 APP_DIR = os.path.join(DIST, "Easy3D")
 PAYLOAD = os.path.join(BUILD, "payload.zip")
 SETUP = os.path.join(DIST, f"Easy3D-{__version__}-Setup.exe")
+EDITION = sys.argv[sys.argv.index("--edition") + 1] if "--edition" in sys.argv else None
+if EDITION:
+    SETUP = os.path.join(DIST, "editions", f"Easy3D-{__version__}-{EDITION.title()}-Setup.exe")
 
 
 def version_info():
@@ -68,6 +72,15 @@ def build_app():
         shutil.copy2(os.path.join(ROOT, rel), dst)
     with open(os.path.join(APP_DIR, "version.txt"), "w", encoding="utf-8") as f:
         f.write(__version__)
+    if EDITION:
+        with open(os.path.join(ROOT, "private", EDITION, "edition.json"), encoding="utf-8") as f:
+            cfg = json.load(f)          # {"title": ..., "avatars": [Rocketbox avatars it ships]}
+        title, avatars = cfg["title"], cfg.get("avatars", [])
+        for name in avatars:
+            shutil.copytree(os.path.join(ROOT, "assets", "humans", "rocketbox", name),
+                            os.path.join(APP_DIR, "assets", "humans", "rocketbox", name), dirs_exist_ok=True)
+        with open(os.path.join(APP_DIR, "edition.txt"), "w", encoding="utf-8") as f:
+            f.write(title)
     print(f"program folder: {APP_DIR} ({len(tracked)} asset files)")
 
 
@@ -97,6 +110,11 @@ def build_installer():
 
 
 def main():
+    if EDITION:
+        if not os.path.isfile(os.path.join(ROOT, "private", EDITION, "edition.json")):
+            sys.exit(f"Unknown edition {EDITION!r} (needs private/{EDITION}/edition.json + easy3d_edition/)")
+        os.environ["EASY3D_EDITION"] = EDITION
+        os.makedirs(os.path.dirname(SETUP), exist_ok=True)
     build_app()
     if "--app" in sys.argv:
         return

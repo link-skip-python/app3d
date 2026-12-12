@@ -11,5 +11,5 @@ Layout of the package:
     _core       (optional) compiled C++ module built from cpp/ via pybind11
 """
 
-__version__ = "2.0.0"
+__version__ = "2.0.1"
 APP_NAME = "Easy3D"
