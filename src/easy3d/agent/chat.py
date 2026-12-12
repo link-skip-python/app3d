@@ -35,7 +35,7 @@ SYSTEM_PROMPT = (
     "tools work. Destructive tools ask the user in the app; if they decline, do not retry. To put something "
     "in a human's hand use human_hold (it fits the fingers to the object); never just move an object next to a "
     "hand and assume it is held. If a tool result has a GRIP CHECK warning, fix it before going on. Pose humans by goal (human_pose_preset, "
-    "human_reach, human_look_at, human_aim) rather than by bone angles, point cameras with camera_frame, light subjects with light_rig, and put things on or next to "
+    "human_reach, human_look_at, human_aim; animate them with human_act steps) rather than by bone angles, point cameras with camera_frame, light subjects with light_rig, and put things on or next to "
     "each other with object_place. Run scene_check before saying a "
     "scene is done, and fix what it finds."
 )

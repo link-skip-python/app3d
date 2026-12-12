@@ -119,3 +119,24 @@ def op_pose_mirror(ctx, object=None, from_side="L", keyframe=None):
     _key(obj, _changed(before, pose), keyframe)
     events.emit("object")
     return {"object": obj.name, "pose": pose}
+
+
+@operator("human.act", "Act",
+          "Animate a person with a list of actions, keyed one after another from `start` (default: the current "
+          "frame). Each step is an object with one action: {\"walk_to\": object or [x,y,z], \"gait\": WALK/JOG/RUN/"
+          "SNEAK, \"speed\": m/s, \"stop\": m short}, {\"turn_to\": ...}, {\"pose\": WAVE/HANDS_UP/CROUCH/...}, "
+          "{\"reach\": target, \"limb\": \"arm.R\"}, {\"look_at\": target}, {\"aim\": target, \"support\": true}, "
+          "{\"pick_up\": object, \"side\": \"R\"} (reaches, grips, and the object goes with the hand from then on), "
+          "{\"release\": object}, {\"hand\": FIST/OPEN/POINT/...}, {\"wait\": frames}. Any step can have \"frames\" "
+          "(its length). Walking uses the walk cycle. Returns each step's frames; render_views at those frames to "
+          "check.",
+          params=schema(["steps"], object=HUMAN,
+                        steps={"type": "array", "items": {"type": "object"}, "minItems": 1, "maxItems": 200},
+                        start=described(NUMBER, "first frame (default: the current frame)")))
+def op_act(ctx, object=None, steps=None, start=None):
+    from ..core import actions
+    obj = human(ctx, object)
+    out = actions.act(ctx.scene, obj, steps, start)
+    events.emit("object")
+    events.emit("scene")
+    return out

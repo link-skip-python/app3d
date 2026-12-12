@@ -70,3 +70,20 @@ Give points, not angles. Euler angles per bone are easy to get wrong.
 - `human_pose_mirror` copies one side to the other.
 - Every one of these takes `keyframe`, the frame to key the changed bones at.
 - The Pose Editor tab has the pose library, sliders per bone, and the same goals.
+
+## Animating a person with actions
+`human_act` keys a list of steps one after another, so you don't key bones by hand:
+```
+human_act object="Bob" steps=[
+  {"walk_to": "Table"}, {"look_at": "Cup"}, {"pick_up": "Cup"},
+  {"turn_to": "Ann"}, {"pose": "WAVE"}, {"wait": 24}]
+```
+- The steps are `walk_to`, `turn_to`, `pose`, `reach`, `look_at`, `aim`, `pick_up`, `release`,
+  `hand` and `wait`. Any step can take `frames`, its length.
+- `walk_to` stops at the edge of an object and uses the walk cycle. `gait` is WALK, JOG, RUN or
+  SNEAK.
+- `pick_up` leans down if it has to, reaches, closes the fingers, and lifts the object. The object
+  stays where it lies until the hand gets there, then goes with the hand. The person must be within
+  reach, so put a `walk_to` step first.
+- `release` leaves the object where the hand lets go. Reach it to a table first.
+- The result lists each step's frames. Look at a few of them with `render_views`.

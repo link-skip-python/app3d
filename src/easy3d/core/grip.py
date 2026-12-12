@@ -431,11 +431,30 @@ def decompose(m):
     return Vec3(a[3], a[7], a[11]), Vec3(*H.matrix_euler(rot)), Vec3(*sc)
 
 
-def attach(human, item, side):
-    """Keep the object where it is relative to the hand from now on."""
+def attach(human, item, side, from_frame=None, rest=None):
+    """Keep the object where it is relative to the hand from now on. from_frame: it lies where it is
+    until that frame (a pick-up in an animation), and is in the hand from then on."""
     off = hand_matrix(human, side).inverted() @ item.matrix_world()
-    item.props["held_by"] = {"human": human.name, "side": side, "offset": [round(x, 7) for x in off.m]}
+    held = {"human": human.name, "side": side, "offset": [round(x, 7) for x in off.m]}
+    if from_frame is not None:
+        held["from_frame"] = float(from_frame)
+        held["rest"] = [round(x, 7) for x in (rest if rest is not None else item.matrix_world()).m]
+    item.props["held_by"] = held
     item._held_placed = _placed(item)
+
+
+def let_go_at(item, frame):
+    """An animated release: the object stays in the hand until `frame`, then stays where it was."""
+    h = item.props.get("held_by")
+    if not h:
+        raise ValueError(f"{item.name} is not held")
+    h = dict(h)
+    h["until_frame"] = float(frame)
+    item.props["held_by"] = h
+
+
+def _timed(h):
+    return "from_frame" in h or "until_frame" in h
 
 
 def release(item):
@@ -447,6 +466,12 @@ def _held_matrix(scene, item, frame=None):
     human = next((o for o in scene.objects if o.name == h.get("human") and o.type == "HUMAN"), None)
     if human is None or "offset" not in h:
         return None
+    if _timed(h):
+        f = float(frame if frame is not None else getattr(scene, "frame_current", 1))
+        if "from_frame" in h and f < h["from_frame"]:
+            return Mat4(h["rest"]) if "rest" in h else None
+        if "until_frame" in h and f >= h["until_frame"]:
+            frame = h["until_frame"]           # left where the hand let go
     return hand_matrix(human, h.get("side", "R"), frame) @ Mat4(h["offset"])
 
 
@@ -459,7 +484,7 @@ def follow(scene, item):
     place becomes its place in the hand instead."""
     h = item.props.get("held_by") or {}
     last = getattr(item, "_held_placed", None)
-    if last is not None and last != _placed(item) and not anim.is_animated(item):
+    if last is not None and last != _placed(item) and not anim.is_animated(item) and not _timed(h):
         human = next((o for o in scene.objects if o.name == h.get("human") and o.type == "HUMAN"), None)
         if human is not None:
             attach(human, item, h.get("side", "R"))
