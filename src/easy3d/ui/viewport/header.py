@@ -1,6 +1,6 @@
 """Viewport header: mode selector, menus, gizmo/overlay toggles, shading buttons."""
 
-from PySide6.QtWidgets import QButtonGroup, QComboBox, QMenu, QToolButton
+from PySide6.QtWidgets import QButtonGroup, QComboBox, QMenu, QSizePolicy, QToolButton
 
 from ...core import events, operators
 from ...core.context import MODES, SHADING
@@ -57,6 +57,10 @@ class ViewportHeader(EditorHeader):
 
         events.subscribe("mode", self._sync)
         events.subscribe("shading", self._sync)
+        # Never force the window wider: on a narrow window the header is clipped at the right
+        # instead (its buttons alone want ~800 px).
+        self.setMinimumWidth(240)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, self.sizePolicy().verticalPolicy())
 
     def _toggle(self, text, tip, checked, fn):
         b = QToolButton()

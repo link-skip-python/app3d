@@ -15,7 +15,7 @@
 
 import os
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (QDockWidget, QFrame, QHBoxLayout, QMainWindow, QMessageBox, QScrollArea, QSplitter,
                                QTabWidget, QVBoxLayout, QWidget)
@@ -137,6 +137,11 @@ class MainWindow(QMainWindow):
         self.bottom.setMinimumHeight(160)
         self._splitters = (left, right, main)
         self._sized = False
+        # The right column (Outliner + Properties) keeps the width the user gave it: only dragging
+        # the handle changes it. (Reported: after Alt+Tabbing, Properties suddenly stretched wide.)
+        self._right_width = None
+        main.splitterMoved.connect(lambda *_: self._remember_right_width())
+        main.installEventFilter(self)
         self.setCentralWidget(main)
 
         # -- chat with Claude (right dock, hidden until asked for) ------------------------------
@@ -215,6 +220,34 @@ class MainWindow(QMainWindow):
             main.setSizes([w - 400, 400])
             left.setSizes([int(h * 0.70), int(h * 0.30)])
             right.setSizes([int(h * 0.30), int(h * 0.70)])
+            self._right_width = 400
+        QTimer.singleShot(0, self._keep_right_width)
+
+    def _remember_right_width(self):
+        self._right_width = self._splitters[2].sizes()[1]
+
+    def eventFilter(self, obj, e):
+        if obj is self._splitters[2] and e.type() in (QEvent.Type.Resize, QEvent.Type.LayoutRequest):
+            QTimer.singleShot(0, self._keep_right_width)
+        return super().eventFilter(obj, e)
+
+    def _keep_right_width(self):
+        """Put the right column back to the user's width if something else changed it."""
+        main = self._splitters[2]
+        want = self._right_width
+        if want is None or self.isMinimized():
+            return
+        sizes = main.sizes()
+        if len(sizes) != 2 or abs(sizes[1] - want) <= 2:
+            return
+        total = sum(sizes)
+        left_min = max(200, main.widget(0).minimumSizeHint().width())
+        width = max(main.widget(1).minimumWidth(), min(want, total - left_min))
+        if abs(width - sizes[1]) <= 2:
+            return
+        if abs(sizes[1] - want) > 60:
+            log.info(f"Layout: the side panel was {sizes[1]} px wide (kept at {width}); window {self.width()} px")
+        main.setSizes([total - width, width])
 
     # =====================================================================
     # Operators that need the UI

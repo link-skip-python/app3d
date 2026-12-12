@@ -336,6 +336,31 @@ def test_long_jobs_show_progress_and_cancel(ctx, win, monkeypatch):
     assert ui.dialog is None and not ui.cancelled and not busy.active()
 
 
+def test_long_status_messages_do_not_widen_the_window(ctx, win):
+    """A long log line (an agent's tool call with its arguments) used to force the window wider."""
+    from easy3d.core import events, log
+    app = QApplication.instance()
+    w = win.width()
+    log.info("Agent ▸ Place Object " + "{\"object\": \"A rather long object name\", \"relation\": \"ON\"} " * 12)
+    events.emit("status", "Move  X 1.234 m  Y 5.678 m  Z 9.0 m " * 10)
+    for _ in range(5):
+        app.processEvents()
+    assert win.width() == w and win.minimumSizeHint().width() < 1200
+    assert win.statusBar().msg.text().startswith("Move")         # the full text is kept (tooltip)
+    events.emit("status", "")
+
+
+def test_side_panel_keeps_its_width(ctx, win):
+    """Only dragging the handle changes the right column; anything else is put back."""
+    left, right, main = win._splitters
+    total = sum(main.sizes())
+    main.setSizes([total - 380, 380])
+    win._remember_right_width()                   # as if the user dragged it there
+    main.setSizes([total - 520, 520])            # something else stretches it
+    win._keep_right_width()
+    assert abs(main.sizes()[1] - 380) <= 2, (main.sizes(), win._right_width, win.isMinimized(), main.isVisible(), win.windowState())
+
+
 def test_widget_deleted_before_the_undo_checkpoint(ctx, win):
     """A click can rebuild the panel it was in (Bake in Physics), deleting the button before the
     deferred undo checkpoint runs; that used to raise 'Internal C++ object already deleted'."""
