@@ -32,7 +32,7 @@ sys.path[:] = [p for p in sys.path if os.path.abspath(p or ".") != _HERE]
 
 INFO_FILE = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "Easy3D", "agent.json")
 GUIDE_DIR = os.path.join(SRC_DIR, "easy3d", "guides")
-VERSION = "0.1.0"
+VERSION = "2.0.0"
 
 INSTRUCTIONS = (
     "Easy3D is a Blender-like 3D suite (Z up, metres, degrees). Every operator is a tool. "
@@ -97,7 +97,12 @@ def launch():
     flags = 0
     if sys.platform == "win32":
         flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-    subprocess.Popen([sys.executable, "-m", "easy3d"], env=env, cwd=os.path.dirname(SRC_DIR),
+    if getattr(sys, "frozen", False):   # installed build: Easy3D.exe sits next to easy3d-mcp.exe
+        cwd = os.path.dirname(os.path.abspath(sys.executable))
+        cmd = [os.path.join(cwd, "Easy3D.exe")]
+    else:
+        cmd, cwd = [sys.executable, "-m", "easy3d"], os.path.dirname(SRC_DIR)
+    subprocess.Popen(cmd, env=env, cwd=cwd,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      creationflags=flags)
     deadline = time.time() + 45

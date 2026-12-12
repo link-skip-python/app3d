@@ -426,7 +426,9 @@ class AssetBrowser(QWidget):
         self._proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self._proc.readyReadStandardOutput.connect(self._thumb_output)
         self._proc.finished.connect(lambda *_: self.progress.setText(""))
-        self._proc.start(sys.executable, ["-m", "easy3d.presets.thumbnails"])
+        from ... import runtime
+        cmd = runtime.module_command("easy3d.presets.thumbnails")
+        self._proc.start(cmd[0], cmd[1:])
         from PySide6.QtWidgets import QApplication
         QApplication.instance().aboutToQuit.connect(self.stop_thumbnails)
         self.progress.setText(f"Rendering previews 0 / {self._todo}")

@@ -145,8 +145,11 @@ def find_claude():
 def write_mcp_config(python=None):
     """The MCP config the chat session loads: just Easy3D's bridge."""
     os.makedirs(STATE_DIR, exist_ok=True)
-    cfg = {"mcpServers": {SERVER: {"type": "stdio", "command": python or sys.executable,
-                                   "args": [os.path.join(HERE, "bridge.py")]}}}
+    from .. import runtime
+    cmd = runtime.bridge_command()
+    if python and not runtime.FROZEN:
+        cmd[0] = python
+    cfg = {"mcpServers": {SERVER: {"type": "stdio", "command": cmd[0], "args": cmd[1:]}}}
     with open(MCP_FILE, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=1)
     return MCP_FILE

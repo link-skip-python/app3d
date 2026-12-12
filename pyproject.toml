@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "easy3d"
-version = "0.0.1"
+version = "2.0.0"
 description = "A Blender-like 3D creation suite (skeleton with stubs)"
 readme = "README.md"
 requires-python = ">=3.10"
