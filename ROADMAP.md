@@ -282,3 +282,42 @@ auto-placed sim sounds · spatial audio + reverb zones.
 ### Phase 9: Ease of use
 Simple/Pro toggle · ~300 presets + guides · asset browser · top-bar search · interactive tutorial ·
 icon labels · hover hints.
+
+---
+
+## Agent features: the user's answers (2026-12-12)
+
+Thirty questions on what to add for AI agents. Build order starts with the ask-user popup.
+
+**How agents work**
+- Seeing: agents take screenshots or renders only when they ask (no automatic picture per step). Previews render fast and rough; full quality only at the end.
+- Undo: an agent may undo its own changes from this session without asking; never yours.
+- Asking: an `ask_user` tool that opens a popup in Easy3D like Claude Code's: 1–4 multiple-choice questions, an "Other" text box, optional picture previews per option. **Build first.**
+- Learning: guides, each with a full worked example.
+- Memory: agent notes saved per project, inside the scene file.
+- One agent per scene at a time.
+- When done, an agent delivers a written summary of what it did.
+- Scene Check must pass (no floating, overlap or bad grips) before an agent reports done.
+- Saved macros: an agent can save a named sequence of tool calls and reuse it (no Python scripts).
+- Timeline summary: a text list of what each object does over time.
+
+**People**
+- Poses: keep presets, reach, look at and aim (no free-text poses).
+- Two-person interactions: handshake and hug, carrying a person, fight and push (ragdoll reactions), conversation.
+- Actions: sit down and stand up, open doors and climb stairs, throw and catch, drive and ride.
+- Face: named expressions plus lip sync to audio.
+- Character library: saved characters (body, face, clothes) added by name.
+- Clothes: more pieces, cloth physics, hairstyles, accessories.
+- Damage: wound decals on skin and clothes, blood particles.
+
+**World**
+- Models: always built from shapes (no downloads by agents).
+- No whole-scene-from-a-sentence generator.
+- Camera: named moves (follow, orbit, dolly, crane).
+- Sound: the agent places each sound itself.
+- Vehicles: drivable rigs with wheels, steering and suspension.
+- Crowds: varied people, avoidance, groups.
+- Materials: a bigger named preset library.
+- Effects: fog, smoke and fire (volumetric).
+- Destruction: fracture and explosions with physics.
+- Export: glTF/GLB, FBX, better USD.
