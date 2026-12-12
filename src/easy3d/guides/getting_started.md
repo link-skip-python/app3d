@@ -21,6 +21,7 @@ Easy3D is a Blender-like 3D suite. You drive it through MCP tools. Each operator
 |---|---|
 | Add things | `object_add` (kind = CUBE, UV_SPHERE, CAMERA, LIGHT_AREA, GUN, TARGET, HUMAN, ...) |
 | Move / rotate / scale | `object_transform_set` |
+| Put one thing on / next to / under another | `object_place` with `relation` (ON, NEXT_TO, IN_FRONT_OF, BEHIND, LEFT_OF, RIGHT_OF, UNDER) and `reference`; it rests on real surfaces. Better than guessing coordinates |
 | Colour, roughness, metal | `material_set` |
 | Several materials on one mesh | `material_new` per material, then `material_assign` (faces + slot) |
 | Physics and VFX | `sim_add`, `sim_set` (see the settings returned by `sim_add`) |

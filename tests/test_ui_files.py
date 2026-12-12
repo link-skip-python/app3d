@@ -772,3 +772,20 @@ def test_shot_editor_lights_the_subject(ctx, win):
     se._light("REMBRANDT")
     assert {o.name for o in ctx.scene.objects if o.type == "LIGHT"} >= {"Key Light", "Bounce Light"}
     assert "Rembrandt" in se.report.text()
+
+
+def test_scene_check_editor_places_one_object_on_another(ctx, win):
+    sc = next(win.bottom.widget(i).editor for i in range(win.bottom.count())
+              if type(win.bottom.widget(i).editor).__name__ == "SceneCheckEditor")
+    operators.call("object.add", kind="CUBE", name="Table", location=[0, 0, 1])
+    operators.call("object.add", kind="CUBE", name="Crate", location=[5, 5, 5])
+    events.emit("scene")
+    pump()
+    sc.put_what.setCurrentText("Crate")
+    sc.put_ref.setCurrentText("Table")
+    sc.put_rel.setCurrentIndex(sc.put_rel.findData("ON"))
+    out = sc.place()
+    assert out["resting_on"] == "Table"
+    crate = next(o for o in ctx.scene.objects if o.name == "Crate")
+    assert abs(crate.location.z - 3.0) < 1e-3
+    assert "on Table" in sc.put_report.text()

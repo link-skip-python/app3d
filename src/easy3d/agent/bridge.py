@@ -40,7 +40,8 @@ INSTRUCTIONS = (
     "render_views, and the camera's shot with render_preview. Tools marked NOT IMPLEMENTED YET are placeholders. Destructive tools ask the user. "
     "Humans hold objects with human_hold (not by placing the object near the hand); a GRIP CHECK line in a "
     "result means a hand does not really hold something: fix it. Pose humans by goal: human_pose_preset, human_reach, "
-    "human_look_at, human_aim. Run scene_check before calling a scene done. "
+    "human_look_at, human_aim. Place by relation with object_place, frame shots with camera_frame, light with "
+    "light_rig. Run scene_check before calling a scene done. "
     "Guides and the live scene are also available as resources (easy3d://guide/<id>, easy3d://scene)."
 )
 

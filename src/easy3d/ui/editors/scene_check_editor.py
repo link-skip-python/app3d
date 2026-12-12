@@ -8,13 +8,15 @@ every change: it reads every surface in the scene).
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout,
                                QWidget)
 
-from ...core import log, operators, scene_check
+from ...core import events, log, operators, placing, scene_check
 from .. import theme
 from ..widgets import EditorHeader
 
+RELATION_LABELS = {"ON": "on", "NEXT_TO": "next to", "IN_FRONT_OF": "in front of", "BEHIND": "behind",
+                   "LEFT_OF": "left of", "RIGHT_OF": "right of", "UNDER": "under"}
 GOOD, BAD, WARN = "#5fbf6f", "#e0605a", "#e0a040"
 KIND_TEXT = {"FLOATING": ("Floating", WARN), "SUNK": ("Sunk in", WARN), "OVERLAP": ("Overlapping", BAD),
              "SIZE": ("Size", WARN), "CAMERA": ("Camera", BAD)}
@@ -55,11 +57,86 @@ class SceneCheckEditor(QWidget):
         self.rows.setSpacing(6)
         scroll.setWidget(self.body)
         lay.addWidget(scroll, 1)
+
+        # Put [object] [on] [reference]: placing by relation (object.place)
+        put = QFrame()
+        put.setStyleSheet(f"background: {theme.PANEL_ALT};")
+        row = QHBoxLayout(put)
+        row.setContentsMargins(10, 6, 10, 6)
+        row.addWidget(QLabel("Put"))
+        self.put_what = QComboBox()
+        self.put_what.setMinimumWidth(130)
+        self.put_what.setToolTip("The object to move")
+        row.addWidget(self.put_what)
+        self.put_rel = QComboBox()
+        for key, text in RELATION_LABELS.items():
+            self.put_rel.addItem(text, key)
+        self.put_rel.setToolTip("Where it goes: sides are the other object's own (its front is the way it faces)")
+        row.addWidget(self.put_rel)
+        self.put_ref = QComboBox()
+        self.put_ref.setMinimumWidth(130)
+        self.put_ref.setToolTip("The object it goes on, next to, under...")
+        row.addWidget(self.put_ref)
+        self.put_face = QCheckBox("facing it")
+        self.put_face.setToolTip("Also turn it to face the other object")
+        row.addWidget(self.put_face)
+        go = QPushButton("Place")
+        go.setToolTip("Move it there, resting on a real surface")
+        go.clicked.connect(self.place)
+        row.addWidget(go)
+        self.put_report = QLabel("")
+        self.put_report.setStyleSheet(f"color: {theme.TEXT_DIM};")
+        row.addWidget(self.put_report, 1)
+        lay.addWidget(put)
+
         self._show([], checked=False)
+        for topic in ("scene", "undo"):
+            events.subscribe(topic, lambda *_: self._sync_names())
+        self._sync_names()
 
     def showEvent(self, event):
         super().showEvent(event)
         self.run()
+
+    # -- placing -------------------------------------------------------------------------------------
+    def _sync_names(self):
+        try:
+            names = [o.name for o in self.ctx.scene.objects
+                     if o.type not in scene_check.SKIP_TYPES and not o.props.get("ground")]
+        except RuntimeError:
+            return
+        for combo in (self.put_what, self.put_ref):
+            if [combo.itemText(i) for i in range(combo.count())] == names:
+                continue
+            cur = combo.currentText()
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems(names)
+            if cur in names:
+                combo.setCurrentText(cur)
+            combo.blockSignals(False)
+        if self.put_ref.currentText() == self.put_what.currentText() and self.put_ref.count() > 1:
+            self.put_ref.setCurrentIndex(1 if self.put_what.currentIndex() == 0 else 0)
+
+    def place(self):
+        what, ref = self.put_what.currentText(), self.put_ref.currentText()
+        if not what or not ref:
+            self.put_report.setText("Add two objects first.")
+            return None
+        kw = dict(object=what, relation=self.put_rel.currentData(), reference=ref)
+        if self.put_face.isChecked():
+            kw["face"] = ref
+        try:
+            out = operators.call("object.place", raise_errors=True, **kw)
+        except ValueError as exc:
+            self.put_report.setText(str(exc))
+            return None
+        on = out.get("resting_on")
+        self.put_report.setText(f"{what} is {RELATION_LABELS[out['relation']]} {ref}"
+                                + (f", resting on {on}." if on and on != ref else "."))
+        if self.isVisible():
+            self.run()
+        return out
 
     # -- running -------------------------------------------------------------------------------------
     def run(self):
