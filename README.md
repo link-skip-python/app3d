@@ -23,7 +23,7 @@ Start Easy3D, then register its MCP bridge once:
 claude mcp add --scope user easy3d -- "%LOCALAPPDATA%\Programs\Easy3D\easy3d-mcp.exe"
 ```
 
-From source, use `claude mcp add --scope user easy3d -- <repo>\.venv\Scripts\python.exe <repo>\src\easy3dgentridge.py`.
+From source, use `claude mcp add --scope user easy3d -- <repo>\.venv\Scripts\python.exe <repo>\src\easy3d\agent\bridge.py`.
 In Claude Code, `/mcp` should then list **easy3d**. Agents should start with `read_guide('getting_started')`.
 Easy3D also has a built-in **Chat** panel that uses your Claude Code login.
 
