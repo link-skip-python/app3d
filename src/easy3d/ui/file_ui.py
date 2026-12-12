@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from ..core import autosave, crash, events, log, operators
+from ..core import autosave, busy, crash, events, log, operators
 from ..core.undo import stack
 
 
@@ -81,6 +81,9 @@ class UndoCheckpoints(QObject):
         return "Edit"
 
     def _flush(self):
+        if busy.active():   # e.g. the Bake click itself: checkpoint once the bake is over
+            self._timer.start(100)
+            return
         pending, self._pending = self._pending, None
         if pending is None:
             return

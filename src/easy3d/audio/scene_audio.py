@@ -21,6 +21,7 @@ import os
 import wave
 
 from ..core import anim
+from ..core import busy
 from ..core.native import core
 from . import synth
 
@@ -209,6 +210,7 @@ def build_mixer(scene, upto=None):
     times, pos, right = [], [], []
     if lis is not None:
         for f in range(int(scene.frame_start), int(scene.frame_end) + 1):
+            busy.tick("Mixing the soundtrack")
             m = anim.matrix_at(lis, f) if anim.moves(lis) else lis.matrix_world()
             times.append(_t(scene, f))
             pos += [m.m[3], m.m[7], m.m[11]]

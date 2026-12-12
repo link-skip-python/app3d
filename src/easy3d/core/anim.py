@@ -317,11 +317,13 @@ EVALUATORS = []
 
 
 def evaluate_scene(scene, frame):
-    for obj in scene.objects:
-        if is_animated(obj):
-            evaluate(obj, frame)
-    for ev in EVALUATORS:
-        ev.evaluate(scene, frame)
+    from . import busy
+    with busy.task(f"Simulating to frame {frame:g}"):
+        for obj in scene.objects:
+            if is_animated(obj):
+                evaluate(obj, frame)
+        for ev in EVALUATORS:
+            ev.evaluate(scene, frame)
 
 
 def scene_moves(scene):

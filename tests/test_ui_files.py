@@ -311,6 +311,31 @@ def test_fly_with_right_mouse_and_wasd(ctx, win):
     assert not vp._fly_key(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_A, Qt.KeyboardModifier.NoModifier), True)
 
 
+def test_long_jobs_show_progress_and_cancel(ctx, win, monkeypatch):
+    """A long job keeps the window alive: a progress window with Cancel, and playback waits."""
+    from easy3d.core import busy
+    from easy3d.ui import busy_ui
+    ui = win._busy_ui
+    monkeypatch.setattr(busy, "INTERVAL", 0.0)
+    monkeypatch.setattr(busy_ui, "SHOW_AFTER", 0.0)
+    timeline_frames = []
+    with pytest.raises(busy.Cancelled):
+        with busy.task("Bake Smoke"):
+            busy.tick("Smoke: frame 1 of 10", 0.1)
+            assert ui.dialog is not None and ui.dialog.isVisible()
+            assert "Smoke: frame 1" in ui.dialog.labelText() and ui.dialog.value() == 100
+            assert ui.dialog.isModal()
+            ctx.scene.frame_current = 3
+            from easy3d.ui.editors.timeline import TimelineEditor
+            for tl in win.findChildren(TimelineEditor):
+                tl._tick()                       # playback must not move the frame mid-job
+            timeline_frames.append(ctx.scene.frame_current)
+            ui.dialog.canceled.emit()
+            busy.tick("Smoke: frame 2 of 10", 0.2)
+    assert timeline_frames == [3]
+    assert ui.dialog is None and not ui.cancelled and not busy.active()
+
+
 def test_widget_deleted_before_the_undo_checkpoint(ctx, win):
     """A click can rebuild the panel it was in (Bake in Physics), deleting the button before the
     deferred undo checkpoint runs; that used to raise 'Internal C++ object already deleted'."""

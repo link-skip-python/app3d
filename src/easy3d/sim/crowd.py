@@ -24,6 +24,7 @@ import random
 import weakref
 
 from ..core import anim, gait, humanoid as H
+from ..core import busy
 from ..core.native import core
 from ..core.mathutils import Vec3
 from ..core.scene import Object
@@ -405,6 +406,7 @@ class _Run:
         f = max(0.0, float(frame) - self.start)
         need = int(math.ceil(f))
         while len(self.frames) <= need:
+            busy.tick(f"Crowd: frame {len(self.frames)} of {need}")
             self._step()
         lo = int(math.floor(f))
         a, b = self.frames[lo], self.frames[min(need, len(self.frames) - 1)]

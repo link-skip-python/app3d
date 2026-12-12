@@ -13,7 +13,7 @@ import inspect
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-from . import log
+from . import busy, log
 from .stub import not_implemented
 
 
@@ -131,10 +131,11 @@ def call(idname, raise_errors=False, **kwargs):
     from .undo import stack
 
     try:
-        if not op.undo:
-            return op.fn(ctx, **kwargs)
-        with stack.group(op.label):   # one undo step; nested operator calls fold into it
-            return op.fn(ctx, **kwargs)
+        with busy.task(op.label):
+            if not op.undo:
+                return op.fn(ctx, **kwargs)
+            with stack.group(op.label):   # one undo step; nested operator calls fold into it
+                return op.fn(ctx, **kwargs)
     except ValueError as exc:
         if raise_errors:
             raise

@@ -14,11 +14,11 @@ import json
 import os
 import secrets
 
-from PySide6.QtCore import QObject
+from PySide6.QtCore import QObject, QTimer
 from PySide6.QtNetwork import QHostAddress, QTcpServer
 
 from .. import APP_NAME, __version__
-from ..core import events, log
+from ..core import busy, events, log
 
 INFO_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "Easy3D")
 INFO_FILE = os.path.join(INFO_DIR, "agent.json")
@@ -72,6 +72,9 @@ class AgentServer(QObject):
         self._buffers[key] = self._buffers.get(key, b"") + bytes(sock.readAll())
         if key in self._busy:   # re-entered from a nested event loop (approval dialog)
             return
+        if busy.active():       # a bake / render is pumping events: answer when it is over
+            QTimer.singleShot(150, lambda s=sock: self._retry(s))
+            return
         self._busy.add(key)
         try:
             while b"\n" in self._buffers.get(key, b""):
@@ -80,6 +83,10 @@ class AgentServer(QObject):
                     self._reply(sock, self._handle(line, sock))
         finally:
             self._busy.discard(key)
+
+    def _retry(self, sock):
+        if id(sock) in self._buffers:   # still connected
+            self._on_ready(sock)
 
     def _reply(self, sock, response):
         sock.write(json.dumps(response).encode("utf-8") + b"\n")

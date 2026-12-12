@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QDoubleSpinBox, 
                                QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem, QPushButton, QScrollArea,
                                QSlider, QSplitter, QVBoxLayout, QWidget)
 
-from ...core import events, log, operators
+from ...core import busy, events, log, operators
 from .. import theme
 from ..widgets import EditorHeader
 
@@ -364,6 +364,9 @@ class HumanEditor(QWidget):
 
     def _apply_live(self):
         """While dragging: reshape the human directly (no undo step yet)."""
+        if busy.active():
+            self._live.start()
+            return
         from ...humans import shape
         obj = self.target()
         if obj is None or self._drag_start is None:
@@ -445,6 +448,9 @@ class HumanEditor(QWidget):
 
     # -- measurements -----------------------------------------------------------------------------------
     def _update_info(self):
+        if busy.active():
+            self._info.start()
+            return
         from ...humans import measure, ops as hops, shape
         obj = self.target()
         if obj is None:
@@ -588,6 +594,8 @@ class HumanEditor(QWidget):
         threading.Thread(target=run, daemon=True).start()
 
     def _run_jobs(self):
+        if busy.active():
+            return
         while True:
             try:
                 job = self._jobs.get_nowait()

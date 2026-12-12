@@ -13,7 +13,7 @@ from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt
 from PySide6.QtGui import QImage
 
 from .. import presets
-from ..core import events, log, operators
+from ..core import busy, events, log, operators
 from ..core.params import ParamsError, validate
 from ..core.context import ctx
 from ..core.mathutils import Vec3
@@ -206,7 +206,8 @@ class AgentTools:
             except ParamsError as exc:
                 return text(str(exc), True)
             try:
-                return self.extra[name][2](args)
+                with busy.task(name.replace("_", " ").capitalize()):
+                    return self.extra[name][2](args)
             except Exception as exc:
                 return text(f"{type(exc).__name__}: {exc}", True)
         op = next((o for o in operators.all_operators() if tool_name(o.idname) == name), None)

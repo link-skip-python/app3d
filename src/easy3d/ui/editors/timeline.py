@@ -4,7 +4,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QLabel, QToolButton, QVBoxLayout, QWidget
 
-from ...core import events, operators
+from ...core import busy, events, operators
 from .. import theme
 from ..widgets import EditorHeader, IntField
 
@@ -213,6 +213,8 @@ class TimelineEditor(QWidget):
             log.warn(f"Sound: {exc}")
 
     def _tick(self):
+        if busy.active():   # a bake / render is pumping events: don't change the frame under it
+            return
         s = self.ctx.scene
         nxt = s.frame_current + 1
         if nxt > s.frame_end:

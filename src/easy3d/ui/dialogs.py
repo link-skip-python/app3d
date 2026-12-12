@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import APP_NAME, __version__, addons
-from ..core import events, keymap, log, operators
+from ..core import busy, events, keymap, log, operators
 from ..core.undo import stack as undo_stack
 from ..core.native import describe as native_describe
 from ..core.stub import not_implemented
@@ -78,6 +78,8 @@ class RenderWindow(QDialog):
         self.info.setText(text)
 
     def _tick(self):
+        if busy.active():   # another job is pumping events: wait for it
+            return
         job = self.job
         if job.error is not None and job.done and self.timer.isActive():
             log.error(f"Render failed: {job.error}")
@@ -208,6 +210,8 @@ class AnimationRenderWindow(QDialog):
         self.index += 1
 
     def _tick(self):
+        if busy.active():   # another job is pumping events: wait for it
+            return
         try:
             if self.job is None:
                 if self.index >= len(self.frames):

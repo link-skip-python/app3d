@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (QDockWidget, QFrame, QHBoxLayout, QMainWindow, QM
                                QTabWidget, QVBoxLayout, QWidget)
 
 from .. import APP_NAME, __version__
-from ..core import autosave, crash, events, files, log, operators
+from ..core import autosave, busy, crash, events, files, log, operators
 from ..core.undo import stack as undo_stack
 from ..core.native import describe as native_describe
 from ..core.startup import load_startup_scene
@@ -166,6 +166,8 @@ class MainWindow(QMainWindow):
         events.subscribe("undo", lambda *_: self._update_title())
         self._autosave = QTimer(self)
         self._autosave.timeout.connect(self._autosave_tick)
+        from .busy_ui import BusyUI
+        self._busy_ui = BusyUI(self)   # bakes and renders keep the window alive, with Cancel
         events.subscribe("prefs", lambda *_: self._restart_autosave())
         self._restart_autosave()
         self._update_title()
@@ -184,7 +186,7 @@ class MainWindow(QMainWindow):
             self._autosave.stop()
 
     def _autosave_tick(self):
-        if self.viewport.modal is None:
+        if self.viewport.modal is None and not busy.active():
             autosave.tick(self.ctx)
 
     def startup_checks(self):

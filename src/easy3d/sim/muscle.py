@@ -16,6 +16,7 @@ import math
 import weakref
 
 from ..core import anim, humanoid as H
+from ..core import busy
 from .base import Simulation, register
 
 
@@ -179,6 +180,7 @@ def offsets(obj, scene, frame):
     sub = 4
     h = dt / sub
     while f < frame:
+        busy.tick(f"Muscles: frame {f + 1} of {frame}")
         acc = {b: tuple((pts[f + 1][b][k] - 2 * pts[f][b][k] + pts[f - 1][b][k]) / (dt * dt) for k in range(3))
                for b in reg.bones}
         if f == scene.frame_start:   # no motion before the first frame

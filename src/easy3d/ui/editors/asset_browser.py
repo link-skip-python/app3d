@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QLabel, QLineEdit, QListView, 
                                QListWidgetItem, QPushButton, QSplitter, QStyle, QStyledItemDelegate, QVBoxLayout,
                                QWidget)
 
-from ...core import events, log
+from ...core import busy, events, log
 from .. import theme
 from ..widgets import EditorHeader
 
@@ -357,12 +357,12 @@ class AssetBrowser(QWidget):
         timer = QTimer(self)
 
         def poll():
-            if not state.get("done"):
+            if not state.get("done") or busy.active():
                 return
             timer.stop()
             timer.deleteLater()
             if state.get("error"):
-                log.warning(f"Asset Browser: {a.name}: {state['error']}")
+                log.warn(f"Asset Browser: {a.name}: {state['error']}")
                 return
             operators.call("human.avatar_add", name=a.id, textures=False)
             self.applied.emit(a.id)

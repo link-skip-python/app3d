@@ -16,6 +16,7 @@ import math
 import weakref
 
 from ..core import anim, events, log
+from ..core import busy
 from ..core.mathutils import Vec3
 from ..core.scene import Mesh
 
@@ -347,7 +348,9 @@ class RigidWorld:
         dt = scale / fps                       # physics seconds per frame (slow motion below 1)
         substeps = max(1, round(120 / fps))   # ~120 collision steps per second of animation
         sub = dt / substeps
+        first = self.last
         while self.last < frame:
+            busy.tick(f"Physics: frame {self.last + 1} of {frame}", (self.last - first) / max(1, frame - first))
             nxt = self.last + 1
             for i in self.kinematic:   # animated passive bodies follow their keys
                 loc, rot = _keyed(self.order[i], nxt)

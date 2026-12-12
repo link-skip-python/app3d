@@ -19,6 +19,7 @@ import weakref
 import zlib
 
 from ..core import anim, log
+from ..core import busy
 from ..core.mathutils import Vec3
 from ..core.scene import Mesh
 from .cloth import keyed_matrix
@@ -188,7 +189,9 @@ class GasDomain:
         st = d.simulations["fluid_domain"].settings
         fps = max(1, int(scene.fps))
         dt = float(getattr(scene, "time_scale", 1.0)) * float(st.get("time_scale", 1.0)) / fps
+        first = self.last
         while self.last < frame:
+            busy.tick(f"Smoke: frame {self.last + 1} of {frame}", (self.last - first) / max(1, frame - first))
             nxt = self.last + 1
             self._sources(scene, nxt)
             self.sim.step(dt)

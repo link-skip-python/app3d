@@ -21,6 +21,7 @@ import threading
 import time
 
 from ..core import log, matslots, models, modifiers
+from ..core import busy
 from ..core.mathutils import Mat4, Vec3
 from ..core.native import core
 from ..core.scene import Mesh
@@ -567,6 +568,7 @@ class PathTracerEngine(RenderEngine):
         job = self.start(scene, view_matrix, proj_matrix, width, height, aperture, focus)
         try:
             while not job.done:
+                busy.tick(f"{job.samples} / {job.target} samples", job.progress)
                 job.step()
         finally:
             job.finish()

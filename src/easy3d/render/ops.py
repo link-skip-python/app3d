@@ -6,6 +6,7 @@ import re
 import time
 
 from ..core import log
+from ..core import busy
 from ..core.mathutils import Mat4, Vec3
 from ..core.operators import INTEGER, STRING, described, enum, operator, schema
 from . import output, pathtracer
@@ -126,6 +127,7 @@ def render_animation(ctx, filepath=None, file_format=None, frame_start=None, fra
     started = time.perf_counter()
     try:
         for n, (f, path) in enumerate(zip(frames, paths)):
+            busy.tick(f"Frame {f} ({n + 1} of {len(frames)})", n / len(frames))
             scene.set_frame(f)
             result, engine, w, h = _render(scene, width, height, samples, denoise)
             output.save(result, path, file_format)
@@ -172,6 +174,7 @@ def render_video(ctx, filepath, frame_start=None, frame_end=None, samples=None, 
     writer = video.open_writer(path, w, h, scene.fps, audio, rate, quality)
     try:
         for n, f in enumerate(range(first, last + 1)):
+            busy.tick(f"Frame {f} ({n + 1} of {last - first + 1})", n / (last - first + 1))
             scene.set_frame(f)
             result, _, rw, rh = _render(scene, w, h, samples, denoise)
             video.add_frame(writer, result.rgba, rw, rh, quality)
