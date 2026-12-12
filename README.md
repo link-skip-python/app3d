@@ -1,10 +1,52 @@
-# Easy3D
+# Easy3D 2.0
 
-A Blender-like 3D creation suite: **Python (PySide6) UI** with a **C++ core** (pybind11) for math,
-rendering and simulation. This is the skeleton: the whole interface and data model exist, and
-features that still need implementing are stubs.
+A Blender-like 3D suite for people **and AI agents**: a Python (PySide6) UI on a C++ core (Vulkan
+viewport, ray-traced rendering, physics). Agents such as Claude Code drive every feature through MCP:
+they can build scenes, pose and animate people, frame shots, light them, check the scene and render.
 
-## Run it
+## Install (Windows 10/11, 64-bit)
+
+1. Download **`Easy3D-2.0.0-Setup.exe`** from the [latest release](https://github.com/link-skip-python/app3d/releases/latest).
+2. Run it and click **Install**. Easy3D installs for your user only (no admin rights needed), in
+   `%LOCALAPPDATA%\Programs\Easy3D`, and adds Start Menu and desktop shortcuts.
+3. To uninstall: Settings ▸ Apps ▸ Easy3D ▸ Uninstall. Your saved scenes are kept.
+
+The GPU viewport needs Vulkan 1.3. Ray-traced rendering needs a GPU with ray queries (NVIDIA RTX,
+AMD RX 6000+, Intel Arc). Other GPUs fall back to the raster engine. The big optional asset libraries
+(HDRIs, materials, models, mocap) are not in the installer yet.
+
+### Connect an AI agent (Claude Code)
+
+Start Easy3D, then register its MCP bridge once:
+
+```bat
+claude mcp add --scope user easy3d -- "%LOCALAPPDATA%\Programs\Easy3D\easy3d-mcp.exe"
+```
+
+From source, use `claude mcp add --scope user easy3d -- <repo>\.venv\Scripts\python.exe <repo>\src\easy3dgentridge.py`.
+In Claude Code, `/mcp` should then list **easy3d**. Agents should start with `read_guide('getting_started')`.
+Easy3D also has a built-in **Chat** panel that uses your Claude Code login.
+
+### New in 2.0
+
+- **Installer** with its own setup window, and a new app icon.
+- **Agents can ask you questions** (`ask_user`): a popup with options, like a multiple-choice form.
+- **No more freezes**: bakes and renders keep the window alive and show progress with **Cancel**.
+- **Fly the camera**: hold the **right mouse button** and use **W A S D** (Q / E down and up, Shift
+  faster, wheel sets the speed).
+- **Agent tools and editors**:
+  - **Action Editor** / `human_act`: animate a person by listing steps (walk to, pick up, aim…).
+  - **Shot Editor** / `camera_frame`: frame a shot by type and angle.
+  - **Lighting**: `light_rig` lights a subject in a named style (three-point, Rembrandt, neon…).
+  - **Placement**: `object_place` puts objects on, next to or under each other.
+  - **Scene Check**: finds floating, sunk and overlapping objects.
+  - **Pose Editor**: posing by goal (presets, reach, look at, aim).
+- **Fixes**:
+  - The window no longer stretches wide while an agent works.
+  - Damaged files are reported instead of crashing the app.
+  - Hangs fixed in two agent tools (huge orbit and ballistics values).
+
+## Run from source (developers)
 
 ```bat
 python -m venv .venv
@@ -71,12 +113,18 @@ cmake --build build-tests && ctest --test-dir build-tests --output-on-failure
 GitHub Actions runs both on Windows for every push (`.github/workflows/ci.yml`), with Mesa's lavapipe
 standing in for a GPU.
 
-### One .exe
+### Build the installer
+
+Needs the C++ core built first (`pip install -e .`):
 
 ```bat
 .venv\Scripts\pip install -e .[package]
-.venv\Scripts\pyinstaller packaging\easy3d.spec
+.venv\Scripts\python packaginguild.py
 ```
+
+This builds `dist\Easy3D\` (`Easy3D.exe` and `easy3d-mcp.exe`) and then
+`dist\Easy3D-<version>-Setup.exe` (the setup window in `packaging/installer/`, with the program
+files appended). Add `--app` to build only the program folder.
 
 ## Controls (Blender-like, left-click select)
 
