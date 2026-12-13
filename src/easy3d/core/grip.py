@@ -412,9 +412,10 @@ def grip(human, item, side, fingers=None, tightness=0.0):
 
 # -- holding (the object follows the hand) ----------------------------------------------------------------
 def hand_matrix(human, side, frame=None):
-    """World matrix of the hand bone (rest space -> world) now or at a frame."""
+    """World matrix of the hand bone (rest space -> world) now or at a frame. side: L / R, or any
+    bone's name ('head', 'pelvis'...) for things worn on the body (ears, a tail, a hat)."""
     R, t = H.bone_transforms(human, frame)
-    b = H.INDEX[f"hand.{side}"]
+    b = H.INDEX[side] if side in H.INDEX else H.INDEX[f"hand.{side}"]
     m, v = R[b], t[b]
     local = Mat4([m[0][0], m[0][1], m[0][2], v[0], m[1][0], m[1][1], m[1][2], v[1],
                   m[2][0], m[2][1], m[2][2], v[2], 0, 0, 0, 1])
@@ -659,7 +660,7 @@ def held_candidates(scene):
         held = item.props.get("held_by")
         if held:
             h = next((o for o in humans if o.name == held.get("human")), None)
-            if h is not None:
+            if h is not None and held.get("side", "R") in ("L", "R"):    # not things worn on the head etc.
                 out.append((h, held.get("side", "R"), item))
             continue
         box = None
